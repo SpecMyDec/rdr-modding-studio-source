@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.4.0 -- 2026-11-30
 
 ### Xbox sounds on the PS2 (Media > Audio)
 - **The Xbox game's own sound banks** are read: its sounds are a different set from the Sony banks it also ships (which the Xbox never plays), decoded from Xbox ADPCM and named from the game's own lists.
