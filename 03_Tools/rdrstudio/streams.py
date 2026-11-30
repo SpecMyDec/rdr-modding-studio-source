@@ -480,15 +480,17 @@ def _headers(dave, progress=None):
     by_offset: dict[Any, Any] = {}
     out = {}
     total = len(entries)
-    for n, e in enumerate(sorted(entries, key=lambda e: e.offset)):
-        head = by_offset.get(e.offset)
+    for n, e in enumerate(sorted(entries, key=lambda e: (dave.dave_of(e).label if hasattr(dave, "dave_of") else "", e.offset))):
+        okey = (dave.dave_of(e).label if hasattr(dave, "dave_of") else "", e.offset)
+        head = by_offset.get(okey)
         if head is None:
-            raw = dave.backing.read_at(e.offset, stm.HEADER_SIZE)
+            bk = dave.backing_for(e) if hasattr(dave, "backing_for") else dave.backing   # the Xbox: 5 files
+            raw = bk.read_at(e.offset, stm.HEADER_SIZE)
             try:
                 head = stm.parse_header(raw)
             except ValueError as exc:
                 head = {"error": str(exc)}
-            by_offset[e.offset] = head
+            by_offset[okey] = head
         out[e.name] = head
         if progress and (n % 512 == 0 or n + 1 == total):
             progress(n + 1, total, e.name)
@@ -563,7 +565,8 @@ def read_header(game, name):
     """One stream's header fields, without reading its body."""
     dave = game.archive(ARCHIVE)
     entry = dave.find(name if name.lower().endswith(".stm") else name + ".stm")
-    return stm.parse_header(dave.backing.read_at(entry.offset, stm.HEADER_SIZE))
+    bk = dave.backing_for(entry) if hasattr(dave, "backing_for") else dave.backing
+    return stm.parse_header(bk.read_at(entry.offset, stm.HEADER_SIZE))
 
 
 # ------------------------------------------------------------------ grouping

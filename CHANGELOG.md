@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Level editor
+- **Collision as .obj**: export a level's collision by itself (one object per collision node, in game space, lined up with the whole-level .obj export) and import an .obj back as the level's collision -- replacing it, or added to it. An exported file keeps each node's flags (bullet-only walls, single-flag nodes) and the collision file it lives in, so editing the shapes in Blender changes nothing else; any other .obj comes in as solid collision. Warns when the PS2 may not have room. Checked: perfnew exported, edited and imported back.
+
+### Audio (Media > Audio)
+- **Each console's own sounds**: with Game: Xbox picked, Sound effects lists the Xbox game's own banks (with the three only it has) and their sounds by their Xbox names, each with its PS2 match; Voices & music reads the Xbox's streams (stream0-4.dat). Switching consoles reloads both.
+- **PS2 sounds on the Xbox**: "ps2" on an Xbox sound puts a PS2 game sound in its place (the paired one marked), "replace" puts a WAV there -- written to the mod's own copy of the Xbox bank (the game's sound data is kept as it is; the new sound goes on its end). On the PS2 side each sound keeps its "xbox" link.
+- The mass "Xbox sounds → PS2" button is gone (it copied the Sony banks the Xbox never plays).
+
+### Fixes
+- Undo no longer removes the mod's (empty) Master folder.
+
 ## 2.4.0 -- 2026-11-30
 
 ### Xbox sounds on the PS2 (Media > Audio)

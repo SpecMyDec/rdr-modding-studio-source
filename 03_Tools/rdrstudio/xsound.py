@@ -416,3 +416,96 @@ def pair_plan(csv_text, hd, xbank):
         claimed[wave] = e
         plan.append(e)
     return plan
+
+
+# ------------------------------------------------------------------ into an Xbox bank (the PS2's sounds on the Xbox)
+
+def encode_xbox(samples):
+    """int16 mono samples -> Xbox ADPCM (IMA, 36-byte blocks: the first sample as the predictor, a step index, then 64
+    nibbles -- 65 samples a block; the last block padded with its last sample). The exact inverse of decode()."""
+    step_t = _STEP.tolist()
+    s = [int(v) for v in np.clip(np.round(np.asarray(samples, np.float64)), -32768, 32767)]
+    if not s:
+        s = [0]
+    n_blocks = -(-len(s) // 65)
+    s += [s[-1]] * (n_blocks * 65 - len(s))
+    out = bytearray()
+    idx = 0
+    for b in range(n_blocks):
+        blk = s[b * 65:(b + 1) * 65]
+        pred = blk[0]
+        out += struct.pack('<hBB', pred, idx, 0)
+        nibs = []
+        for v in blk[1:]:
+            step = step_t[idx]
+            diff = v - pred
+            n = 0
+            if diff < 0:
+                n = 8
+                diff = -diff
+            t = step
+            if diff >= t:
+                n |= 4
+                diff -= t
+            t >>= 1
+            if diff >= t:
+                n |= 2
+                diff -= t
+            t >>= 1
+            if diff >= t:
+                n |= 1
+            d = step >> 3                                   # as decode() reads it back, so the two stay in step
+            if n & 1:
+                d += step >> 2
+            if n & 2:
+                d += step >> 1
+            if n & 4:
+                d += step
+            pred = pred - d if n & 8 else pred + d
+            pred = -32768 if pred < -32768 else 32767 if pred > 32767 else pred
+            idx += _IDX[n]
+            idx = 0 if idx < 0 else 88 if idx > 88 else idx
+            nibs.append(n)
+        for k in range(0, 64, 2):
+            out.append(nibs[k] | (nibs[k + 1] << 4))
+    return bytes(out)
+
+
+def _records(xhd):
+    """[(split low key, record offset)] for every sample record of an .xhd."""
+    out = []
+    p = 13
+    while p + 2 <= len(xhd):
+        q = struct.unpack_from('<H', xhd, p)[0]
+        if not (13 < q < len(xhd) - 8) or xhd[q + 1:q + 5] != b'\x7f\x40\x00\x00':
+            break
+        for k in range(xhd[q]):
+            r = struct.unpack_from('<H', xhd, q + 7 + 2 * k)[0]
+            if _sample(xhd, r):
+                out.append((xhd[q + 5], r))
+        p += 2
+    return out
+
+
+def replace_splits(xhd, xbd, new):
+    """An Xbox bank with some splits' sounds replaced -> (new .xhd, new .xbd). new: {split low key: (int16 mono
+    samples, rate)}; every sample record of such a split (each variant) plays the new sound. The .xbd stays as it is
+    and the new sounds go on its end (4-byte aligned): a sample can be shared with other splits (snd_03: the
+    Scorpion's with 37, 38 and 91) and some records are not Xbox ADPCM ones, so nothing is moved or taken out. A
+    replaced record gets the new start, size, 1 channel, the rate and its byte rate."""
+    recs = _records(xhd)
+    enc = {k: (encode_xbox(a), int(r)) for k, (a, r) in new.items()}
+    body = bytearray(xbd)
+    new_at = {}
+    for key in sorted(enc):
+        body += bytes(-len(body) % 4)
+        new_at[key] = len(body)
+        body += enc[key][0]
+    out = bytearray(xhd)
+    for key, r in recs:                     # a record two splits share: the new sound plays for both
+        if key in enc:
+            data, rate = enc[key]
+            struct.pack_into('<I', out, r, new_at[key])
+            struct.pack_into('<I', out, r + 34, len(data))
+            struct.pack_into('<HIIHHHH', out, r + 40, 1, rate, rate * 36 // 64, 36, 4, 2, 64)
+    return bytes(out), bytes(body)

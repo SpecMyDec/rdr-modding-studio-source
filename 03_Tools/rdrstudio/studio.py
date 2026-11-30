@@ -492,18 +492,110 @@ def _bank_csv(s, bd_name):
     raise ValueError("the game has no sound definition %s" % csv_name)
 
 
+def _side_disc(s):
+    """The disc the browsing routes read: the working disc, or with Game: Xbox picked the Xbox game's files
+    (rdrstudio/xboxdisc.py: its folder, its streams in stream0..4.dat) -- the unedited reference copy when there is
+    one, as the Data Editor's Xbox side reads it."""
+    if not s._xbox_side():
+        return s.disc
+    from .xboxdisc import XboxDisc
+    from .xboxmode import xbox as _xbox
+    st = _xbox(_data_editor(s)).state()
+    root = st.get('reference') or (st.get('backup') if st.get('backup_exists') else '') or st.get('assets')
+    if not root or not os.path.isdir(root):
+        return s.disc
+    cur = getattr(s, '_xdisc', None)
+    if cur is None or cur.root != root:
+        cur = XboxDisc(root)
+        s._xdisc = cur
+    return cur
+
+
+def _xbox_bank_write(s, ps2_name, xhd, xbd, label):
+    """An Xbox bank into the mod (Master/<bank>.xhd / .xbd: the Xbox build gives them to the Xbox game as loose
+    files, by name). One undo step."""
+    stem = ps2_name.lower().rsplit('.', 1)[0]
+    grp = s.journal.new_group()
+    s._xbox_write("Master", stem + ".xhd", xhd, label, grp)
+    s._xbox_write("Master", stem + ".xbd", xbd, label, grp)
+
+
+def _coll_store(s, arc, manifest=None, area=None, label="collision"):
+    """The collision creator's store for a level (collcreate): its mods folder (journalled through Studio.write when
+    only the mods folder has the level), else the working disc's .rsc / .bnds. -> (store, where) or (None, why)."""
+    from . import collcreate as CC
+    store = CC.folder_store(_data_editor_for(s), arc)
+    where = store.kind if store is not None else "disc"
+    if store is not None and s._mods_folder_of(arc):
+        grp = s.journal.new_group()
+        store.writer = lambda n, d, _g=grp: s.write(arc, n, d, label, _g)
+        where = "journal"
+    if store is None:
+        lvl = s.level(arc, manifest=manifest, area=area)
+        lvl._load_rsc()
+        if not lvl.rsc_name:
+            return None, ("This part of the level has no model bundle (.rsc) to hold collision: pick an area that "
+                          "draws geometry")
+        store = CC.DiscStore(s, arc, lvl, label)
+    return store, where
+
+
 _XBANKS = {}
 
 
-def _xbox_bank(s, ps2_name):
+def _xbox_mod_bank_paths(s, ps2_name):
+    """Where the mod keeps its own copy of an Xbox bank: the Data Editor's Master folder (the Xbox build gives the
+    Xbox game .xbd / .xhd from there as loose files, by name) -> (xhd path, xbd path)."""
+    stem = ps2_name.lower().rsplit('.', 1)[0]
+    master = os.path.join(_data_editor(s).mods, 'Master')
+    return os.path.join(master, stem + '.xhd'), os.path.join(master, stem + '.xbd')
+
+
+def _xbox_bank_files(s, ps2_name):
+    """The Xbox game's own (.xhd, .xbd) bytes of a bank."""
+    from .dataeditor_more import more as _more
+    stem = ps2_name.lower().rsplit('.', 1)[0]
+    g = _more(_data_editor(s))._xbox_game()
+    if g is None:
+        raise ValueError("The Xbox game files are not set (Data Editor > Settings: the Xbox game)")
+    found = {}
+    for a in g.archives:
+        for n in g.archives[a].get('names', []):
+            low = n.lower().rsplit('/', 1)[-1]
+            for ext in ('.xhd', '.xbd'):
+                if low == stem + ext and ext not in found:
+                    found[ext] = (a, n)
+        if len(found) == 2:
+            break
+    if len(found) < 2:
+        raise ValueError("The Xbox game has no own bank %s (.xhd / .xbd)" % stem)
+    return g.get(*found['.xhd']), g.get(*found['.xbd'])
+
+
+def _xbox_bank(s, ps2_name, mod=False):
     """The Xbox game's own bank for a PS2 bank name (snd_03.bd -> snd_03.xhd / .xbd from the Xbox game, its .td from
-    swat.dat), kept decoded for the session (rdrstudio/xsound.py)."""
+    swat.dat), kept decoded for the session (rdrstudio/xsound.py). mod: the mod's copy when it has one (PS2 sounds
+    put in it: Master/<bank>.xhd / .xbd), else the game's."""
     from . import xsound
     from .dataeditor_more import more as _more
     stem = ps2_name.lower().rsplit('.', 1)[0]
     g = _more(_data_editor(s))._xbox_game()
     if g is None:
         raise ValueError("The Xbox game files are not set (Data Editor > Settings: the Xbox game)")
+    if mod:
+        ph, pb = _xbox_mod_bank_paths(s, ps2_name)
+        if os.path.isfile(ph) and os.path.isfile(pb):
+            mkey = (id(g), stem, 'mod', os.stat(ph).st_mtime_ns, os.stat(pb).st_mtime_ns)
+            if mkey not in _XBANKS:
+                own = _xbox_bank(s, ps2_name)
+                with open(ph, 'rb') as fh:
+                    xh = fh.read()
+                with open(pb, 'rb') as fh:
+                    xb = fh.read()
+                b = xsound.Bank(xh, xb)
+                b.names = own.names
+                _XBANKS[mkey] = b
+            return _XBANKS[mkey]
     key = (id(g), stem)
     if key in _XBANKS:
         return _XBANKS[key]
@@ -1606,7 +1698,8 @@ class Studio:
             try:                            # its .dat folder too, when that left it empty
                 top = os.path.normpath(de.mods)
                 d = os.path.dirname(dest)
-                while os.path.normpath(d) != top and os.path.isdir(d) and not os.listdir(d):
+                while (os.path.normpath(d) != top and os.path.isdir(d) and not os.listdir(d)
+                       and os.path.normcase(os.path.normpath(d)) != os.path.normcase(os.path.join(top, "Master"))):
                     os.rmdir(d)
                     d = os.path.dirname(d)
             except OSError:
@@ -2942,11 +3035,12 @@ class Handler(BaseHTTPRequestHandler):
     def _stream_rows(self):
         from . import streams as _st
         s = self.studio
-        key = s.disc.path
+        disc = _side_disc(s)                # Game: Xbox picked -> the Xbox game's (stream0..4.dat)
+        key = disc.path
         cached = getattr(s, "_stream_cache", None)
         if cached and cached[0] == key:
             return cached[1]
-        rows = _st.list_streams(s.disc)
+        rows = _st.list_streams(disc)
         s._stream_cache = (key, rows)
         return rows
 
@@ -4052,19 +4146,61 @@ class Handler(BaseHTTPRequestHandler):
                              samples=x["blocks"] * vag.SAMPLES_PER_BLOCK)
                         for x in snds]))
 
+        if route == "xsound_banks":
+            # Media > Audio with Game: Xbox picked: the Xbox game's own banks (an .xhd / .xbd pair each), named as the
+            # PS2's (snd_03.bd) so the bank catalogue's titles fit; xbox_only: the ones the PS2 has not
+            from .dataeditor_more import more as _more
+            g = _more(_data_editor(s))._xbox_game()
+            if g is None:
+                return self._send(200, {"ok": False, "error": "The Xbox game files are not set (Data Editor > Settings)"})
+            stems = set()
+            for a in g.archives:
+                for n in g.archives[a].get('names', []):
+                    low = n.lower().rsplit('/', 1)[-1]
+                    if low.startswith('snd_') and low.endswith('.xhd'):
+                        stems.add(low[:-4])
+            try:
+                ps2 = {e.name.lower()[:-3] for e in s.vanilla.archive("BANKS.DAT") if e.name.lower().endswith(".bd")}
+            except Exception:                                  # noqa: BLE001
+                ps2 = set()
+            banks = sorted(st + ".bd" for st in stems)
+            return self._send(200, {"ok": True, "banks": banks, "xbox_only": sorted(st + ".bd" for st in stems - ps2)})
+
         if route == "xsound_list":
             # Media > Audio: the Xbox game's own sounds of a bank (rdrstudio/xsound.py), named from its .td, stereo
             # pairs as one; with index, the one whose sound has the shape of the PS2's sound #index is marked
             from . import vag, xsound
             name = one("name")
+            mod = one("mod") in ("1", "true")                  # the Xbox side: the mod's copy (PS2 sounds put in)
             try:
-                bank = _xbox_bank(s, name)
+                bank = _xbox_bank(s, name, mod=mod)
                 entries = bank.entries()
             except Exception as ex:                            # noqa: BLE001
                 return self._send(200, {"ok": False, "error": str(ex)})
             suggest = None
             idx = one("index")
-            if idx not in (None, ""):
+            paired = None
+            if idx not in (None, ""):                          # the game's own table's pair for this PS2 sound
+                try:
+                    hd0 = s.vanilla.read("BANKS.DAT", name[:-3] + ".hd")
+                    for e in xsound.pair_plan(_bank_csv(s, name), hd0, bank):
+                        if e["index"] == int(idx):
+                            keys = set(e["xbox_keys"])
+                            paired = next((i for i, en in enumerate(entries) if keys & set(en["keys"])), None)
+                except Exception:                              # noqa: BLE001
+                    paired = None
+            try:                                               # each entry's PS2 sound, the other way round
+                hd0 = s.vanilla.read("BANKS.DAT", name[:-3] + ".hd")
+                back = {}
+                for e in xsound.pair_plan(_bank_csv(s, name), hd0, bank):
+                    for k in e["xbox_keys"]:
+                        back.setdefault(k, (e["index"], e["name"]))
+                for en in entries:
+                    hit = next((back[k] for k in en["keys"] if k in back), None)
+                    en["ps2_index"], en["ps2_name"] = hit if hit else (None, None)
+            except Exception:                                  # noqa: BLE001
+                pass
+            if idx not in (None, "") and not mod:
                 try:
                     data = _bank_read(s, "BANKS.DAT", name)
                     hd = _bank_read(s, "BANKS.DAT", name[:-3] + ".hd")
@@ -4079,7 +4215,7 @@ class Handler(BaseHTTPRequestHandler):
                         suggest = best[1]
                 except Exception:                              # noqa: BLE001
                     suggest = None
-            return self._send(200, {"ok": True, "entries": entries, "suggest": suggest})
+            return self._send(200, {"ok": True, "entries": entries, "suggest": suggest, "paired": paired})
 
         if route == "xsound_bank_plan":
             # Media > Audio, "Xbox weapon sounds" / "Xbox versions...": every PS2 sound of a bank with the Xbox sound
@@ -4127,7 +4263,7 @@ class Handler(BaseHTTPRequestHandler):
             # one Xbox sound (an entry's keys side by side: a stereo pair plays in stereo) as a WAV
             from . import xsound
             try:
-                bank = _xbox_bank(s, one("name"))
+                bank = _xbox_bank(s, one("name"), mod=one("mod") in ("1", "true"))
                 keys = [int(k) for k in (one("keys") or "").split(",") if k.strip()]
                 frames, rate = bank.sound(keys, int(one("v") or 0))
             except Exception as ex:                            # noqa: BLE001
@@ -4168,12 +4304,12 @@ class Handler(BaseHTTPRequestHandler):
             name = one("name")
             snd_idx = int(one("index", "0"))
             try:
-                data = _bank_read(s, arc, name)
+                data = s.vanilla.read(arc, name) if one("game") == "1" else _bank_read(s, arc, name)
             except Exception as ex:
                 return self._send(404, {"error": str(ex)})
             hd = None
             try:
-                hd = _bank_read(s, arc, name[:-3] + ".hd")
+                hd = (s.vanilla.read(arc, name[:-3] + ".hd") if one("game") == "1" else _bank_read(s, arc, name[:-3] + ".hd"))
             except Exception:
                 pass
             snds = vag.sounds_with_rates(data, hd)
@@ -4293,7 +4429,7 @@ class Handler(BaseHTTPRequestHandler):
         if route == "streams_header":
             from . import streams as _st
             try:
-                return self._send(200, _st.read_header(s.disc, one("name") or ""))
+                return self._send(200, _st.read_header(_side_disc(s), one("name") or ""))
             except Exception as ex:
                 return self._send(404, {"error": str(ex)})
 
@@ -4303,7 +4439,7 @@ class Handler(BaseHTTPRequestHandler):
             from . import streams as _st
             want = one("name") or ""
             try:
-                wav = _st.wav_for(s.disc, want)
+                wav = _st.wav_for(_side_disc(s), want)
             except Exception as ex:
                 return self._send(404, {"error": str(ex)})
             self.send_response(200)
@@ -4984,6 +5120,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if route == "coll_obj_export":
+            # Level > Collision: the level's collision by itself as an .obj (collcreate.export_obj): one object per
+            # collision node, game space, its flags kept for the way back in
+            from . import collcreate as CC
+            arc = one("archive") or ""
+            try:
+                store, where = _coll_store(s, arc, one("manifest") or None, one("area") or None)
+                if store is None:
+                    return self._send(400, {"error": where})
+                text, st = CC.export_obj(store, arc.rsplit("/", 1)[-1][:-4].lower())
+            except CC.CollError as ex:
+                return self._send(400, {"error": str(ex)})
+            data = text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Collision-Objects", str(st["objects"]))
+            self.send_header("X-Collision-Triangles", str(st["triangles"]))
             self.end_headers()
             self.wfile.write(data)
             return
@@ -7775,6 +7933,46 @@ class Handler(BaseHTTPRequestHandler):
                 s.note("%s: %s reshaped (%d point(s))" % (body["archive"], n.name, len(body["changes"])))
             return self._send(200, result)
 
+        if route == "coll_obj_import":
+            # Level > Collision: an .obj as the level's collision (collcreate.import_obj): each object a collision
+            # node; replace: the level's own collision taken out first. One undo step.
+            from . import collcreate as CC
+            arc = body.get("archive") or ""
+            text = body.get("obj") or ""
+            replace = body.get("replace", True) is not False
+            solid = body.get("solid", True) is not False
+            try:
+                shapes = CC.parse_obj(text)
+            except (CC.CollError, ValueError) as ex:
+                return self._send(200, dict(ok=False, error_text="The .obj could not be read: %s" % ex))
+            tris = sum(max(1, len(f) - 2) for sh in shapes for f in sh[2])
+            if body.get("dry"):
+                try:                                           # the level's own collision, for the PS2 warning
+                    st0, _w = _coll_store(s, arc, body.get("manifest"), body.get("area"))
+                    before = CC.collision_triangles(st0) if st0 is not None else 0
+                except Exception:                              # noqa: BLE001
+                    before = 0
+                budget = max(CC.PS2_COLLISION_BUDGET, before)
+                return self._send(200, dict(ok=True, dry=True, objects=len(shapes), triangles=tris, before=before,
+                                            over_ps2=tris > budget, ps2_budget=budget,
+                                            flags=sum(1 for sh in shapes if sh[3] is not None)))
+            try:
+                store, where = _coll_store(s, arc, body.get("manifest"), body.get("area"), "collision from .obj")
+                if store is None:
+                    return self._send(200, dict(ok=False, error_text=where))
+                r = CC.import_obj(store, text, replace=replace, solid=solid)
+            except CC.CollError as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+            except (KeyError, TypeError, ValueError) as ex:
+                return self._send(200, dict(ok=False, error_text="The collision could not be written: %s" % ex))
+            if where == "folder":
+                CC.remember(store)
+            s._drop_level(arc)
+            s.note("%s: collision from an .obj -- %d node(s), %d triangles%s (%s)"
+                   % (arc, r["nodes"], r["triangles"], ", %d old taken out" % r["removed"] if r["removed"] else "",
+                      where))
+            return self._send(200, dict(ok=True, where=where, **r))
+
         if route == "coll_edit":
             # The collision creator (web: Collision creator panel): a new shell from game-space triangles, a
             # shell's triangles replaced (faces deleted, corners dragged, moved), a shell removed, or the last of
@@ -8893,6 +9091,83 @@ class Handler(BaseHTTPRequestHandler):
             s.write(arc, name[:-3] + ".hd", hd, label, grp)
             s.note("%s: %d sound(s) from the Xbox (%s), the bank %d -> %d bytes"
                    % (name, len(done), quality, len(orig_data), len(data)))
+            return self._send(200, dict(rep, ok=True, written=True))
+
+        if route == "xsound_import_wav":
+            # Media > Audio with Game: Xbox picked, "replace": a WAV in place of an Xbox sound (its keys; a stereo pair
+            # gets it on both sides), Xbox ADPCM at the WAV's rate (at most 48 kHz), mono -> the mod's Xbox bank
+            import base64
+            import numpy as np
+            from . import vag, xsound
+            name = body.get("name")
+            keys = [int(k) for k in (body.get("keys") or [])]
+            try:
+                wav = base64.b64decode(body.get("wav_b64") or "")
+                pcm, rate = vag.from_wav(wav)
+                bank = _xbox_bank(s, name, mod=True)
+                ph, pb = _xbox_mod_bank_paths(s, name)
+                if os.path.isfile(ph) and os.path.isfile(pb):
+                    with open(ph, "rb") as fh:
+                        xh = fh.read()
+                    with open(pb, "rb") as fh:
+                        xb = fh.read()
+                else:
+                    xh, xb = _xbox_bank_files(s, name)
+            except Exception as ex:                            # noqa: BLE001
+                return self._send(200, {"ok": False, "error": str(ex)})
+            if not keys or any(k not in {sp["lo"] for sp in bank.splits} for k in keys):
+                return self._send(200, {"ok": False, "error": "the Xbox bank has no sound at key(s) %s" % keys})
+            a = np.asarray(pcm, np.float64)
+            if rate > 48000:
+                a, rate = xsound.resample(a, rate, 48000), 48000
+            nh, nb = xsound.replace_splits(xh, xb, {k: (a, int(rate)) for k in keys})
+            rep = {"name": name, "keys": keys, "rate": int(rate), "secs": round(len(a) / rate, 3)}
+            if body.get("dry"):
+                return self._send(200, dict(rep, ok=True, dry=True))
+            _xbox_bank_write(s, name, nh, nb, "%s keys %s from a WAV" % (name, ", ".join(str(k) for k in keys)))
+            return self._send(200, dict(rep, ok=True, written=True))
+
+        if route == "xsound_from_ps2":
+            # Media > Audio with Game: Xbox picked, "ps2" on a sound: the PS2 game's own sound #index in place of the
+            # Xbox sound(s) at keys (a stereo pair: both sides get it) -- Xbox ADPCM, at the PS2 sound's rate, every
+            # variant of those splits; written to the mod's Master folder (<bank>.xhd / .xbd: the Xbox build gives
+            # them to the Xbox game as loose files). xsound.replace_splits keeps the bank's other sounds as they are.
+            # One undo step. (2026-11-30)
+            import numpy as np
+            from . import vag, xsound
+            name = body.get("name")
+            idx = int(body.get("index", 0))
+            keys = [int(k) for k in (body.get("keys") or [])]
+            if not keys:
+                return self._send(200, {"ok": False, "error": "pick the Xbox sound it goes in place of"})
+            try:
+                bank = _xbox_bank(s, name, mod=True)
+                ph, pb = _xbox_mod_bank_paths(s, name)
+                if os.path.isfile(ph) and os.path.isfile(pb):
+                    with open(ph, "rb") as fh:
+                        xh = fh.read()
+                    with open(pb, "rb") as fh:
+                        xb = fh.read()
+                else:
+                    xh, xb = _xbox_bank_files(s, name)
+                data = s.vanilla.read("BANKS.DAT", name)
+                hd = s.vanilla.read("BANKS.DAT", name[:-3] + ".hd")
+                sd = vag.sounds_with_rates(data, hd)[idx]
+            except Exception as ex:                            # noqa: BLE001
+                return self._send(200, {"ok": False, "error": str(ex)})
+            have = {sp["lo"] for sp in bank.splits}
+            if any(k not in have for k in keys):
+                return self._send(200, {"ok": False, "error": "the Xbox bank has no sound at key(s) %s" % keys})
+            pcm = np.array(vag.decode(data, sd["offset"], sd["blocks"] * vag.BLOCK), np.float64)
+            rate = int(sd["rate"] or 22050)
+            nh, nb = xsound.replace_splits(xh, xb, {k: (pcm, rate) for k in keys})
+            rep = {"name": name, "index": idx, "keys": keys, "rate": rate, "secs": round(len(pcm) / rate, 3),
+                   "xbd_before": len(xb), "xbd_bytes": len(nb)}
+            if body.get("dry"):
+                return self._send(200, dict(rep, ok=True, dry=True))
+            _xbox_bank_write(s, name, nh, nb, "%s #%d into the Xbox's keys %s"
+                             % (name, idx, ", ".join(str(k) for k in keys)))
+            s.note("%s: the PS2's sound %d in the Xbox bank at keys %s (%d Hz)" % (name, idx, keys, rate))
             return self._send(200, dict(rep, ok=True, written=True))
 
         if route == "xsound_use":

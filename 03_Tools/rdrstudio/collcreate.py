@@ -110,15 +110,23 @@ def _set_chunk(data, index, payload, xbox):
     return RW.write_bundle(chunks, RW.ALIGN), index
 
 
-def _node_block(name, ps2_num, xbox_num, solid, nl):
+def _node_block(name, ps2_num, xbox_num, solid, nl, flags=None):
+    """flags: the node's own attribute values {BoundFlagX: bool} (a collision OBJ brings them back: water, a
+    plummet, a door); else solid / walk-through."""
+    if flags is not None:            # exactly these, in their order (the game's nodes carry 1, 3, 6 ... of them)
+        return _node_block_with(name, ps2_num, xbox_num, {k: bool(v) for k, v in flags.items()}, nl)
     flags = dict(SOLID_FLAGS)
     if not solid:
         for f in WALK_OFF:
             flags[f] = False
+    return _node_block_with(name, ps2_num, xbox_num, flags, nl)
+
+
+def _node_block_with(name, ps2_num, xbox_num, flags, nl):
     lines = ["node %s {" % name, "\tresourceIndex %d " % ps2_num, "\tresourceIndexXbox %d " % xbox_num,
              "\tmatrix", "\t{", "\t\t1.000000 \t0.000000 \t0.000000 ", "\t\t0.000000 \t1.000000 \t0.000000 ",
              "\t\t0.000000 \t0.000000 \t1.000000 ", "\t\t0.000000 \t0.000000 \t0.000000 ", "\t}",
-             "\tattributes 12 {"]
+             "\tattributes %d {" % len(flags)]
     lines += ["\t\tBOOL\t%s\t%s" % (f, "true" if v else "false") for f, v in flags.items()]
     lines += ["\t}", "}"]
     return nl.join(lines)
@@ -280,7 +288,7 @@ def add(store, verts, faces, name="custom", solid=True):
     return dict(name=node, chunks=nums, file=target)
 
 
-def add_many(store, shapes, name="auto", solid=True, names=None):
+def add_many(store, shapes, name="auto", solid=True, names=None, flag_sets=None, target=None):
     """Several new shells at once [(verts, faces)]: each bundle written once and the .bnds once (one shell at a
     time rewrote an 11 MB bundle per shell). names: the node names to give them (a model's collision pieces: named
     after its zone); else bound_<name>_NN. -> [node names]."""
@@ -298,7 +306,7 @@ def add_many(store, shapes, name="auto", solid=True, names=None):
             data, idx = _set_chunk(data, None, shell(verts, faces, pmt), xbox)
             per[k]["xbox" if xbox else "ps2"] = idx + 1
         store.write(fname, data)
-    target = _pick_bnds(store)
+    target = target if target in store.bnds else _pick_bnds(store)     # target: the .bnds to put them in
     text = store.read(target).decode("latin-1")
     nl = "\r\n" if "\r\n" in text else "\n"
     body = text.rstrip("\r\n \t")
@@ -317,7 +325,7 @@ def add_many(store, shapes, name="auto", solid=True, names=None):
             node = "bound_%s_%02d" % (stem, k)
         taken.add(node)
         p, x = n.get("ps2", n.get("xbox")), n.get("xbox", n.get("ps2"))
-        body += nl + _node_block(node, p, x, solid, nl)
+        body += nl + _node_block(node, p, x, solid, nl, flags=flag_sets[j] if flag_sets else None)
         names.append(node)
     text = _bump(body + nl, len(names))
     store.write(target, text.encode("latin-1"))
@@ -440,6 +448,204 @@ def undo_folder():
             with open(p, "wb") as f:
                 f.write(data)
     return folder
+
+
+# ---------------------------------------------------------------------------------------------------- OBJ
+
+PS2_COLLISION_BUDGET = 9000      # triangles: an Xbox level fitted for the PS2 is trimmed to this (decimate.py); the
+                                 # game's own levels go a little over it (Ranch: 9,688), so the warning is "more than
+                                 # this AND more than the level had"
+FLAG_RE = re.compile(r"(BOOL|INT|FLOAT)\s+(\w+)\s+(\S+)")
+
+
+def _nodes(store):
+    """[(node name, ps2 chunk number, xbox chunk number, {flag: bool} in the node's own order, its .bnds)] of every
+    collision node, in file order."""
+    out = []
+    for f in store.bnds:
+        text = store.read(f).decode("latin-1")
+        for m in NODE_RE.finditer(text):
+            span = _find_node(text, m.group(1))
+            if not span:
+                continue
+            p, x = _node_numbers(text, span)
+            flags = {}
+            for typ, k, v in FLAG_RE.findall(text[span[0]:span[1]]):
+                if typ == "BOOL":
+                    flags[k] = v.lower() == "true"
+            out.append((m.group(1), p, x, flags, f))
+    return out
+
+
+def collision_triangles(store):
+    """How many triangles the level's collision nodes hold now."""
+    _bw, _rw, R, B = _lib()
+    use = store.ps2 or store.xbox
+    if not use:
+        return 0
+    chunks = R.read_chunks(store.read(use))
+    n = 0
+    for _node, p, x, _fl, _f in _nodes(store):
+        num = p if use == store.ps2 else x
+        if 0 < num <= len(chunks) and chunks[num - 1].tag == "BND0":
+            try:
+                n += sum(max(1, len(c) - 2) for c, _m in B.read(chunks[num - 1].data).faces)
+            except (ValueError, IndexError):
+                pass
+    return n
+
+
+def export_obj(store, name="level"):
+    """The level's collision by itself as OBJ text: one object per collision node (named as the node), game-space
+    coordinates (as the whole-level OBJ export, so the two line up). Each object's '# rdr-flags' and '# rdr-file'
+    lines keep its flags and the .bnds it is in, so an import puts the level back as it was (bullet-only walls,
+    water, a barn's own file the game switches). -> (text, stats)."""
+    _bw, _rw, R, B = _lib()
+    use = store.ps2 or store.xbox
+    if not use:
+        raise CollError("this level has no model bundle")
+    chunks = R.read_chunks(store.read(use))
+    lines = ["# %s collision, RDR Modding Studio" % name,
+             "# game space (metres; Y up). One object per collision node; its '# rdr-flags' / '# rdr-file' lines",
+             "# keep its flags and .bnds file. Back in: Level editor > Collision > Import collision .obj."]
+    base, n_obj, n_tri = 1, 0, 0
+    for node, p, x, flags, f in _nodes(store):
+        num = p if use == store.ps2 else x
+        if not 0 < num <= len(chunks) or chunks[num - 1].tag != "BND0":
+            continue
+        try:
+            b = B.read(chunks[num - 1].data)
+        except (ValueError, IndexError):
+            continue
+        if not b.faces or all(abs(v[1] + 1000.0) < 0.01 for v in b.vertices):    # a removed shell's placeholder
+            continue
+        lines.append("o %s" % node)
+        lines.append("# rdr-flags " + " ".join("%s=%d" % (k, 1 if v else 0) for k, v in flags.items()))
+        lines.append("# rdr-file %s" % f)
+        lines += ["v %.5f %.5f %.5f" % tuple(v) for v in b.vertices]
+        for corners, _mat in b.faces:
+            lines.append("f " + " ".join(str(base + c) for c in corners))
+            n_tri += max(1, len(corners) - 2)
+        base += len(b.vertices)
+        n_obj += 1
+    if not n_obj:
+        raise CollError("this level has no collision nodes to export")
+    return "\n".join(lines) + "\n", dict(objects=n_obj, triangles=n_tri)
+
+
+def parse_obj(text):
+    """OBJ text -> [(name, verts, faces, flags or None, .bnds file or None)]: each o / g its own shape (its own
+    vertices, renumbered); faces as polygons (shell() cuts them into triangles); '# rdr-flags' / '# rdr-file' read
+    back."""
+    allv, shapes, cur = [], [], None
+
+    def start(nm):
+        sh = {"name": nm, "faces": [], "flags": None, "file": None}
+        shapes.append(sh)
+        return sh
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln.startswith("# rdr-flags"):
+            fl = {}
+            for tok in ln[len("# rdr-flags"):].split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    fl[k] = v.strip() in ("1", "true")
+            if cur is None:
+                cur = start("collision")
+            cur["flags"] = fl
+            continue
+        if ln.startswith("# rdr-file"):
+            if cur is None:
+                cur = start("collision")
+            cur["file"] = ln[len("# rdr-file"):].strip() or None
+            continue
+        if ln[0] == "#":
+            continue
+        parts = ln.split()
+        if parts[0] == "v" and len(parts) >= 4:
+            allv.append(tuple(float(c) for c in parts[1:4]))
+        elif parts[0] in ("o", "g"):
+            nm = " ".join(parts[1:]) or "collision"
+            if cur is None or cur["faces"]:
+                cur = start(nm)
+            else:
+                cur["name"] = nm
+        elif parts[0] == "f":
+            if cur is None:
+                cur = start("collision")
+            idx = []
+            for tok in parts[1:]:
+                i = int(tok.split("/")[0])
+                idx.append(i - 1 if i > 0 else len(allv) + i)
+            if len(idx) >= 3:
+                cur["faces"].append(idx)
+    out = []
+    for sh in shapes:
+        if not sh["faces"]:
+            continue
+        remap, verts, faces = {}, [], []
+        for f in sh["faces"]:
+            nf = []
+            for i in f:
+                if not 0 <= i < len(allv):
+                    raise CollError("a face of %s points at a corner the file does not have" % sh["name"])
+                if i not in remap:
+                    remap[i] = len(verts)
+                    verts.append(allv[i])
+                nf.append(remap[i])
+            faces.append(nf)
+        out.append((sh["name"], verts, faces, sh["flags"], sh["file"]))
+    if not out:
+        raise CollError("the .obj has no faces")
+    return out
+
+
+def _node_name(nm, taken):
+    stem = re.sub(r"[^A-Za-z0-9_]+", "_", nm).strip("_") or "collision"
+    if not stem.lower().startswith("bound_"):
+        stem = "bound_" + stem
+    if stem not in taken:
+        return stem
+    k = 1
+    while "%s_%02d" % (stem, k) in taken:
+        k += 1
+    return "%s_%02d" % (stem, k)
+
+
+def import_obj(store, text, replace=True, solid=True):
+    """Collision from an OBJ: each object a collision node, named after it (an exported file's names come back as
+    they were), with its '# rdr-flags' and into its '# rdr-file' .bnds when the file has them (else solid /
+    walk-through, in the level's own collision file); an object over MAX_FACES faces cut into several. replace: the
+    level's own collision nodes taken out first (their chunks emptied: nothing else moves). -> report."""
+    shapes = parse_obj(text)
+    pieces = []
+    for nm, verts, faces, flags, f in shapes:
+        for k in range(0, len(faces), MAX_FACES):
+            part = faces[k:k + MAX_FACES]
+            pieces.append(("%s_%d" % (nm, k // MAX_FACES + 1) if len(faces) > MAX_FACES else nm, verts, part, flags, f))
+    tris = sum(max(1, len(fc) - 2) for _n, _v, fs, _fl, _f in pieces for fc in fs)
+    before = collision_triangles(store)
+    old = [n for n, _p, _x, _fl, _f in _nodes(store)]
+    removed = remove_many(store, old) if replace and old else 0
+    taken = set() if replace else set(old)
+    groups = {}                                         # .bnds -> [(name, verts, faces, flags)]
+    for nm, v, fc, flags, f in pieces:
+        node = _node_name(nm, taken)
+        taken.add(node)
+        if flags is None and not solid:
+            flags = dict(SOLID_FLAGS, **{w: False for w in WALK_OFF})
+        groups.setdefault(f if f in store.bnds else None, []).append((node, v, fc, flags))
+    names = []
+    for f, items in groups.items():
+        fl = [it[3] for it in items]
+        names += add_many(store, [(it[1], it[2]) for it in items], names=[it[0] for it in items], solid=solid,
+                          flag_sets=fl if any(x is not None for x in fl) else None, target=f)
+    budget = max(PS2_COLLISION_BUDGET, before)
+    return dict(nodes=len(names), triangles=tris, removed=removed, names=names[:50], before=before,
+                over_ps2=tris > budget, ps2_budget=budget, files=len(groups))
 
 
 def selftest(folder_copy, archive="LVLS_M2/MANTOMB2.DAT"):

@@ -234,6 +234,9 @@
     padding:1px 9px; font-size:11px; cursor:pointer; min-height:0; line-height:16px}
   #statusbar .platsw button.on{background:var(--gold); color:var(--bg)}
   body.xbox-mode #statusbar .platsw button.on{background:var(--grn); color:var(--bg)}
+  /* a control for one console: shown only while that console is picked (Media > Audio xbox / ps2) */
+  body.xbox-mode .ps2-only{display:none !important}
+  body:not(.xbox-mode) .xbox-only{display:none !important}
   #statusbar .sb{white-space:nowrap; font-variant-numeric:tabular-nums}
   #statusbar .sb.dim{color:var(--dim-ink)}
   #statusbar .sb.ok{color:var(--grn)}
@@ -2080,9 +2083,9 @@ try {
         <span class="muted" style="font-size:11px" id="audViewNote">
           155 effect banks, SPU-ADPCM</span>
         <span style="flex:1"></span>
-        <button id="audXboxWeapons" title="The Xbox game's own gun, reload, bow, whip and lasso sounds in place of the PS2's (paired by the game's own sound table; pick which, hear both, see how much bigger the bank gets). Ctrl+Z undoes it.">Xbox weapon sounds…</button>
-        <button id="audXboxToPs2" title="Put the Xbox game's sounds in the PS2 build: the sound banks and sound definitions it has differently or only (the new ambience of Coach, Ghost Town and Sheriff's Office at night, volume changes). The next Sync to PS2 puts them on the disc.">Xbox sounds → PS2…</button>
-        <button id="audSyncPs2" title="Sync to PS2: build your mod onto the PS2 working disc now (the same as the Sync to PS2 / Build (PS2) button at the top)">Sync to PS2</button>
+        <button id="audXboxWeapons" class="ps2-only" title="The Xbox game's own gun, reload, bow, whip and lasso sounds in place of the PS2's (paired by the game's own sound table; pick which, hear both, see how much bigger the bank gets). Ctrl+Z undoes it.">Xbox weapon sounds…</button>
+        <button id="audSyncXbox" class="xbox-only" title="Sync to Xbox: build your mod into the Xbox game now (the same as the Sync to Xbox / Build (Xbox) button at the top)">Sync to Xbox</button>
+        <button id="audSyncPs2" class="ps2-only" title="Sync to PS2: build your mod onto the PS2 working disc now (the same as the Sync to PS2 / Build (PS2) button at the top)">Sync to PS2</button>
       </div>
 
       <div id="audioBanks" style="flex:1; display:flex; min-height:0">
@@ -2099,8 +2102,8 @@ try {
           <div class="bar">
             <span id="sndInfo" class="muted" style="font-size:11px"></span>
             <span style="flex:1"></span>
-            <span class="muted" style="font-size:11px">rate</span>
-            <select id="sndRate" style="font-size:11px">
+            <span class="muted ps2-only" style="font-size:11px">rate</span>
+            <select id="sndRate" class="ps2-only" style="font-size:11px">
               <option value="11025">11025</option>
               <option value="22050" selected>22050</option>
               <option value="24000">24000</option>

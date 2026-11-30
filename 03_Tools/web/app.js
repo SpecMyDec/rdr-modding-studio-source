@@ -6373,6 +6373,50 @@ function renderCollCreator() {
   agb.style.width = '100%';
   box.append(agb);
 
+  // the level's collision by itself as an .obj, out and back in (routes coll_obj_export / coll_obj_import,
+  // collcreate.export_obj / import_obj): one object per collision node, in game space, its flags kept (2026-11-30)
+  const ob = el('div', null, 'Collision as .obj');
+  ob.style.cssText = 'font-size:11px;color:var(--gold);margin-top:6px';
+  box.append(ob);
+  const obr = row();
+  obr.append(btn('Export collision .obj', async () => {
+    const stem = (level.archive || 'level').split('/').pop().replace(/\.dat$/i, '').toLowerCase();
+    const q = `archive=${encodeURIComponent(level.archive)}` + (level.manifest ? `&manifest=${encodeURIComponent(level.manifest)}` : '')
+      + (level.area ? `&area=${encodeURIComponent(level.area)}` : '');
+    if (await saveFile('/api/coll_obj_export?' + q, `lvl_${stem}_collision.obj`))
+      toast(`Saved lvl_${stem}_collision.obj: this level's collision by itself, one object per collision node (game space, as the level .obj export).`, 'good');
+  }, 'This level’s collision only, as an .obj: one object per collision node, lined up with the whole-level .obj export'),
+  btn('Import collision .obj…', () => {
+    const inp = el('input'); inp.type = 'file'; inp.accept = '.obj';
+    inp.onchange = async () => {
+      const f = inp.files && inp.files[0];
+      if (!f) return;
+      const text = await f.text();
+      const body = { archive: level.archive, manifest: level.manifest, area: level.area, obj: text,
+                     replace: s.objReplace !== false, solid: true };
+      try {
+        const dry = await post('coll_obj_import', { ...body, dry: true });
+        if (dry.ok === false) throw new Error(dry.error_text);
+        if (!confirm(`Collision from ${f.name}?\n\n${dry.objects} object(s) → collision node(s), ${dry.triangles} triangles`
+          + (dry.flags ? ` (${dry.flags} with their flags from the export)` : '') + '.'
+          + (body.replace ? '\nThe level’s own collision is taken out first.' : '\nAdded to the level’s collision.')
+          + (dry.over_ps2 ? `\n\n⚠ More than ${dry.ps2_budget} triangles: the PS2 may not load the level (the Xbox has room).` : '')
+          + '\n\nCtrl+Z undoes it.')) return;
+        const r = await post('coll_obj_import', body);
+        if (r.ok === false) throw new Error(r.error_text);
+        s.lastWhere = r.where;
+        toast(`Collision from ${f.name}: ${r.nodes} node(s), ${r.triangles} triangles` + (r.removed ? `, ${r.removed} old taken out` : '') + '. Ctrl+Z undoes it.', 'good');
+        if (worldMode === 'off') setWorldMode('solid');
+        await reloadLevel(true, true);
+        refreshHistory();
+      } catch (err) { toast('Could not import the collision: ' + err.message, 'bad'); }
+    };
+    inp.click();
+  }, 'An .obj as this level’s collision: each object becomes a collision node (an exported file keeps each node’s flags)'));
+  box.append(obr);
+  box.append(chk('Import replaces the level’s collision', s.objReplace !== false, (v) => { s.objReplace = v; },
+                 'On: the level’s own collision nodes are taken out first (the .obj is all of it). Off: the .obj’s objects are added'));
+
   // new shapes
   box.append(small('New shape: pick one, then click where it stands — or draw one point by point.'));
   const sr = row();
@@ -7726,18 +7770,27 @@ let sndCatalog = null;
 const sndOpen = new Set(['Game and system', 'Menus']);
 const sndCase = {};                     // lower-case bank name -> its name in BANKS.DAT
 
+// Game: Xbox picked: the Xbox game's own banks (.xhd / .xbd, named as the PS2's) and its sounds (2026-11-30)
+let sndSide = null;
+let sndXboxOnly = new Set();
+const sndIsXbox = () => !!(window.rdrPlatform && window.rdrPlatform() === 'xbox');
 async function initAudioTab() {
-  if (sndBanks.length) return;
+  const side = sndIsXbox() ? 'xbox' : 'ps2';
+  if (sndBanks.length && sndSide === side) return;
+  sndSide = side; sndBanks = []; sndBank = null;
+  $('#sndList').innerHTML = ''; $('#sndInfo').textContent = '';
   try {
-    const r = await api('sounds');
+    const r = await api(side === 'xbox' ? 'xsound_banks' : 'sounds');
+    if (r.ok === false) throw new Error(r.error || 'no banks');
     sndBanks = r.banks || [];
+    sndXboxOnly = new Set((r.xbox_only || []).map((x) => x.toLowerCase()));
     for (const n of sndBanks) sndCase[n.toLowerCase()] = n;
   } catch (e) {
     $('#sndBanks').innerHTML = '';
     $('#sndBanks').append(el('div', 'pad muted', 'Could not list banks: ' + e.message));
     return;
   }
-  try { sndCatalog = await api('de_x_sound_catalog'); } catch (e) { sndCatalog = null; }
+  if (!sndCatalog) { try { sndCatalog = await api('de_x_sound_catalog'); } catch (e) { sndCatalog = null; } }
   $('#sndFilter').oninput = renderSndBanks;
   let findTimer = null;
   $('#sndFind').oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(findSounds, 250); };
@@ -7755,6 +7808,7 @@ function renderSndBanks() {
     for (const n of shown) {
       const row = el('div', 'row' + (n === sndBank ? ' sel' : ''));
       row.append(el('span', 'nm', n.replace(/\.bd$/i, '')));
+      row.style.display = 'flex'; row.style.gap = '6px';
       row.onclick = () => loadBank(n);
       box.append(row);
     }
@@ -7762,7 +7816,8 @@ function renderSndBanks() {
   }
   let any = false;
   for (const g of sndCatalog.groups) {
-    const banks = g.banks.filter((b) => !f || (b.title + ' ' + b.bd + ' ' + b.full).toLowerCase().includes(f));
+    const banks = g.banks.filter((b) => (!f || (b.title + ' ' + b.bd + ' ' + b.full).toLowerCase().includes(f))
+      && (sndSide !== 'xbox' || sndBanks.some((n) => n.toLowerCase() === b.bd.toLowerCase())));
     if (!banks.length) continue;
     any = true;
     const open = f || sndOpen.has(g.title);
@@ -7782,6 +7837,22 @@ function renderSndBanks() {
       row.style.display = 'flex'; row.style.gap = '6px';
       row.onclick = () => loadBank(n);
       box.append(row);
+    }
+  }
+  if (sndSide === 'xbox' && sndXboxOnly.size) {              // banks only the Xbox has
+    const extra = sndBanks.filter((n) => sndXboxOnly.has(n.toLowerCase()) && (!f || n.toLowerCase().includes(f)));
+    if (extra.length) {
+      any = true;
+      const head = el('div', 'row'); head.style.cssText = 'font-weight:600';
+      head.textContent = '▾ Only on the Xbox (' + extra.length + ')';
+      box.append(head);
+      for (const n of extra) {
+        const row = el('div', 'row' + (n === sndBank ? ' sel' : ''));
+        row.style.paddingLeft = '18px';
+        row.append(el('span', 'nm', n.replace(/\.bd$/i, '')));
+        row.onclick = () => loadBank(n);
+        box.append(row);
+      }
     }
   }
   if (!any) box.append(el('div', 'pad muted', 'No bank matches.'));
@@ -7823,6 +7894,7 @@ async function findSounds() {
 }
 
 async function loadBank(name) {
+  if (sndSide === 'xbox') return loadXboxBank(name);
   sndBank = name;
   renderSndBanks();
   const list = $('#sndList');
@@ -7884,6 +7956,12 @@ async function loadBank(name) {
     xb.style.cssText = 'font-size:11px;cursor:pointer';
     xb.title = 'Put a sound from the Xbox game’s own version of this bank here (made to fit; Ctrl+Z undoes it)';
     xb.onclick = () => xboxSoundDialog(name, s, (names[String(s.index)] || [])[0]);
+    // Game: Xbox picked: "ps2" -- this PS2 sound in place of its Xbox sound, in the Xbox's own bank (2026-11-30)
+    xb.classList.add('ps2-only');
+    const px = el('a', 'nm xbox-only', 'ps2');
+    px.style.cssText = 'font-size:11px;cursor:pointer';
+    px.title = 'Put this PS2 sound in the Xbox game’s own bank, in place of its Xbox sound (Ctrl+Z undoes it)';
+    px.onclick = () => ps2ToXboxDialog(name, s, (names[String(s.index)] || [])[0]);
     const td = (x, cls) => { const d = el('td', cls || ''); d.append(x); return d; };
     // the names the bank's definition gives this sound (several rows can play one sound)
     const nm = el('td');
@@ -7898,7 +7976,7 @@ async function loadBank(name) {
     tr.append(td(play), td(document.createTextNode('#' + s.index), 'muted'), nm,
               td(document.createTextNode(secs.toFixed(2) + ' s'), 'muted'),
               td(document.createTextNode((s.rate || '?') + ' Hz'), 'muted'),
-              td(dl), td(rep), td(xb));
+              td(dl), td(rep), (() => { const d = td(xb); d.append(px); return d; })());
     t.append(tr);
   }
   list.append(t);
@@ -8006,6 +8084,206 @@ async function xboxBankDialog(bank) {
   document.body.append(back);
 }
 if ($('#audXboxWeapons')) $('#audXboxWeapons').onclick = () => xboxBankDialog('snd_03.bd');
+
+// "ps2" on a bank's sound with Game: Xbox picked: the PS2 game's own sound in place of an Xbox sound of the Xbox's
+// own bank (the one the game's table pairs it with marked); xsound_from_ps2 -> the mod's Master/<bank>.xhd / .xbd
+async function ps2ToXboxDialog(bank, s, named) {
+  let r;
+  try { r = await api('xsound_list?mod=1&name=' + encodeURIComponent(bank) + '&index=' + s.index); } catch (e) { return toast(e.message, 'bad'); }
+  if (!r.ok) return toast(r.error || 'No Xbox bank', 'bad');
+  const short = bank.replace(/\.bd$/i, '');
+  const back = el('div');
+  back.style.cssText = 'position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+  const box = el('div');
+  box.style.cssText = 'width:min(620px,94vw);max-height:86vh;background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:14px 16px;display:flex;flex-direction:column;gap:8px';
+  const h = el('div', '', `${short} #${s.index}` + (named ? ` (${named.name})` : '') + ' on the Xbox');
+  h.style.cssText = 'font:var(--t-head);color:var(--title)';
+  const note = el('div', 'muted', 'Pick the Xbox sound it replaces (★ = the one the game’s own sound table pairs it with). ▶ to hear the Xbox’s; '
+    + 'the PS2 game’s sound goes in its place, at its own rate (a stereo pair gets it on both sides). The Xbox build gives it to the Xbox game.');
+  note.style.fontSize = '12px';
+  const hear = el('button', '', '▶ the PS2 sound');
+  hear.onclick = () => { const p = $('#sndPlayer'); p.src = `/api/sound_wav?game=1&name=${encodeURIComponent(bank)}&index=${s.index}`; p.play().catch(() => {}); };
+  const filt = el('input'); filt.placeholder = 'filter (e.g. pistol, shotgun)';
+  const list = el('div'); list.style.cssText = 'overflow:auto;flex:1;min-height:200px;border:1px solid var(--line)';
+  let pick = r.paired != null ? r.paired : null;
+  const rows = [];
+  r.entries.forEach((en, i) => {
+    const row = el('div');
+    row.style.cssText = 'display:flex;gap:8px;align-items:center;padding:3px 8px;cursor:pointer';
+    const play = el('button', '', '▶'); play.style.cssText = 'font-size:11px;padding:1px 7px';
+    play.onclick = (e) => { e.stopPropagation(); const p = $('#sndPlayer'); p.src = `/api/xsound_wav?mod=1&name=${encodeURIComponent(bank)}&keys=${en.keys.join(',')}&v=0&t=${Date.now()}`; p.play().catch(() => {}); };
+    const nm = el('span', '', (i === r.paired ? '★ ' : '') + en.name); nm.style.flex = '1';
+    row.append(play, nm, el('span', 'muted', `${en.secs.toFixed(2)} s · ${en.rate} Hz`));
+    row.onclick = () => { pick = i; rows.forEach((x, j) => { x.style.background = j === pick ? 'var(--selbg)' : ''; }); };
+    if (i === pick) row.style.background = 'var(--selbg)';
+    rows.push(row); list.append(row);
+  });
+  filt.oninput = () => { const q = filt.value.trim().toLowerCase(); rows.forEach((row, i) => { row.style.display = !q || r.entries[i].name.toLowerCase().includes(q) ? 'flex' : 'none'; }); };
+  const bar = el('div'); bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:6px';
+  const close = () => back.remove();
+  const cancel = el('button', '', 'Close'); cancel.onclick = close;
+  const go = el('button', 'primary', 'Put the PS2 sound here');
+  go.onclick = async () => {
+    if (pick == null) return toast('Pick the Xbox sound it replaces', 'bad');
+    const en = r.entries[pick];
+    const body = { name: bank, index: s.index, keys: en.keys };
+    go.disabled = true;
+    try {
+      const dry = await post('xsound_from_ps2', { ...body, dry: true });
+      if (!dry.ok) { go.disabled = false; return toast(dry.error || 'Refused', 'bad'); }
+      if (!confirm(`Put the PS2’s ${short} #${s.index} in place of the Xbox’s ${en.name}?\n\n${dry.secs} s at ${dry.rate} Hz`
+        + (en.keys.length > 1 ? ', on both sides of the stereo pair' : '') + '.\n\nThe Xbox build (Sync to Xbox) gives it to the Xbox game. Ctrl+Z undoes it.')) { go.disabled = false; return; }
+      const res = await post('xsound_from_ps2', body);
+      if (!res.ok) { go.disabled = false; return toast(res.error || 'Refused', 'bad'); }
+      toast(`The Xbox’s ${en.name} is the PS2’s ${short} #${s.index} now. Sync to Xbox to hear it. Ctrl+Z undoes it.`, 'good');
+      refreshHistory(); close();
+    } catch (e) { toast(e.message, 'bad'); go.disabled = false; }
+  };
+  bar.append(cancel, go);
+  const top = el('div'); top.style.cssText = 'display:flex;gap:8px;align-items:center'; top.append(hear, filt); filt.style.flex = '1';
+  box.append(h, note, top, list, bar);
+  back.append(box);
+  back.onclick = (ev) => { if (ev.target === back) close(); };
+  document.body.append(back);
+  if (pick != null) rows[pick].scrollIntoView({ block: 'center' });
+}
+
+// Game: Xbox picked: a bank as the Xbox game has it (the mod's copy when PS2 sounds or WAVs were put in): its own
+// sounds by their Xbox names, stereo pairs as one; ▶ / save / replace (a WAV) / ps2 (the PS2 game's sound here)
+async function loadXboxBank(name) {
+  sndBank = name;
+  renderSndBanks();
+  const list = $('#sndList');
+  list.innerHTML = '<div class="pad muted">Reading the Xbox bank…</div>';
+  let r;
+  try { r = await api('xsound_list?mod=1&name=' + encodeURIComponent(name)); } catch (e) { list.innerHTML = ''; return list.append(el('div', 'pad muted', 'Failed: ' + e.message)); }
+  list.innerHTML = '';
+  if (!r.ok) { $('#sndInfo').textContent = name; return list.append(el('div', 'pad muted', r.error || 'No Xbox bank.')); }
+  let title = '';
+  try { const nr = await api('de_x_sound_names?bd=' + encodeURIComponent(name)); title = nr.title ? nr.title + ' — ' : ''; } catch (e) { /* unnamed */ }
+  const short = name.replace(/\.bd$/i, '');
+  $('#sndInfo').textContent = `${title}${short} on the Xbox — ${r.entries.length} sounds · Xbox ADPCM`;
+  const t = el('table');
+  t.style.cssText = 'width:100%;font-size:12px';
+  const td = (x, cls) => { const d = el('td', cls || ''); if (typeof x === 'string') d.textContent = x; else d.append(x); return d; };
+  r.entries.forEach((en) => {
+    const url = `/api/xsound_wav?mod=1&name=${encodeURIComponent(name)}&keys=${en.keys.join(',')}&v=0&t=${Date.now()}`;
+    const tr = el('tr');
+    const play = el('button', '', '▶'); play.style.cssText = 'font-size:11px;padding:1px 7px';
+    play.onclick = () => { const p = $('#sndPlayer'); p.src = url; p.play().catch(() => {}); };
+    const nm = el('td'); nm.append(el('b', null, en.name));
+    if (en.ps2_name) nm.append(el('span', 'muted', ' · PS2: ' + en.ps2_name));
+    if (en.variants > 1) nm.append(el('span', 'muted', ` · ${en.variants} variants`));
+    const dl = el('a', 'nm', 'save'); dl.href = url; dl.download = en.name.replace(/[^\w.-]+/g, '_') + '.wav'; dl.style.cssText = 'font-size:11px;cursor:pointer';
+    const rp = el('a', 'nm', 'replace'); rp.style.cssText = 'font-size:11px;cursor:pointer';
+    rp.title = 'A WAV in place of this Xbox sound (a stereo pair gets it on both sides). Ctrl+Z undoes it.';
+    rp.onclick = () => replaceXboxSound(name, en);
+    const px = el('a', 'nm', 'ps2'); px.style.cssText = 'font-size:11px;cursor:pointer';
+    px.title = 'A sound of the PS2 game in place of this Xbox sound. Ctrl+Z undoes it.';
+    px.onclick = () => ps2IntoXboxDialog(name, en);
+    tr.append(td(play), td('keys ' + en.keys.join('/'), 'muted'), nm, td(en.secs.toFixed(2) + ' s', 'muted'),
+              td(en.rate + ' Hz', 'muted'), td(dl), td(rp), td(px));
+    t.append(tr);
+  });
+  list.append(t);
+}
+
+function replaceXboxSound(bank, en) {
+  const inp = el('input'); inp.type = 'file'; inp.accept = '.wav,audio/wav';
+  inp.onchange = async () => {
+    const f = inp.files && inp.files[0];
+    if (!f) return;
+    const buf = new Uint8Array(await f.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+    const body = { name: bank, keys: en.keys, wav_b64: btoa(bin) };
+    try {
+      const dry = await post('xsound_import_wav', { ...body, dry: true });
+      if (!dry.ok) return toast(dry.error || 'Refused', 'bad');
+      if (!confirm(`Put ${f.name} in place of the Xbox’s ${en.name}?\n\n${dry.secs} s at ${dry.rate} Hz, mono`
+        + (en.keys.length > 1 ? ', on both sides of the stereo pair' : '') + '.\n\nSync to Xbox gives it to the Xbox game. Ctrl+Z undoes it.')) return;
+      const res = await post('xsound_import_wav', body);
+      if (!res.ok) return toast(res.error || 'Refused', 'bad');
+      toast(`The Xbox’s ${en.name} is ${f.name} now. Sync to Xbox to hear it in game.`, 'good');
+      refreshHistory(); loadXboxBank(bank);
+    } catch (e) { toast(e.message, 'bad'); }
+  };
+  inp.click();
+}
+
+// "ps2" on an Xbox sound: pick the PS2 game's sound for it (★ = the one the game's own table pairs it with)
+async function ps2IntoXboxDialog(bank, en) {
+  let r, names = {};
+  try { r = await api('sounds?name=' + encodeURIComponent(bank)); } catch (e) { return toast(e.message, 'bad'); }
+  if (!r.ok) return toast(r.error || 'The PS2 has no ' + bank, 'bad');
+  try { const nr = await api('de_x_sound_names?bd=' + encodeURIComponent(bank)); names = nr.names || {}; } catch (e) { /* unnamed */ }
+  const short = bank.replace(/\.bd$/i, '');
+  const back = el('div');
+  back.style.cssText = 'position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+  const box = el('div');
+  box.style.cssText = 'width:min(620px,94vw);max-height:86vh;background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:14px 16px;display:flex;flex-direction:column;gap:8px';
+  const h = el('div', '', `A PS2 sound for the Xbox’s ${en.name}`);
+  h.style.cssText = 'font:var(--t-head);color:var(--title)';
+  const note = el('div', 'muted', `The PS2 game’s own sounds of ${short}. ▶ to hear; the one picked goes in place of the Xbox sound at its own rate`
+    + (en.keys.length > 1 ? ' (on both sides of the stereo pair)' : '') + '.' + (en.ps2_index != null ? ' ★ = the one the game’s sound table pairs it with.' : ''));
+  note.style.fontSize = '12px';
+  const filt = el('input'); filt.placeholder = 'filter';
+  const list = el('div'); list.style.cssText = 'overflow:auto;flex:1;min-height:200px;border:1px solid var(--line)';
+  let pick = en.ps2_index != null ? en.ps2_index : null;
+  const rows = [];
+  r.sounds.forEach((sd) => {
+    const nm0 = ((names[String(sd.index)] || [])[0] || {}).name || '(no name)';
+    const row = el('div');
+    row.style.cssText = 'display:flex;gap:8px;align-items:center;padding:3px 8px;cursor:pointer';
+    row.dataset.text = (nm0 + ' #' + sd.index).toLowerCase();
+    const play = el('button', '', '▶'); play.style.cssText = 'font-size:11px;padding:1px 7px';
+    play.onclick = (e) => { e.stopPropagation(); const p = $('#sndPlayer'); p.src = `/api/sound_wav?game=1&name=${encodeURIComponent(bank)}&index=${sd.index}`; p.play().catch(() => {}); };
+    const nm = el('span', '', (sd.index === en.ps2_index ? '★ ' : '') + '#' + sd.index + ' ' + nm0); nm.style.flex = '1';
+    row.append(play, nm);
+    row.onclick = () => { pick = sd.index; rows.forEach((x) => { x.style.background = +x.dataset.idx === pick ? 'var(--selbg)' : ''; }); };
+    row.dataset.idx = sd.index;
+    if (sd.index === pick) row.style.background = 'var(--selbg)';
+    rows.push(row); list.append(row);
+  });
+  filt.oninput = () => { const q = filt.value.trim().toLowerCase(); rows.forEach((x) => { x.style.display = !q || x.dataset.text.includes(q) ? 'flex' : 'none'; }); };
+  const bar = el('div'); bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:6px';
+  const close = () => back.remove();
+  const cancel = el('button', '', 'Close'); cancel.onclick = close;
+  const go = el('button', 'primary', 'Put the PS2 sound here');
+  go.onclick = async () => {
+    if (pick == null) return toast('Pick a PS2 sound', 'bad');
+    const body = { name: bank, index: pick, keys: en.keys };
+    go.disabled = true;
+    try {
+      const dry = await post('xsound_from_ps2', { ...body, dry: true });
+      if (!dry.ok) { go.disabled = false; return toast(dry.error || 'Refused', 'bad'); }
+      if (!confirm(`Put the PS2’s ${short} #${pick} in place of the Xbox’s ${en.name}?\n\n${dry.secs} s at ${dry.rate} Hz.\n\nSync to Xbox gives it to the Xbox game. Ctrl+Z undoes it.`)) { go.disabled = false; return; }
+      const res = await post('xsound_from_ps2', body);
+      if (!res.ok) { go.disabled = false; return toast(res.error || 'Refused', 'bad'); }
+      toast(`The Xbox’s ${en.name} is the PS2’s ${short} #${pick} now. Sync to Xbox to hear it in game.`, 'good');
+      refreshHistory(); close(); loadXboxBank(bank);
+    } catch (e) { toast(e.message, 'bad'); go.disabled = false; }
+  };
+  bar.append(cancel, go);
+  box.append(h, note, filt, list, bar);
+  back.append(box);
+  back.onclick = (ev) => { if (ev.target === back) close(); };
+  document.body.append(back);
+  const sel = rows.find((x) => +x.dataset.idx === pick);
+  if (sel) sel.scrollIntoView({ block: 'center' });
+}
+
+// the console switched: Media > Audio shows the other game's banks and streams
+window.addEventListener('rdr-platform', () => {
+  if ($('#audViewNote')) { const xb = sndIsXbox(), banksView = $('#audViewBanks') && $('#audViewBanks').classList.contains('on');
+    $('#audViewNote').textContent = banksView ? (xb ? 'the Xbox game’s sound effects, Xbox ADPCM' : 'short sound effects, SPU-ADPCM') : (xb ? 'the Xbox game’s streams (stream0–4.dat)' : '8,361 streams — 13.9 hours of voice, music and ambience'); }
+  const banksShown = $('#audioBanks') && $('#audioBanks').style.display !== 'none';
+  if (sndSide !== null) { sndBanks = []; sndSide = null; if (banksShown && $('#audioBanks').offsetParent) initAudioTab(); }
+  if (typeof streamGroups !== 'undefined' && streamGroups) {
+    streamGroups = null;
+    if ($('#audioStreams') && $('#audioStreams').style.display !== 'none' && $('#audioStreams').offsetParent) initStreamsView();
+  }
+});
 
 // "xbox" on a bank's sound: the Xbox game's own sounds of the bank (rdrstudio/xsound.py), each to hear, the one shaped
 // like this sound marked; the one picked goes in this sound's place (xsound_use: mono, resampled to fit, in place)
@@ -12331,7 +12609,7 @@ function showTab(name) {
   if (name === 'editor') resize();
   if (name === 'env') loadEnvList();
   if (name === 'anim') initAnimTab();
-  if (name === 'audio') initAudioTab();
+  if (name === 'audio') { initAudioTab(); if ($('#audioStreams') && $('#audioStreams').style.display !== 'none' && !streamGroups) initStreamsView(); }
   if (name === 'rules') initRulesTab();
   if (name === 'movies') { initMoviesTab(); initStillsTab(); }
   // Hook the replace controls once, the first time the tab is opened.
@@ -12969,7 +13247,8 @@ async function syncTo(target) {
 }
 if ($('#btnSyncPs2')) $('#btnSyncPs2').onclick = () => syncTo('ps2');
 if ($('#btnSyncXbox')) $('#btnSyncXbox').onclick = () => syncTo('xbox');
-if ($('#audSyncPs2')) $('#audSyncPs2').onclick = () => syncTo('ps2');     // Media > Audio, beside Xbox sounds -> PS2
+if ($('#audSyncPs2')) $('#audSyncPs2').onclick = () => syncTo('ps2');
+if ($('#audSyncXbox')) $('#audSyncXbox').onclick = () => syncTo('xbox');     // the same, Game: Xbox picked     // Media > Audio, beside Xbox sounds -> PS2
 refreshSideState();
 
 async function rebuildQueuedArchives() {
@@ -15610,16 +15889,17 @@ function setAudioView(which) {
   $('#audViewStreams').classList.toggle('on', !banks);
   $('#audioBanks').style.display = banks ? 'flex' : 'none';
   $('#audioStreams').style.display = banks ? 'none' : 'flex';
+  const xb = sndIsXbox();
   $('#audViewNote').textContent = banks
-    ? 'short sound effects, SPU-ADPCM'
-    : '8,361 streams — 13.9 hours of voice, music and ambience';
+    ? (xb ? 'the Xbox game’s sound effects, Xbox ADPCM' : 'short sound effects, SPU-ADPCM')
+    : (xb ? 'the Xbox game’s streams (stream0–4.dat)' : '8,361 streams — 13.9 hours of voice, music and ambience');
   if (banks) initAudioTab(); else initStreamsView();
 }
 
 async function initStreamsView() {
   if (streamGroups) return;
   const box = $('#strGroups');
-  box.innerHTML = '<div class="pad muted">Reading 8,361 stream headers…</div>';
+  box.innerHTML = '<div class="pad muted">Reading ' + (sndIsXbox() ? 'the Xbox game’s' : '8,361') + ' stream headers…</div>';
   let r;
   try {
     r = await api('streams_groups');
@@ -15654,7 +15934,7 @@ async function initStreamsView() {
   wireStreamAdd();
 
   const s = streamSummary;
-  $('#strInfo').textContent =
+  $('#strInfo').textContent = (sndIsXbox() ? 'Xbox game: ' : '') +
     `${(s.total || 0).toLocaleString()} streams · `
     + `${(s.hours || 0).toFixed(1)} hours · `
     + `${s.unreferenced} that no sound bank asks for`
@@ -15917,53 +16197,6 @@ function playStream(name) {
 }
 
 $('#audViewBanks').onclick = () => setAudioView('banks');
-// Media > Audio: the Xbox's sounds on the PS2 (2026-11-29) -- banks.dat's Sony banks and the sound definitions the
-// Xbox has differently or only, into the .dat folders (dataeditor_more.xbox_sounds_to_ps2); taken out again on asking
-$('#audXboxToPs2').onclick = async () => {
-  let st = { in_mod: 0 };
-  try { st = await post('de_x_xbox_sounds', { action: 'state' }); } catch (e) { toast(e.message, 'bad'); return; }
-  const back = el('div');
-  back.style.cssText = 'position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
-  const box = el('div');
-  box.style.cssText = 'width:min(560px,94vw);background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:14px 16px;display:flex;flex-direction:column;gap:8px';
-  const h = el('div', '', 'Xbox sounds on the PS2');
-  h.style.cssText = 'font:var(--t-head);color:var(--title)';
-  const p1 = el('div', 'muted', 'The two games share their voices and music. The Xbox has 10 level sound banks of its own, 3 more the PS2 lacks '
-    + '(the new ambience of Coach, Ghost Town and Sheriff’s Office at night) and different sound definitions (volumes, the level sound setups). '
-    + 'They are in the PS2’s own format: they are copied into your mod as they are, and the next Sync to PS2 puts them on the disc. '
-    + 'A sound file you changed yourself is left as it is.');
-  const p2 = el('div', 'muted', st.in_mod ? `${st.in_mod} Xbox sound file(s) are in your mod now.` : '');
-  // the Xbox-only ambience (3 new banks and the level setups that use them): apart, off -- with it in, the PS2 game
-  // hung loading into the main menu (2026-11-29)
-  // the two kinds apart (2026-11-30: finding which one hangs the PS2 loading into the main menu)
-  const kind = (label, tip) => { const l = el('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;font-size:12px'; const c = el('input'); c.type = 'checkbox'; c.checked = true; l.title = tip; l.append(c, el('span', null, label)); return [l, c]; };
-  const [bkL, bkB] = kind('Sound banks (banks.dat: the sounds themselves, 10 level banks)', 'The Xbox versions of 10 level sound banks (.bd / .hd)');
-  const [dfL, dfB] = kind('Sound definitions (snd_*.csv: which sound plays how loud, the level sound setups)', 'The Xbox versions of the sound definitions, in swat.dat and the level archives');
-  const exL = el('label'); exL.style.cssText = 'display:flex;gap:6px;align-items:flex-start;font-size:12px';
-  const exB = el('input'); exB.type = 'checkbox'; exB.checked = true;
-  exL.append(exB, el('span', null, 'Also the Xbox-only ambience (3 new sound banks for Coach, Ghost Town and Sheriff’s Office at night, and the level sound setups that use them).'));
-  const bar = el('div'); bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px';
-  const close = () => back.remove();
-  const cancel = el('button', '', 'Close'); cancel.onclick = close;
-  const undo = el('button', '', 'PS2’s own sounds back');
-  undo.disabled = !st.in_mod;
-  undo.onclick = async () => {
-    undo.disabled = true;
-    try { toast((await post('de_x_xbox_sounds', { action: 'undo' })).note, 'good'); close(); }
-    catch (e) { toast(e.message, 'bad'); undo.disabled = false; }
-  };
-  const go = el('button', 'primary', 'Put the Xbox sounds in');
-  go.onclick = async () => {
-    go.disabled = true; go.textContent = 'Copying…';
-    try { toast((await post('de_x_xbox_sounds', { action: 'apply', extras: exB.checked, banks: bkB.checked, defs: dfB.checked })).note, 'good'); close(); }
-    catch (e) { toast(e.message, 'bad'); go.disabled = false; go.textContent = 'Put the Xbox sounds in'; }
-  };
-  bar.append(undo, cancel, go);
-  box.append(h, p1, p2, bkL, dfL, exL, bar);
-  back.append(box);
-  back.onclick = (e) => { if (e.target === back) close(); };
-  document.body.append(back);
-};
 $('#audViewStreams').onclick = () => setAudioView('streams');
 
 // ============================================================== FILTERS

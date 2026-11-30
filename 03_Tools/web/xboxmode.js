@@ -26,7 +26,10 @@ let state = { platform: 'ps2' };
 function apply(st) {
   state = st || state;
   const xbox = state.platform === 'xbox';
+  const was = document.body.classList.contains('xbox-mode');
   document.body.classList.toggle('xbox-mode', xbox);
+  // the pages that show one console's files (Media > Audio) follow the switch
+  if (was !== xbox) window.dispatchEvent(new CustomEvent('rdr-platform', { detail: state.platform }));
   const sw = $('#deGameSel');
   if (sw) sw.value = state.platform;
   if (sw) {
