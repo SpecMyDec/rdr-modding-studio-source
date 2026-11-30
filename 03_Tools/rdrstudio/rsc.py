@@ -719,7 +719,7 @@ def _mod0_refs(payload):
     return list(table), refs
 
 
-def add_model(dst, src, src_index, label="", allow_rig_mismatch=False):
+def add_model(dst, src, src_index, label="", allow_rig_mismatch=False, into=None):
     """Copy the MOD0 at `src_index` of bundle `src` into `dst`, textures and
     all. -> (new dst bytes, report dict).
 
@@ -828,7 +828,15 @@ def add_model(dst, src, src_index, label="", allow_rig_mismatch=False):
             if r:
                 struct.pack_into("<I", payload, off, remap[r])
 
-    out, model_index = append_chunk(out, "MOD0", bytes(payload), label=label)
+    if into is not None:
+        # in place of the destination's MOD0 `into` (2026-11-29: another character's hat over this one's): its number
+        # kept, so the .rnt's name for it -- and the game's lookup by name -- still reach it
+        if not (0 <= into < len(Rsc(out, label=label).chunks)) or Rsc(out, label=label).chunks[into].tag != "MOD0":
+            raise ValueError("chunk %s of the destination is not a model" % into)
+        out = replace_chunk(out, into, bytes(payload), label=label)
+        model_index = into
+    else:
+        out, model_index = append_chunk(out, "MOD0", bytes(payload), label=label)
     report["model"] = model_index
     report["resource_index"] = model_index + 1
     return out, report
@@ -1020,3 +1028,67 @@ def find_rsc_names(dave, level_name):
     rest = [e.name for e in dave if e.ext == "rsc" and e.name not in seen
             and not e.name.endswith(("_nav.rsc", "_view.rsc"))]
     return areas + rest
+
+
+# ---------------------------------------------------------------- face morphs
+# MPH0 (a character's face expressions, read 2026-11-29 over the disc's 87 faces): u32 (u16 0x3A98, u16 vertex count =
+# the face MOD0's), u32, u32 names offset (20; 72 bytes a target name), u32 table offset, u32 end. The table: (u32,
+# u32 block offset) pairs to a 0. The blocks hold the face's BASE positions, every vertex in the face MOD0's order, three
+# VU-packed floats each: K + coordinate + a shift, K = 2^e * (1 + 1/256) for the float's exponent e (2056 for most
+# faces, 16448 for seven), the shift a multiple of 0.125 m per face and axis (mostly (0, 0, 0.125)). The targets before
+# the table are small plain-float differences. The game animates the face from these base positions, so a face moved in
+# its MOD0 alone springs back as it moves (the user's in-game test): the base is written again from the moved face.
+
+MPH_STEP = 0.125
+
+
+def mph_base_blocks(raw):
+    """[(start, end)] byte ranges of an MPH0's base-position blocks."""
+    n = struct.unpack_from("<I", raw, 0)[0] >> 16
+    tab, end = struct.unpack_from("<II", raw, 12)
+    offs, k = [], tab
+    while k + 8 <= len(raw):
+        a, b = struct.unpack_from("<II", raw, k)
+        if a == 0:
+            break
+        offs.append(b)
+        k += 8
+    spans = list(zip(offs, offs[1:] + [end]))
+    words = sum((e - s) // 4 for s, e in spans)
+    if words != 3 * n or any((e - s) % 12 for s, e in spans):
+        raise ValueError("this face's expressions are not laid out as read (%d words for %d points)" % (words, n))
+    return spans
+
+
+def _mph_k(f):
+    import math
+    e = math.floor(math.log2(f))
+    return 2.0 ** e * (1 + 1 / 256.0), 2.0 ** e, 2.0 ** (e + 1)
+
+
+def mph_resync(raw, verts):
+    """The MPH0 with its base positions written from `verts` (the face MOD0's points, in its order), each axis keeping
+    the face's own shift (measured against these points, to the nearest 0.125 m: a face moved before without its
+    expressions comes right too, if it moved less than 6 cm). -> bytes."""
+    n = struct.unpack_from("<I", raw, 0)[0] >> 16
+    if n != len(verts):
+        raise ValueError("the face has %d points and its expressions %d" % (len(verts), n))
+    spans = mph_base_blocks(raw)
+    words = [(o, struct.unpack_from("<f", raw, o)[0]) for s, e in spans for o in range(s, e, 4)]
+    if any(not f > 0 for _o, f in words):
+        raise ValueError("this face's expressions are not laid out as read")
+    vals = [f - _mph_k(f)[0] for _o, f in words]
+    shift = []
+    for k in range(3):
+        d = sorted(vals[3 * i + k] - verts[i][k] for i in range(n))[n // 2]
+        shift.append(round(d / MPH_STEP) * MPH_STEP)
+    out = bytearray(raw)
+    for i in range(n):
+        for k in range(3):
+            o, f = words[3 * i + k]
+            kk, lo, hi = _mph_k(f)
+            nf = kk + verts[i][k] + shift[k]
+            if not lo <= nf < hi:
+                raise ValueError("a face point is past what its expressions can hold")
+            struct.pack_into("<f", out, o, nf)
+    return bytes(out)

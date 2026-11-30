@@ -679,6 +679,7 @@ export async function pckPages(host, ctx) {
         props.append(tb);
         if (isPlace) props.append(el('div', 'muted', 'Stored as the game stores it: whole twips (1/20 px), scale and rotation in steps of 1/256. A placement the game stored without scale or rotation gets a new matrix that has them (the file grows a few bytes).'));
       }
+      props.append(opacityBox(path));
       const o = S.objects[leaf];
       if (o && o.type === 'text') props.append(textBox(leaf));
       if (o && o.type === 'edit') props.append(editBox(leaf));
@@ -700,6 +701,9 @@ export async function pckPages(host, ctx) {
         c.textContent = o.chars; props.append(c);
         props.append(fillBox(view.id));
       }
+      // a text picked in the tree: its lines here too (2026-11-29), as when it is clicked on the screen
+      if (o.type === 'text') props.append(textBox(view.id));
+      if (o.type === 'edit') props.append(editBox(view.id));
       if (o.type === 'sprite') props.append(el('div', 'muted', `${o.frames.length} frame(s). Click a thing in it to move it.`));
       if (o.type === 'shape') {
         for (const bid of [...new Set(o.fills.map((f) => f.bitmap).filter((x) => x != null))]) props.append(pictureBox(bid));
@@ -717,6 +721,45 @@ export async function pckPages(host, ctx) {
     props.append(el('div', 'muted', 'Edit texts the game fills in (scores, names, button prompts) show as their boxes only; tick "Show text boxes" to see them all.'));
   }
 
+  // ------------------------------------------------------------------ opacity (2026-11-29)
+  // how see-through the selected thing is: the colour transform of its innermost placement (or its button record's);
+  // the server gives a placement without one its own
+  function opacityBox(path) {
+    const tgt = [...path].reverse().find((p) => (p.kind === 'place' && p.it && p.it.cmd) || (p.kind === 'button' && p.rec));
+    const box = el('div');
+    box.style.cssText = 'border:1px solid var(--line);padding:6px;display:flex;flex-direction:column;gap:4px;margin-top:4px';
+    box.append(el('b', null, 'Opacity'));
+    if (!tgt) { box.append(el('div', 'muted', 'This is not placed in a way that can be made see-through.')); return box; }
+    const isBtn = tgt.kind === 'button';
+    const holder = isBtn ? tgt.rec : tgt.it.cmd;          // the command (or record) whose colour transform it is
+    const key = isBtn ? 'alphab' + tgt.rec.at : 'alpha' + tgt.it.cmd.at;
+    const cur = changes.get(key);
+    const now = cur ? cur.alpha : (holder.cx ? Math.max(0, Math.min(1, holder.cx.mul[3])) : 1);
+    const row = el('div'); row.style.cssText = 'display:flex;gap:8px;align-items:center';
+    const sl = el('input'); sl.type = 'range'; sl.min = '0'; sl.max = '100'; sl.step = '1'; sl.value = String(Math.round(now * 100)); sl.style.flex = '1';
+    const num = el('input'); num.type = 'number'; num.min = '0'; num.max = '100'; num.step = '1'; num.value = sl.value; num.style.width = '64px';
+    row.append(sl, num, el('span', 'muted', '%'));
+    const orig = holder.cx ? Math.max(0, Math.min(1, holder.cx.mul[3])) : 1;
+    const origCx = holder.cx ? JSON.parse(JSON.stringify(holder.cx)) : null;
+    const set = (pct) => {
+      const v = Math.max(0, Math.min(100, Math.round(pct))) / 100;
+      sl.value = num.value = String(Math.round(v * 100));
+      // the preview: the holder's colour transform as it will be (a tint kept)
+      const cx = origCx ? JSON.parse(JSON.stringify(origCx)) : { mul: [1, 1, 1, 1], add: [0, 0, 0, 0] };
+      cx.mul[3] = Math.round(v * 64) / 64;
+      holder.cx = cx;
+      if (!isBtn && tgt.it) tgt.it.cx = cx;
+      if (Math.abs(v - orig) < 1 / 128) { changes.delete(key); holder.cx = origCx; if (!isBtn && tgt.it) tgt.it.cx = origCx; }
+      else changes.set(key, isBtn ? { kind: 'alpha', button_at: tgt.rec.at, alpha: v } : { kind: 'alpha', at: tgt.it.cmd.at, alpha: v });
+      changed(); draw();
+    };
+    sl.oninput = () => set(+sl.value);
+    num.onchange = () => set(+num.value);
+    box.append(row, el('div', 'muted', '100% solid, 0% invisible. In steps of 1/64, as the game stores it.'
+      + (isBtn ? '' : ' Everything placed inside it fades with it.')));
+    return box;
+  }
+
   // ------------------------------------------------------------------ text, edited where it is
   const runText = (run) => { const f = S.objects[run.font]; return f && f.chars ? run.g.map(([gi]) => (gi >= 0 ? f.chars[gi] || '\ufffd' : '?')).join('') : ''; };
   function guessAlign(runs) {
@@ -732,26 +775,46 @@ export async function pckPages(host, ctx) {
     return font.sizes[k];
   }
   // the lines re-laid as the server will lay them: the font's advances plus the line's own letter spacing
+  // `want` laid in run r's font, size and letter spacing -> its glyphs [[index, advance]]
+  function layGlyphs(r, want) {
+    const font = S.objects[r.font];
+    const b = nearBlock(font, r.size);
+    const fa = (gi) => (b.glyphs[gi] ? Math.round(b.glyphs[gi][6] * r.size / 1024) : Math.round(r.size * 0.5));
+    const ds = r.g.map(([gi, a]) => a - fa(gi)).sort((x, y) => x - y);
+    const sp = ds.length ? ds[ds.length >> 1] : 0;
+    const g = [];
+    for (const ch of want) {
+      const gi = font.chars.indexOf(ch);
+      if (gi < 0 && ch === ' ') { if (g.length) g[g.length - 1][1] += Math.round(r.size * 0.27); continue; }
+      g.push([gi, gi < 0 ? Math.round(r.size * 0.55) : Math.max(0, fa(gi) + sp)]);
+    }
+    return g;
+  }
+  const runW = (r) => r.g.reduce((s, x) => s + x[1], 0);
   function relay(id, lines, align) {
     const o = S.objects[id];
-    o.runs = origRuns[id].map((r, i) => {
+    const orig = origRuns[id];
+    o.runs = orig.map((r, i) => {
       const want = lines[i] != null ? lines[i] : runText(r);
       if (want === runText(r)) return JSON.parse(JSON.stringify(r));
-      const font = S.objects[r.font];
-      const b = nearBlock(font, r.size);
-      const fa = (gi) => (b.glyphs[gi] ? Math.round(b.glyphs[gi][6] * r.size / 1024) : Math.round(r.size * 0.5));
-      const ds = r.g.map(([gi, a]) => a - fa(gi)).sort((x, y) => x - y);
-      const sp = ds.length ? ds[ds.length >> 1] : 0;
-      const g = [];
-      for (const ch of want) {
-        const gi = font.chars.indexOf(ch);
-        if (gi < 0 && ch === ' ') { if (g.length) g[g.length - 1][1] += Math.round(r.size * 0.27); continue; }
-        g.push([gi, gi < 0 ? Math.round(r.size * 0.55) : Math.max(0, fa(gi) + sp)]);
-      }
-      const ow = r.g.reduce((s, x) => s + x[1], 0), nw = g.reduce((s, x) => s + x[1], 0);
+      const g = layGlyphs(r, want);
+      const ow = runW(r), nw = g.reduce((s, x) => s + x[1], 0);
       const dx = align === 'center' ? Math.floor((ow - nw) / 2) : align === 'right' ? ow - nw : 0;
       return { ...r, x: r.x + dx, g };
     });
+    // lines added after the last ("Add a line", 2026-11-29): as the server lays them -- its font, size and colour,
+    // one line spacing further down, lined up as the text is
+    if (lines.length > orig.length && orig.length) {
+      const n = orig.length, last = orig[n - 1], laid = o.runs[n - 1];
+      const gap = n > 1 && last.y !== orig[n - 2].y ? last.y - orig[n - 2].y : Math.round(last.size * 1.2);
+      lines.slice(n).forEach((want, j) => {
+        if (!want.trim()) return;
+        const g = layGlyphs(last, want);
+        const nw = g.reduce((s, x) => s + x[1], 0), lw = runW(laid);
+        const x = laid.x + (align === 'center' ? Math.floor((lw - nw) / 2) : align === 'right' ? lw - nw : 0);
+        o.runs.push({ ...JSON.parse(JSON.stringify(last)), x, y: last.y + gap * (j + 1), g });
+      });
+    }
   }
   function missingNote(chars) {
     const d_ = el('div');
@@ -780,19 +843,41 @@ export async function pckPages(host, ctx) {
       box.append(inp);
       return inp;
     });
+    // "Add a line" (2026-11-29): new lines under the last, in its font, size and colour
+    const extra = [];
+    const addB = el('button', '', '+ Add a line');
+    addB.style.cssText = 'align-self:flex-start;font-size:12px';
+    addB.title = 'A new line under the last one, in its font, size and colour, lined up as the text is';
+    const addLine = (v) => {
+      const inp = el('input'); inp.style.width = '100%'; inp.placeholder = 'new line'; inp.value = v || '';
+      inp.oninput = () => sync();
+      addB.before(inp);
+      extra.push(inp);
+      return inp;
+    };
+    box.append(addB);
+    if (!orig.length) addB.disabled = true;
+    for (const v of (cur && cur.lines ? cur.lines.slice(orig.length) : [])) addLine(v);
+    addB.onclick = () => { addLine('').focus(); sync(); };
     const sync = () => {
-      const lines = inputs.map((x) => x.value);
-      const same = lines.every((v, i) => v === runText(orig[i])) && alignSel.value === guessed;
+      const added = extra.map((x) => x.value);
+      while (added.length && !added[added.length - 1].trim()) added.pop();     // empty lines at the end: none
+      const lines = inputs.map((x) => x.value).concat(added);
+      const same = !added.length && lines.every((v, i) => v === runText(orig[i])) && alignSel.value === guessed;
       if (same) changes.delete('text' + id); else changes.set('text' + id, { kind: 'text', id: +id, lines, align: alignSel.value });
       relay(id, lines, alignSel.value);
       const miss = new Set();
-      orig.forEach((r, i) => { const f = S.objects[r.font]; for (const ch of lines[i]) if (ch !== ' ' && !(f.chars || '').includes(ch)) miss.add(ch); });
+      lines.forEach((v, i) => {
+        const r = orig[Math.min(i, orig.length - 1)];
+        const f = S.objects[r.font];
+        for (const ch of v) if (ch !== ' ' && !(f.chars || '').includes(ch)) miss.add(ch);
+      });
       note.replaceChildren(missingNote([...miss]));
       changed(); draw();
     };
     inputs.forEach((x) => { x.oninput = sync; });
     alignSel.onchange = sync;
-    box.append(note, el('div', 'muted', 'No length limit: a text longer than its room moves to the end of the file (it grows). One box per line, as the screen has them.'));
+    box.append(note, el('div', 'muted', 'No length limit: a text longer than its room moves to the end of the file (it grows). One box per line; "+ Add a line" puts a new one under the last.'));
     return box;
   }
   function editBox(id) {
@@ -1005,7 +1090,7 @@ export async function pckPages(host, ctx) {
     const o = S.objects[bid];
     const box = el('div');
     box.style.cssText = 'border:1px solid var(--line);padding:6px;display:flex;flex-direction:column;gap:6px';
-    box.append(el('b', null, `Bitmap ${bid} · ${o.w}×${o.h} · ${o.colors || '?'} colours${replaced.has(bid) ? ' · replaced (not saved)' : ''}`));
+    box.append(el('b', null, `Bitmap ${bid} · ${o.w}×${o.h} · ${o.xbox_format ? 'Xbox ' + o.xbox_format : (o.colors || '?') + ' colours'}${replaced.has(bid) ? ' · replaced (not saved)' : ''}`));
     const pv = el('img');
     pv.src = replaced.get(bid) || `/api/de_x_pck_image?${q}&kind=bitmap&id=${bid}&v=${version}`;
     pv.style.cssText = 'max-width:100%;max-height:200px;object-fit:contain;align-self:flex-start;background:repeating-conic-gradient(#555 0 25%, #444 0 50%) 0 0/12px 12px';
@@ -1016,8 +1101,10 @@ export async function pckPages(host, ctx) {
     ex.style.cssText = 'padding:3px 8px;border:1px solid var(--line);border-radius:4px;text-decoration:none;color:var(--ink)';
     const modeSel = el('select');
     modeSel.append(new Option('Made the old picture\'s size (the file keeps its size)', 'resize'));
-    modeSel.append(new Option('Its own resolution, where the old one was', 'fit'));
-    modeSel.append(new Option('Its own size (what shows it is resized to match)', 'own'));
+    if (!o.xbox_format) {        // an Xbox picture is written over its old one only (its DXT texture in place)
+      modeSel.append(new Option('Its own resolution, where the old one was', 'fit'));
+      modeSel.append(new Option('Its own size (what shows it is resized to match)', 'own'));
+    }
     const pend = changes.get('bitmap' + bid);
     modeSel.value = pend && pend.mode ? pend.mode : 'resize';
     modeSel.onchange = () => { const c = changes.get('bitmap' + bid); if (c) { c.mode = modeSel.value; changed(); } };

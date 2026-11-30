@@ -14,6 +14,12 @@ From the level's collision (game space, y up):
 3. one connected network, cut at its junctions so lines meet at their END points (as the shipped ones), at most
    MAX_POINTS points / MAX_LINES lines (wider spacing until it fits). The first version made rows and columns crossing
    mid-line, 1,533 points in 29 pieces, and the game froze as the AI started (2026-11-18).
+
+Avoid steep cliffs (2026-11-28, the user's: characters ran off cliffs, or tried to run up ones too steep): a point
+only on ground no steeper than `max_angle`, and every join walked in steps of about a metre -- at each step there must
+be ground to stand on within a step's rise or fall of the last (no drop, no wall), the ground no steeper than
+`max_angle`, and the rise between steps within that angle. Without it, a join only compared its two END heights (up to
+70% of the spacing: 7 m over a 10 m join), so a path could cross straight over a cliff's edge or up its face.
 """
 import math
 
@@ -99,8 +105,76 @@ MAX_LINES = 500
 MIN_ISLAND = 8         # a separate piece with fewer points is left out (the AI cannot reach it from the rest)
 
 
-def _lattice(g, bounds, spacing, head, step, max_slope):
-    """(nodes {(i, j, layer): point}, edges [(node, node)]) of the walkable grid at `spacing`."""
+FLAT_NY = 0.9          # ground this level (about 25 degrees) may have a step (a kerb, a stair) in it
+TOLERANCE = 0.15       # metres: the collision's own unevenness between two samples
+
+
+def _ground_at(g, x, z, prev, ds, step, tan_max, ny_min):
+    """The walkable height at (x, z) that carries on from `prev` over a run of ds: within the angle's rise (plus the
+    collision's unevenness), or a step's height onto level ground; None if there is none (a drop, a wall face,
+    ground too steep)."""
+    reach = ds * tan_max + TOLERANCE
+    best = None
+    for h, ny in g.column(x, z):
+        if ny < ny_min:
+            continue
+        d = abs(h - prev)
+        if d > reach and not (d <= step and ny >= FLAT_NY):
+            continue
+        if best is None or d < abs(best - prev):
+            best = h
+    return best
+
+
+def _ground_path_ok(g, p, q, step, tan_max, ny_min, every=0.5):
+    """Whether the ground runs on from p to q with no drop, wall or slope steeper than the angle (tan_max) on the
+    way: walked every `every` metres, at each the walkable surface nearest the last height. A step's rise is only
+    allowed onto level ground (a kerb, stairs) -- it is not added to every sample, which made 35 degrees act as ~52."""
+    dx, dz = q[0] - p[0], q[2] - p[2]
+    run = math.hypot(dx, dz)
+    n = max(1, int(math.ceil(run / every)))
+    ds = run / n
+    prev = p[1] - 0.05
+    for k in range(1, n + 1):
+        t = k / n
+        h = _ground_at(g, p[0] + dx * t, p[2] + dz * t, prev, ds, step, tan_max, ny_min)
+        if h is None:
+            return False
+        prev = h
+    return abs(prev - (q[1] - 0.05)) <= step + 0.1
+
+
+EDGE_MARGIN = 2.0      # metres: a point this near a cliff's edge (a drop on any side) is not used
+
+
+def _near_edge(g, x, h, z, step, tan_max, ny_min, margin=EDGE_MARGIN):
+    """Whether ground at (x, h, z) is within `margin` of a drop: in any of 8 directions the ground stops carrying on
+    and there IS something lower there (a wall, or the map's end -- nothing at all -- is not a drop)."""
+    for k in range(8):
+        a = k * math.pi / 4
+        ux, uz = math.cos(a), math.sin(a)
+        prev = h
+        n = max(1, int(math.ceil(margin / 0.5)))
+        ds = margin / n
+        for i in range(1, n + 1):
+            px, pz = x + ux * ds * i, z + uz * ds * i
+            nxt = _ground_at(g, px, pz, prev, ds, step, tan_max, ny_min)
+            if nxt is None:
+                if any(hh < prev - step for hh, _ny in g.column(px, pz)):
+                    return True                         # the ground falls away: a cliff's edge
+                break                                   # a wall or the map's end: not a drop
+            prev = nxt
+    return False
+
+
+def _lattice(g, bounds, spacing, head, step, max_slope, cliffs=None):
+    """(nodes {(i, j, layer): point}, edges [(node, node)]) of the walkable grid at `spacing`. cliffs: None, or
+    the steepest ground (degrees) a path may go on -- every join walked to keep off cliffs (see the top)."""
+    ny_min, tan_max = UP_N, None
+    if cliffs is not None:
+        ang = max(5.0, min(60.0, float(cliffs)))
+        ny_min = math.cos(math.radians(ang))             # (was capped at 45 degrees: 45 and up all came out the same)
+        tan_max = math.tan(math.radians(ang))
     x0, z0, x1, z1 = bounds
     ni = int((x1 - x0) / spacing) + 1
     nj = int((z1 - z0) / spacing) + 1
@@ -112,7 +186,7 @@ def _lattice(g, bounds, spacing, head, step, max_slope):
             col = g.column(x, z)
             got = []
             for k, (h, ny) in enumerate(col):
-                if ny < UP_N:
+                if ny < ny_min:
                     continue
                 above = [hh for hh, _n in col[k + 1:] if hh > h + 0.05]
                 if above and above[0] - h < head:
@@ -120,6 +194,8 @@ def _lattice(g, bounds, spacing, head, step, max_slope):
                 if got and h - got[-1] < 0.05:
                     continue
                 got.append(h)
+            if tan_max is not None:                         # off the edges of cliffs
+                got = [h for h in got if not _near_edge(g, x, h, z, step, tan_max, ny_min)]
             for li, h in enumerate(got):
                 nodes[(i, j, li)] = (x, h + 0.05, z)
             if got:
@@ -133,9 +209,11 @@ def _lattice(g, bounds, spacing, head, step, max_slope):
                 continue
             best = min(range(len(other)), key=lambda k: abs(other[k] - p[1]))
             q = nodes[(i + di, j + dj, best)]
-            if abs(q[1] - p[1]) > max(step, spacing * max_slope):
+            if abs(q[1] - p[1]) > max(step, spacing * (max_slope if tan_max is None else min(max_slope, tan_max))):
                 continue
             if any(g.blocked((p[0], p[1] + hh, p[2]), (q[0], q[1] + hh, q[2])) for hh in (0.5, 1.2)):
+                continue
+            if tan_max is not None and not _ground_path_ok(g, p, q, step, tan_max, ny_min):
                 continue
             edges.append(((i, j, li), (i + di, j + dj, best)))
     return nodes, edges
@@ -197,10 +275,11 @@ def _network(nodes, edges):
     return out
 
 
-def generate(tris, spacing=10.0, head=1.8, step=0.6, max_slope=0.7, bounds=None):
+def generate(tris, spacing=10.0, head=1.8, step=0.6, max_slope=0.7, bounds=None, cliffs=None):
     """Polylines [[(x, y, z), ...]] over the walkable ground of collision triangles [((x,y,z), (x,y,z), (x,y,z))],
     joined at their end points, within the shipped networks' size (spaced wider until they fit).
-    bounds: (x0, z0, x1, z1) to keep to (default: the collision's own box)."""
+    bounds: (x0, z0, x1, z1) to keep to (default: the collision's own box). cliffs: None, or the steepest ground in
+    degrees a path may cross (Avoid steep cliffs)."""
     if not tris:
         return []
     g = _Grid(tris)
@@ -210,7 +289,7 @@ def generate(tris, spacing=10.0, head=1.8, step=0.6, max_slope=0.7, bounds=None)
         bounds = (min(xs), min(zs), max(xs), max(zs))
     sp = float(spacing)
     for _try in range(12):
-        nodes, edges = _lattice(g, bounds, sp, head, step, max_slope)
+        nodes, edges = _lattice(g, bounds, sp, head, step, max_slope, cliffs)
         out = _network(nodes, edges)
         if sum(len(l) for l in out) <= MAX_POINTS and len(out) <= MAX_LINES:
             generate.spacing_used = sp

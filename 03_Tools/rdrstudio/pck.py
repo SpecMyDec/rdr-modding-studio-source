@@ -51,10 +51,17 @@ class Pck:
             raise PckError('too small to be a .pck')
         self.base, one, zero, size = struct.unpack_from('<4I', data, 0)
         if size != len(data) - 16 or one != 1:
-            raise PckError('not a PS2 .pck (its header does not match its size)')
+            raise PckError('not a .pck / .xck (its header does not match its size)')
         self.head = bytes(data[:16])
         self.d = bytearray(data[16:])
-        if self.d[0] != 0:
+        # THE XBOX'S .xck (2026-11-28): the same objects at the same field offsets, but every object starts with
+        # its vtable and then its type byte (the PS2's: type byte, then vtable) -- so the type is at +4 -- and the
+        # pointers are the Xbox's load address's. Its bitmaps are the Xbox's formats.
+        if self.d[0] == 0:
+            self.xbox, self.T = False, 0
+        elif self.d[4] == 0 and self.d[5:8] == bytes((PAD, PAD, PAD)):
+            self.xbox, self.T = True, 4
+        else:
             raise PckError('the root object is not at the start')
         self.width, = struct.unpack_from('<f', self.d, 28)
         self.height, = struct.unpack_from('<f', self.d, 36)
@@ -64,7 +71,7 @@ class Pck:
         for i in range(n):
             q = self.u32(lst + 4 * i)
             if q and self.inside(q):
-                self.objects[i] = (self.d[self.off(q)], self.off(q))
+                self.objects[i] = (self.d[self.off(q) + self.T], self.off(q))
         self.fonts = {}
         for i, (t, o) in self.objects.items():
             if t == 5:
@@ -245,7 +252,7 @@ class Pck:
             raise PckError('object %s is not a static text' % oid)
         recs, s, e = self.records(o)
         runs = [r for r in recs if r[0] == 'glyphs']
-        if len(lines) != len(runs):
+        if len(lines) < len(runs):
             raise PckError('text %d has %d lines, not %d' % (oid, len(runs), len(lines)))
         if align == 'keep':
             align = guess_align(self.texts_one(oid))
@@ -253,6 +260,8 @@ class Pck:
         font = size = None
         k = 0
         last_x = None                       # index in `new` of the x record before the run, to move it
+        cur_x = cur_y = 0                   # where the runs are (for lines added after the last: 2026-11-29)
+        ys, last = [], None                 # each run's y; the last run: (x, width, its old glyphs)
         for r in recs:
             if r[0] == 'font':
                 font, size = r[1], r[2]
@@ -260,10 +269,11 @@ class Pck:
                 continue
             if r[0] == 'x':
                 last_x = len(new)
+                cur_x = r[1]
                 new.append(r)
                 continue
             if r[0] == 'y':
-                last_x = None if last_x is None else last_x
+                cur_y = r[1]
                 new.append(r)
                 continue
             if r[0] != 'glyphs':
@@ -273,18 +283,39 @@ class Pck:
             old = ''.join(chars[gi] if gi < len(chars) else '�' for gi, _a in r[1])
             want = lines[k]
             k += 1
+            ys.append(cur_y)
             if want == old:
                 new.append(r)
+                last = (cur_x, sum(a for _g, a in r[1]), r[1])
                 last_x = None
                 continue
             glyphs = self.lay(font, size, want, r[1])
+            x_now = cur_x
             if align in ('center', 'right') and last_x is not None:
                 dw = sum(a for _g, a in r[1]) - sum(a for _g, a in glyphs)
                 kind, xv = new[last_x]
-                new[last_x] = (kind, max(-32768, min(32767, xv + (dw // 2 if align == 'center' else dw))))
+                x_now = max(-32768, min(32767, xv + (dw // 2 if align == 'center' else dw)))
+                new[last_x] = (kind, x_now)
+            last = (x_now, sum(a for _g, a in glyphs), r[1])
             if glyphs:
                 new.append(('glyphs', glyphs))
             last_x = None
+        # lines added after the last ("Add a line"): its font and colour, one line spacing further down (the gap
+        # between the last two lines, else 1.2 x the size), lined up as the text is
+        if last is not None and size:
+            gap = ys[-1] - ys[-2] if len(ys) > 1 and ys[-1] != ys[-2] else int(size * 1.2)
+            lx, lw, lold = last
+            y = ys[-1]
+            for want in lines[len(runs):]:
+                y += gap
+                if not want.strip():
+                    continue
+                glyphs = self.lay(font, size, want, lold)
+                w = sum(a for _g, a in glyphs)
+                x = lx + ((lw - w) // 2 if align == 'center' else (lw - w) if align == 'right' else 0)
+                new += [('x', max(-32768, min(32767, x))), ('y', max(-32768, min(32767, y))), ('glyphs', glyphs)]
+        elif len(lines) > len(runs):
+            raise PckError('text %d has no line to add a line after' % oid)
         data = pack_records(new)
         room = (e - s) + self.room_after(e)
         if len(data) > room:

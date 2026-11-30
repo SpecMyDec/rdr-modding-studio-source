@@ -22,7 +22,7 @@ FORMAT = "rdrmod/1"
 
 
 class Entry:
-    __slots__ = ("seq", "when", "archive", "file", "label", "data", "group")
+    __slots__ = ("seq", "when", "archive", "file", "label", "data", "group", "side")
 
     def __init__(self, seq, archive, file, data, label="", when=None, group=None):
         self.seq = seq
@@ -34,6 +34,8 @@ class Entry:
         # Entries sharing a group undo together. One weapon edit touches 62
         # copies of swat.guns; that is one action to a user, not 62.
         self.group = group
+        # 'xbox': made with Game: Xbox picked -- into the mod's .dat folder, not the PS2 working disc (2026-11-29)
+        self.side = None
 
     @property
     def key(self):
@@ -44,15 +46,19 @@ class Entry:
                  file=self.file, label=self.label, size=len(self.data),
                  group=self.group,
                  sha256=hashlib.sha256(self.data).hexdigest()[:16])
+        if self.side:
+            d["side"] = self.side
         if with_data:
             d["data_b64"] = base64.b64encode(self.data).decode("ascii")
         return d
 
     @staticmethod
     def from_json(d):
-        return Entry(d["seq"], d["archive"], d["file"],
-                     base64.b64decode(d["data_b64"]), d.get("label", ""),
-                     d.get("when"), d.get("group"))
+        e = Entry(d["seq"], d["archive"], d["file"],
+                  base64.b64decode(d["data_b64"]), d.get("label", ""),
+                  d.get("when"), d.get("group"))
+        e.side = d.get("side")
+        return e
 
 
 class Journal:
@@ -154,6 +160,7 @@ class Journal:
                     break
                 if e.key not in seen:          # the newest entry of each file is the state it must be in
                     seen.add(e.key)
+                    self.current = e
                     try:
                         now = read(e.archive, e.file)
                     except Exception:                       # noqa: BLE001
@@ -188,7 +195,9 @@ class Journal:
                 raise ValueError(
                     "cannot undo %s :: %s -- no vanilla copy to fall back to"
                     % (e.archive, e.file))
+            self.current = e
             write(e.archive, e.file, prev)
+            self.current = None
             self.entries.pop()
             undone.append(e)
             if e.group is None:
@@ -206,7 +215,9 @@ class Journal:
             return None
         batch = self.redo_stack.pop()
         for e in batch:
+            self.current = e
             write(e.archive, e.file, e.data)
+            self.current = None
             self.entries.append(e)
         self._autosave(force=True)
         last = batch[-1]

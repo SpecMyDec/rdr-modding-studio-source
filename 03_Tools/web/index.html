@@ -791,7 +791,7 @@
   #tab-dataeditor .de-dot{width:8px;height:8px;border-radius:50%;flex:none;background:transparent}
   #tab-dataeditor .de-dot.pending{background:var(--rust)}
   #tab-dataeditor .de-dot.built{background:var(--grn)}
-  #tab-dataeditor .de-inj{margin-left:auto;color:var(--blue);font-size:11px}
+  #tab-dataeditor .de-inj{margin-left:auto;color:var(--blue);font-size:11px;flex:none}
   #tab-dataeditor #deTable{width:100%;border-collapse:collapse}
   #tab-dataeditor #deTable td, #tab-dataeditor #deTable th{padding:3px 8px;text-align:left;border-bottom:1px solid var(--line)}
   #tab-dataeditor #deTable td.num, #tab-dataeditor #deTable th.num{text-align:right}
@@ -1008,6 +1008,10 @@ try {
     <!-- Build: the changes waiting to go on the disc (queued rebuilds, Data Editor
          mods not built yet). Greyed out when there are none. -->
     <button id="btnBuild" disabled title="Nothing to build: every change is on the working disc">Build</button>
+    <!-- one side at a time (2026-11-29): with Game: Xbox picked edits go to the mod only (PCSX2 may keep running);
+         these put the mod on the other game -->
+    <button id="btnSyncPs2" title="Put the mod on the PS2 working disc (a PS2 build): the edits made with Game: Xbox picked go on it too. PCSX2 must be closed." style="display:none">Sync to PS2</button>
+    <button id="btnSyncXbox" title="Put the mod into the Xbox game (an Xbox build): the edits made with Game: PS2 picked reach it too." style="display:none">Sync to Xbox</button>
     <!-- @feature:emulator -->
     <button id="btnPlay" title="Start the game in PCSX2.">Play</button>
     <!-- @end:emulator -->
@@ -1917,8 +1921,8 @@ try {
         <div class="pad">
           <div class="muted" style="font-size:11px; line-height:1.55;
                                     margin-bottom:7px">
-            Export a part to OBJ, reshape it in Blender, import it back.
-            Move vertices only.
+            The whole character goes in as an .rsc (from the RDR Blender add-on).
+            Any part downloads as an OBJ; hats and faces can also be imported back as an OBJ.
           </div>
           <div id="crParts"></div>
         </div>

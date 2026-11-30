@@ -233,7 +233,38 @@ def convert_model(data, name, to_xbox, mods_files, games, notes):
     if pos is None:
         notes.append(f'{name}: no skeleton ({model_code(os.path.splitext(name)[0])}.skel) found: copied unmoved')
         return data
+    rel = is_bone_relative(m, pos)
+    if rel is not None and rel != to_xbox:
+        # already the target game's way (2026-11-29: an .xmod copied unmoved by an older conversion held the PS2's
+        # bone relative positions; moved again, the character came out 0.7 m tall and in pieces)
+        way = 'bone relative (the PS2' if rel else 'in model space (the Xbox'
+        notes.append(f"{name}: its positions are already {way}'s way): copied as it is")
+        return data
     return mod.write(rebase(m, pos, to_xbox))
+
+
+def is_bone_relative(model, positions):
+    """Are a skinned model's positions bone relative (the PS2's way) rather than in model space (the Xbox's)? Each
+    vertex sits near its bone: bone relative positions are near 0, model space ones near the bone's position.
+    -> True / False, None when it cannot tell."""
+    from rdrformats import builder
+    try:
+        tris, _m = builder.triangles_of(model)
+    except Exception:                                   # noqa: BLE001
+        return None
+    near_zero = near_bone = 0.0
+    n = 0
+    for t in tris[::max(1, len(tris) // 2000)]:
+        for c in t.corners:
+            if not 0 <= c.bone < len(positions):
+                continue
+            b = positions[c.bone]
+            near_zero += sum(x * x for x in c.position) ** 0.5
+            near_bone += sum((c.position[k] - b[k]) ** 2 for k in range(3)) ** 0.5
+            n += 1
+    if not n or abs(near_zero - near_bone) < 0.05 * n:   # the bones near the origin: either reads the same
+        return None
+    return near_zero < near_bone
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -267,6 +298,39 @@ def read_bundle(data, names_data, from_xbox):
             mesh = ps2rsc.read_mod0(chunks[num - 1].data)
             meshes.append((name, ps2rsc.to_model(mesh, tex_names)))
     return textures, meshes
+
+
+def bundle_from_mods(mods, textures, notes):
+    """A PS2 character bundle (.rsc, .rnt) from loose models and textures (2026-11-29: Add Character given the
+    Workbench's Xbox copies of a character -- <code>_lod_01.xmod and <name>.png.xtex, no bundle): mods [(file name,
+    PS2 .mod bytes, bone relative)], textures {file name: .tex bytes}. Each mesh is named as its file (lod order);
+    each texture a material names is looked up by name (case aside) among the files, .png.tex / .tex both."""
+    from rdrformats import mod as modfmt, tex as texfmt, ps2rsc
+    by_name = {}
+    for n, d in textures.items():
+        low = n.lower()
+        for ext in ('.xtex', '.tex'):
+            if low.endswith(ext):
+                by_name[low[:-len(ext)]] = d
+                break
+    meshes, wanted = [], []
+    for n, d in sorted(mods, key=lambda x: x[0].lower()):
+        m = modfmt.read(d)
+        meshes.append((os.path.splitext(os.path.basename(n))[0], m))
+        for mt in m.materials:
+            for t in mt.textures[:1]:
+                if t and t.lower() not in [w.lower() for w in wanted]:
+                    wanted.append(t)
+    if not meshes:
+        raise ValueError('no model (.mod / .xmod) among the files')
+    texs = []
+    for t in wanted:
+        d = by_name.get(t.lower()) or by_name.get(os.path.splitext(t)[0].lower())
+        if d is None:
+            notes.append(f'{t}: no texture file of that name among your files: drawn untextured')
+            continue
+        texs.append((t, fit_ps2(texfmt.read(d).image)))
+    return ps2rsc.build(texs, meshes)
 
 
 def fit_ps2(rgba, side=256):
@@ -344,6 +408,37 @@ def level_textures(chunks, xbox):
             continue
         out[i] = (name, rgba)
     return out
+
+
+def downscale_level_textures(data, factor=2):
+    """A PS2 level bundle (.rsc) with every texture made `factor` times smaller on each side (16 x 16 at least, the
+    PS2 swizzle's least), each chunk kept at its number -- for a level too big for the PS2 (2026-11-29: textures are
+    what fill its 4 MB of video memory; screen artifacts, or no load at all). -> (bytes, textures made smaller,
+    texture bytes before, after)."""
+    from rdrformats import rsc, ps2rsc, rscwrite
+    import ps2build as PB
+    X = rsc.read_chunks(data)
+    chunks = [(c.tag, c.data) for c in X]
+    before = sum(len(c.data) for c in X if c.tag in ('MIP0', 'PAL0'))
+    done = 0
+    for i, (name, rgba) in level_textures(X, False).items():
+        if rgba is None:
+            continue
+        h, w = rgba.shape[:2]
+        nw, nh = max(16, w // factor), max(16, h // factor)
+        if (nw, nh) == (w, h):
+            continue
+        pal, mip = struct.unpack_from('<II', chunks[i - 1][1], 0x90)
+        if not (0 < pal <= len(chunks) and 0 < mip <= len(chunks)):
+            continue
+        try:
+            trip = ps2rsc.texture_chunks(name, PB.resize_to(rgba, nw, nh), pal, mip, level=True)
+        except Exception:                                   # noqa: BLE001
+            continue
+        chunks[mip - 1], chunks[pal - 1], chunks[i - 1] = trip
+        done += 1
+    after = sum(len(d) for t, d in chunks if t in ('MIP0', 'PAL0'))
+    return rscwrite.write_bundle(chunks, ps2rsc.PS2_ALIGN), done, before, after
 
 
 def level_model(chunks, num, xbox, tex_names):
@@ -529,6 +624,15 @@ def level_outdated(xdata, pdata):
     static = sum(1 for i, c in enumerate(X) if c.tag == 'MOD0' and len(c.data) > 1 and c.data[1] and i < len(P)
                  and P[i].tag == 'MOD0' and len(P[i].data) > 1 and not P[i].data[1])
     out = {'animated meshes written static': static} if static else {}
+    try:                                                # made before the PS2 fit (2026-11-29): too heavy to load
+        import decimate
+        faces = sum(struct.unpack_from('<I', c.data, 0x50)[0] for c in P if c.tag == 'BND0' and len(c.data) >= 0x54)
+        if faces > decimate.COLLISION_PS2:
+            out['collision faces past the PS2 budget'] = faces
+        elif decimate.back_copies_in(pdata):
+            out['back-to-back triangle copies'] = 1
+    except Exception:                                   # noqa: BLE001
+        pass
     xm = sum(1 for c in X if c.tag == 'MOD0')
     if xm and sum(1 for c in P if c.tag == 'MOD0') == xm:
         layered = 0
@@ -642,9 +746,22 @@ def convert_level_xonly(data, notes, stem='', ps2_like=None, passes=None):
             pal = len(chunks)
         trip = ps2rsc.texture_chunks(name, fit_ps2(rgba), pal, mip, level=True)
         chunks[mip - 1], chunks[pal - 1], chunks[i - 1] = trip
-    meshes = skinned = relit = 0
+    import decimate
+    meshes = skinned = relit = backs = 0
     pass_meshes = []
+    bound_at = []
     ps2_meshes = ps2_level_colors(ps2_like) if ps2_like else []
+
+    def front_only(mats):
+        # the PS2 draws every triangle both sides: a back-to-back copy (the Xbox's two-sided walls) only costs memory
+        # (2026-11-29: 56k of the mansion's 135k triangles; with them the PS2 game hung loading it)
+        nonlocal backs
+        out = []
+        for tex, verts, tris in mats:
+            tris, n = decimate.drop_back_copies(verts, tris)
+            backs += n
+            out.append((tex, verts, tris))
+        return out
     for i, c in enumerate(X, 1):
         if c.tag == 'MOD0':
             bones = c.data[1] if len(c.data) > 1 else 0
@@ -656,22 +773,38 @@ def convert_level_xonly(data, notes, stem='', ps2_like=None, passes=None):
                 chunks[i - 1] = ('MOD0', ps2rsc.mod0(ps2rsc.model_input(model, numbers)[0], bones, floats=True))
                 skinned += 1
             else:
-                mats = ps2rsc.model_input(model, numbers, level=True)[0]
+                mats = front_only(ps2rsc.model_input(model, numbers, level=True)[0])
                 mats, n = _recolor(mats, ps2_meshes)
                 relit += n
                 chunks[i - 1] = ('MOD0', ps2rsc.mod0(mats, 0, level=True))
                 sp = second_pass(model, numbers)
                 if sp is not None:            # its shadow-map layer: a mesh of its own at the end (numbers kept)
-                    pass_meshes.append((i, ps2rsc.mod0(sp[0], 0, level=True, diffuse=sp[1])))
+                    pass_meshes.append((i, ps2rsc.mod0(front_only(sp[0]), 0, level=True, diffuse=sp[1])))
             meshes += 1
         elif c.tag == 'BND0' and len(c.data) >= 0x84:
             n = _a16(struct.unpack_from('<I', c.data, 0x80)[0] + 4 * ((struct.unpack_from('<I', c.data, 0x50)[0] + 31) // 32))
             if 0x84 <= n <= len(c.data) and not any(c.data[n:]):
                 chunks[i - 1] = ('BND0', c.data[:n])
+            bound_at.append(i)
         elif c.tag == 'PMT0':
             n = max(64, _a16(_strip_len(c.data)))
             if n <= len(c.data):
                 chunks[i - 1] = ('PMT0', c.data[:n])
+    if bound_at:
+        # collision past the Blender add-on's PS2 budget (the mansion's 20.6k faces, more than any shipped level):
+        # its biggest faces kept, floors first -- the same as the add-on's PS2 export, which loads
+        try:
+            thin, before, after = decimate.thin_bounds([chunks[i - 1][1] for i in bound_at])
+            if after < before:
+                for i, d in zip(bound_at, thin):
+                    chunks[i - 1] = ('BND0', d)
+                notes.append(f'{stem}: collision made lighter for the PS2: {before:,} -> {after:,} faces (its biggest '
+                             f"kept, floors first; as the Blender add-on's PS2 export keeps {decimate.COLLISION_PS2:,})")
+        except Exception as ex:                         # noqa: BLE001
+            notes.append(f'{stem}: its collision could not be made lighter for the PS2 ({ex}): kept as it is')
+    if backs:
+        notes.append(f'{stem}: {backs:,} back-to-back triangle copies left out for the PS2 (it draws every triangle '
+                     f'both sides: nothing on screen changes)')
     for i, d in pass_meshes:
         chunks.append(('MOD0', d))
         if passes is not None:

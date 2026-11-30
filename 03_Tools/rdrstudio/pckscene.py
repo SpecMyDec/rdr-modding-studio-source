@@ -43,6 +43,44 @@ from .pck import Pck, PckError
 TWIPS = 20.0
 
 
+def _rdrtex():
+    """rdrformats.tex (the DXT coder), from the Data Editor's library folder."""
+    try:
+        from rdrformats import tex
+    except ImportError:
+        import os
+        import sys
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dataeditor_lib'))
+        from rdrformats import tex
+    return tex
+
+
+# THE XBOX'S PICTURES (decoded 2026-11-28 over all 71 shipped .xck): a bitmap info (0x30 bytes: +0x0C u16 w, h;
+# +0x14 a palette's D3DPalette; +0x18 its texture record) -> texture record (+8: a D3DTexture header) -> D3D header
+# (+4: the pixels' PHYSICAL address, | 0x80000000 = the load address; +12 the format dword: bits 8-15 the D3D format,
+# 16-19 mip levels, 20-23 / 24-27 log2 width / height). Bitmaps: DXT5 (0x0F, 1673 of them) or DXT1 (0x0C, 105); font
+# atlases: P8 (0x0B, swizzled, the palette a D3DPalette whose +8 is its colours' physical address, BGRA). One mip each.
+X_DXT1, X_DXT3, X_DXT5, X_P8 = 0x0C, 0x0E, 0x0F, 0x0B
+
+
+def xbox_swizzle_index(w, h):
+    """For each pixel (row-major, h x w), its position in an Xbox swizzled (Morton order) texture."""
+    ys, xs = np.mgrid[0:h, 0:w]
+    xs, ys = xs.astype(np.int64), ys.astype(np.int64)
+    off = np.zeros_like(xs)
+    bit, xb, yb = 0, 1, 1
+    while xb < w or yb < h:
+        if xb < w:
+            off |= ((xs & xb) != 0).astype(np.int64) << bit
+            bit += 1
+            xb <<= 1
+        if yb < h:
+            off |= ((ys & yb) != 0).astype(np.int64) << bit
+            bit += 1
+            yb <<= 1
+    return off
+
+
 class Scene:
     def __init__(self, data: bytes):
         self.p = Pck(data)
@@ -68,12 +106,56 @@ class Scene:
     def at(self, ptr):
         return ptr - self.p.base if ptr and self.p.inside(ptr) else None
 
+    def rgba(self, raw):
+        """A colour's 4 bytes as rrggbbaa: the Xbox stores its colours as D3DCOLORs (b, g, r, a)."""
+        raw = bytes(raw)
+        return (bytes((raw[2], raw[1], raw[0], raw[3])) if self.p.xbox else raw).hex()
+
     def oid(self, ptr):
         return self.by_ptr.get(ptr)
 
     # --------------------------------------------------------------- pictures
+    def xpicture(self, info):
+        """An Xbox screen's picture: (w, h, rgba, facts) as picture() gives the PS2's."""
+        d = self.d
+        rec = self.at(self.u32(info + 0x18))
+        hdr = self.at(self.u32(rec + 8)) if rec is not None else None
+        if hdr is None:
+            raise PckError('a picture with no texture')
+        fd = self.u32(hdr + 12)
+        fmt = (fd >> 8) & 0xff
+        w, h = 1 << ((fd >> 20) & 15), 1 << ((fd >> 24) & 15)
+        data = self.at(self.u32(hdr + 4) | 0x80000000)
+        if data is None:
+            raise PckError('a picture whose pixels are outside the file')
+        facts = {'xbox': True, 'format': fmt, 'data': data, 'w': w, 'h': h}
+        if fmt in (X_DXT1, X_DXT3, X_DXT5):
+            T = _rdrtex()
+            t = {X_DXT1: T.DXT1, X_DXT3: T.DXT3, X_DXT5: T.DXT5}[fmt]
+            size = max(1, w // 4) * max(1, h // 4) * (8 if t == T.DXT1 else 16)
+            facts['size'] = size
+            rgba = T._decode_dxt(bytes(d[data:data + size]), t, w, h)
+        elif fmt == X_P8:
+            pal = self.at(self.u32(info + 0x14))
+            cols = np.zeros((256, 4), np.uint8)
+            po = self.at(self.u32(pal + 8) | 0x80000000) if pal is not None else None
+            if po is not None:
+                n = max(0, min(256, (len(d) - po) // 4))
+                cols[:n] = np.frombuffer(bytes(d[po:po + 4 * n]), np.uint8).reshape(n, 4)[:, [2, 1, 0, 3]]
+            raw = np.frombuffer(bytes(d[data:data + w * h]), np.uint8)
+            if len(raw) < w * h:
+                raw = np.concatenate([raw, np.zeros(w * h - len(raw), np.uint8)])
+            idx = raw[xbox_swizzle_index(w, h)]
+            rgba = cols[idx]
+            facts.update(size=w * h, pal=po)
+        else:
+            raise PckError('an Xbox picture of a format not read yet (%#x)' % fmt)
+        return w, h, rgba, facts
+
     def picture(self, info):
         """(w, h, rgba (h, w, 4) uint8, facts) of a bitmap info."""
+        if self.p.xbox:
+            return self.xpicture(info)
         d = self.d
         w, h = self.u16(info + 0x88), self.u16(info + 0x8a)
         pal, tex = self.at(self.u32(info + 0x90)), self.at(self.u32(info + 0x94))
@@ -142,12 +224,12 @@ class Scene:
         fills = []
         for k in range(nf if fs is not None else 0):
             e = fs + 36 * k
-            fills.append({'type': self.d[e], 'color': bytes(self.d[e + 4:e + 8]).hex(), 'm': self.f32s(e + 8, 6),
+            fills.append({'type': self.d[e], 'color': self.rgba(self.d[e + 4:e + 8]), 'm': self.f32s(e + 8, 6),
                           'bitmap': self.oid(self.u32(e + 32))})
         strokes = []
         for k in range(ns if ss is not None else 0):
             e = ss + 8 * k
-            strokes.append({'width': self.u16(e), 'color': bytes(self.d[e + 4:e + 8]).hex()})
+            strokes.append({'width': self.u16(e), 'color': self.rgba(self.d[e + 4:e + 8])})
         cmds = []
         d = dl
         fill = stroke = 0
@@ -181,7 +263,7 @@ class Scene:
             if r[0] == 'font':
                 font, size = r[1], r[2]
             elif r[0] == 'color':
-                color = r[1].hex()
+                color = self.rgba(r[1])
             elif r[0] == 'x':
                 x = r[1]
             elif r[0] == 'y':
@@ -203,7 +285,7 @@ class Scene:
         if self.p.inside(kp):
             ko = self.at(kp)
             name = bytes(self.d[ko:self.d.index(0, ko)]).decode('latin-1')
-        return {'text': text, 'name': name, 'leading': self.s16(o + 18), 'color': bytes(self.d[o + 20:o + 24]).hex(),
+        return {'text': text, 'name': name, 'leading': self.s16(o + 18), 'color': self.rgba(self.d[o + 20:o + 24]),
                 'font': self.u16(o + 24), 'size': self.u16(o + 26),
                 'box': [self.s16(o + 28), self.s16(o + 30), self.s16(o + 32), self.s16(o + 34)],
                 # the box is [width, height, xmin, ymin] in 1024ths of the size (checked against the .swf bounds)
@@ -246,9 +328,10 @@ class Scene:
             while c and self.p.inside(c) and guard < 5000:
                 guard += 1
                 co = self.at(c)
-                t = self.d[co]
+                T = self.p.T
+                t = self.d[co + T]
                 if t in (0, 1):
-                    flags = self.d[co + 1]
+                    flags = self.d[co + 1 + T]
                     mo = self.at(self.u32(co + 16))
                     m, has = self.matrix(flags, mo) if mo is not None else (None, {})
                     name = ''
@@ -261,10 +344,10 @@ class Scene:
                                  'char': None if ch == 0xFFFF else ch, 'm': m, 'has': has,
                                  'cx': self.cxform(self.at(self.u32(co + 20))), 'name': name})
                 elif t == 2:
-                    cmds.append({'op': 'remove', 'depth': self.u16(co + 12)})
+                    cmds.append({'op': 'remove', 'depth': self.u16(co + 2 + T)})      # (was +12: the next command's)
                 elif t == 3:
                     cmds.append({'op': 'action'})
-                c = self.u32(co + 4)
+                c = self.u32(co + 4 + T)
             frames.append(cmds)
         return frames
 
@@ -274,7 +357,7 @@ class Scene:
         recs = []
         for k in range(n if r is not None else 0):
             e = r + 40 * k
-            recs.append({'states': self.d[e], 'depth': self.d[e + 1], 'm': self.f32s(e + 4, 6),
+            recs.append({'states': self.d[e], 'depth': self.u16(e + 2), 'm': self.f32s(e + 4, 6),       # +1: padding
                          'cx': self.cxform(e + 28), 'char': self.oid(self.u32(e + 36)), 'at': e})
         return {'records': recs}
 
@@ -295,7 +378,12 @@ class Scene:
                         info = self.at(self.u32(o + 8))
                         objs[i]['tw'], objs[i]['th'] = self.u16(info + 0x88), self.u16(info + 0x8a)
                         _w, _h, _r, facts = self.picture(info)
-                        objs[i]['colors'] = facts['colors']
+                        if facts.get('xbox'):           # the Xbox's: DXT, its texture size in its D3D header
+                            objs[i]['tw'], objs[i]['th'] = facts['w'], facts['h']
+                            objs[i]['colors'] = 256
+                            objs[i]['xbox_format'] = {X_DXT1: 'DXT1', X_DXT3: 'DXT3', X_DXT5: 'DXT5'}.get(facts['format'], 'P8')
+                        else:
+                            objs[i]['colors'] = facts['colors']
                     except (PckError, ValueError, IndexError):
                         objs[i]['error'] = 'its picture could not be read'
                 elif t == 5:
@@ -330,9 +418,10 @@ def write_place(s, co, m):
     """A place command's matrix: in place when it holds the parts `m` needs, else a new packed matrix appended
     (with the flags for scale / rotation) and the command pointed at it."""
     d = s.d
-    if d[co] not in (0, 1):
+    T = s.p.T
+    if d[co + T] not in (0, 1):
         raise PckError('no place command at %#x' % co)
-    flags, mo = d[co + 1], s.at(s.u32(co + 16))
+    flags, mo = d[co + 1 + T], s.at(s.u32(co + 16))
     f = 0 if flags == 0xCD else flags
     need_s = abs(m[0] - 1) > 1e-4 or abs(m[3] - 1) > 1e-4
     need_r = abs(m[1]) > 1e-4 or abs(m[2]) > 1e-4
@@ -361,7 +450,7 @@ def write_place(s, co, m):
             raise PckError('a position of %d twips is out of range' % v)
         raw += struct.pack('<h', v)
     struct.pack_into('<I', d, co + 16, s.p.append(raw))
-    d[co + 1] = nf
+    d[co + 1 + T] = nf
 
 
 def _letters_needed(data, changes):
@@ -389,6 +478,11 @@ def _letters_needed(data, changes):
                             if ch not in chars and ch != ' ':
                                 need.setdefault(font, set()).add(ch)
                     i += 1
+            chars = (p.fonts.get(font) or {}).get('chars', '')
+            for line in lines[i:]:                      # lines added after the last: its font
+                for ch in line:
+                    if ch not in chars and ch != ' ':
+                        need.setdefault(font, set()).add(ch)
         elif k == 'edit' and t == 7:
             font = p.u16(o + 24)
             chars = (p.fonts.get(font) or {}).get('chars', '')
@@ -408,6 +502,8 @@ def apply(data: bytes, changes, sources=None, ttf=None, smallcaps=None, autofill
         {kind: 'textm', id, m}                          a static text's matrix
         {kind: 'button', at, m}                         a button record's matrix
         {kind: 'cxform', at, mul: [4], add: [4]}        a place command's colour transform (when it has one)
+        {kind: 'alpha', at | button_at, alpha}          how see-through a placed thing is (0 clear .. 1 solid; a
+                                                        placement with no colour transform is given one)
         {kind: 'bitmap', id, png, mode}                 a picture: 'resize' into the old one, 'fit' (its own
                                                         resolution in the old one's place), 'own' (its own size)
         {kind: 'add_image', png, parent, frame, x, y}   a new image placed on a timeline (0 = the screen)
@@ -415,7 +511,10 @@ def apply(data: bytes, changes, sources=None, ttf=None, smallcaps=None, autofill
     With `autofill`, letters a text needs that its font lacks are first given to the font (pckfont.fill: the same
     typeface in `sources`, a callable giving [(name, Scene)], then the TrueType font `ttf`); without, such a text is
     refused, naming them."""
-    need = _letters_needed(data, changes) if autofill else {}
+    # an Xbox screen (.xck): its pictures and fonts' atlases are the Xbox's own formats, which this does not write --
+    # no font filling and no texture repair there (both write PS2 pictures)
+    xbox = Pck(data).xbox
+    need = _letters_needed(data, changes) if autofill else {}     # the Xbox's fonts too (pckfont, 2026-11-29)
     if need:
         from . import pckfont as PF
         srcs = sources() if callable(sources) else (sources or [])
@@ -426,7 +525,8 @@ def apply(data: bytes, changes, sources=None, ttf=None, smallcaps=None, autofill
                 pass            # nothing to add: the text change says which letters are missing
     s = Scene(data)
     d = s.d
-    repair_textures(s)          # pictures an earlier Studio wrote with the wrong upload fields
+    if not xbox:
+        repair_textures(s)      # pictures an earlier Studio wrote with the wrong upload fields
     order = sorted(changes, key=lambda c: c.get('kind') == 'add_image')
     for c in order:
         k = c.get('kind')
@@ -460,6 +560,8 @@ def apply(data: bytes, changes, sources=None, ttf=None, smallcaps=None, autofill
             for j in range(4):
                 d[xo + j] = max(0, min(255, int(round(c['mul'][j] * 64))))
                 struct.pack_into('<b', d, xo + 4 + j, max(-128, min(127, int(round(c['add'][j])))))
+        elif k == 'alpha':
+            set_alpha(s, c)
         elif k == 'bitmap':
             put_picture(s, int(c['id']), base64.b64decode(c['png']), c.get('mode') or 'resize')
         elif k == 'add_image':
@@ -661,6 +763,23 @@ def put_picture(s, oid, png, mode='resize'):
     if t != 4:
         raise PckError('object %d is not a bitmap' % oid)
     info = s.at(s.u32(o + 8))
+    if s.p.xbox:
+        # an Xbox picture: written over the old one, DXT encoded again (the file keeps its size; a picture of its
+        # own size there needs a new texture, which this does not make for the Xbox yet)
+        w, h, old, f = s.xpicture(info)
+        bw, bh = s.u16(o + 12) or w, s.u16(o + 14) or h
+        if f['format'] not in (X_DXT1, X_DXT3, X_DXT5):
+            raise PckError('object %d is not a picture this can write' % oid)
+        im = load_image(png)
+        if im.size != (bw, bh):
+            im = im.resize((bw, bh), Image.LANCZOS)
+        canvas = old.copy()
+        canvas[:bh, :bw] = np.asarray(im)
+        T = _rdrtex()
+        t = {X_DXT1: T.DXT1, X_DXT3: T.DXT3, X_DXT5: T.DXT5}[f['format']]
+        raw = T.encode_dxt(canvas, t)[:f['size']]
+        s.d[f['data']:f['data'] + len(raw)] = raw
+        return
     w, h = s.u16(info + 0x88), s.u16(info + 0x8a)
     bw, bh = s.u16(o + 12) or w, s.u16(o + 14) or h
     _w, _h, _rgba, f = s.picture(info)
@@ -714,16 +833,74 @@ def put_picture(s, oid, png, mode='resize'):
                 q += 4 + 4 * cnt
 
 
+def _x_new_texture(s, tmpl_info, rgba):
+    """An Xbox screen's new picture (2026-11-29): its pixels DXT5 (alpha kept), in a power-of-two texture (the image at
+    its top left, the rest clear), and copies of the template's bitmap info, texture record and D3D header pointing at
+    them -- linked at the head of the screen's two chains (each info's +0x20 and each record's +4 point at the one
+    before; nothing in the file points at the newest, so the game does not walk them, but they are kept as the tool
+    made them). -> (info ptr, texture w, h)."""
+    d, p = s.d, s.p
+    bh, bw = rgba.shape[:2]
+    tw, th = _pow2(bw), _pow2(bh)
+    canvas = np.zeros((th, tw, 4), np.uint8)
+    canvas[:bh, :bw] = rgba
+    T = _rdrtex()
+    raw = T.encode_dxt(canvas, T.DXT5)
+    while (p.base + len(d)) % 256:                  # the pixels 256-byte aligned by their address
+        d.append(0)
+    pix_ptr = p.append(raw)
+    rec0 = s.at(s.u32(tmpl_info + 0x18))
+    hdr0 = s.at(s.u32(rec0 + 8))
+    hdr = bytearray(d[hdr0:hdr0 + 20])
+    fd = struct.unpack_from('<I', hdr, 12)[0]
+    fd = (fd & ~0xFF00 & ~(0xFF << 20) & ~(0xF << 16)) | (0x0F << 8) | (1 << 16)         | ((tw.bit_length() - 1) << 20) | ((th.bit_length() - 1) << 24)       # DXT5, one level, its size
+    struct.pack_into('<IIIII', hdr, 0, 0x00040001, pix_ptr & 0x7FFFFFFF, 0, fd, 0)
+    hdr_ptr = p.append(bytes(hdr))
+    # the chains' heads: the info / record no other one points back at
+    infos = set()
+    for _i, (t, o) in p.objects.items():
+        if t == 4:
+            infos.add(s.at(s.u32(o + 8)))
+        elif t == 5:
+            infos.update(b['info'] for b in s.font_blocks(_i))
+    infos.discard(None)
+    recs = {s.at(s.u32(i + 0x18)) for i in infos} - {None}
+    back_i = {s.u32(i + 0x20) for i in infos}
+    back_r = {s.u32(r + 4) for r in recs}
+    head_i = next((p.base + i for i in sorted(infos) if p.base + i not in back_i), 0)
+    head_r = next((p.base + r for r in sorted(recs) if p.base + r not in back_r), 0)
+    rec = bytearray(d[rec0:rec0 + 0x20])
+    struct.pack_into('<II', rec, 4, head_r, hdr_ptr)
+    struct.pack_into('<HHH', rec, 12, 0x10, tw, th)             # 0x10: a DXT5 texture's code (0x0A: DXT1)
+    rec_ptr = p.append(bytes(rec))
+    info = bytearray(d[tmpl_info:tmpl_info + 0x30])
+    struct.pack_into('<HH', info, 12, tw, th)
+    struct.pack_into('<I', info, 0x14, 0)                       # no palette
+    struct.pack_into('<I', info, 0x18, rec_ptr)
+    struct.pack_into('<I', info, 0x20, head_i)
+    return p.append(bytes(info)), tw, th
+
+
 def add_image(s, png, parent, frame, x, y):
     """A new image on a timeline (0: the screen, else a sprite), centred at (x, y) px in it: a bitmap, a shape that
     shows it (a quad its size), a place command at a new top depth appended to that frame's commands; objects added
     to the object list (a new, longer list). Templates (vtables, the GS packet) are the screen's own."""
     from PIL import Image
     d, p = s.d, s.p
-    tmpl_bmp = next((o for i, (t, o) in sorted(p.objects.items()) if t == 4 and
-                     _safe_colors(s, o) == 256), None)
-    if tmpl_bmp is None:
-        tmpl_bmp = next((o for i, (t, o) in sorted(p.objects.items()) if t == 4), None)
+    xbox, T = p.xbox, p.T
+    if xbox:                                        # a DXT picture of the screen's (DXT5 first: it has alpha)
+        def _xfmt(o):
+            try:
+                return s.xpicture(s.at(s.u32(o + 8)))[3]['format']
+            except (PckError, ValueError, IndexError, TypeError):
+                return None
+        bmps = [o for i, (t, o) in sorted(p.objects.items()) if t == 4]
+        tmpl_bmp = next((o for o in bmps if _xfmt(o) == X_DXT5), None) or             next((o for o in bmps if _xfmt(o) in (X_DXT1, X_DXT3)), None)
+    else:
+        tmpl_bmp = next((o for i, (t, o) in sorted(p.objects.items()) if t == 4 and
+                         _safe_colors(s, o) == 256), None)
+        if tmpl_bmp is None:
+            tmpl_bmp = next((o for i, (t, o) in sorted(p.objects.items()) if t == 4), None)
     tmpl_shape, tmpl_fill = None, None
     for i, (t, o) in sorted(p.objects.items()):
         if t == 1 and s.u16(o + 20):
@@ -739,8 +916,11 @@ def add_image(s, png, parent, frame, x, y):
         raise PckError('this screen has no picture, picture shape or placement to copy from')
     im = _fit(load_image(png), 512)
     w, h = im.size
-    info_ptr, tw, th = new_texture(s, s.at(s.u32(tmpl_bmp + 8)), np.asarray(im),
-                                   256 if _safe_colors(s, tmpl_bmp) > 16 else 16)
+    if xbox:
+        info_ptr, tw, th = _x_new_texture(s, s.at(s.u32(tmpl_bmp + 8)), np.asarray(im.convert('RGBA')))
+    else:
+        info_ptr, tw, th = new_texture(s, s.at(s.u32(tmpl_bmp + 8)), np.asarray(im),
+                                       256 if _safe_colors(s, tmpl_bmp) > 16 else 16)
     bo = bytearray(d[tmpl_bmp:tmpl_bmp + 24])
     struct.pack_into('<IHHff', bo, 8, info_ptr, w, h, 1 / w, 1 / h)
     bmp_ptr = p.append(bytes(bo))
@@ -770,8 +950,8 @@ def add_image(s, png, parent, frame, x, y):
     depth = 1 + max([c['depth'] for fr in frames for c in fr if c['op'] in ('place', 'remove')] or [0])
     mat = p.append(struct.pack('<hhhh', 256, 256, int(round(x * 20)), int(round(y * 20))))
     cmd = bytearray(d[tmpl_cmd:tmpl_cmd + 24])
-    cmd[0], cmd[1] = 0, 1
-    struct.pack_into('<I', cmd, 4, 0)
+    cmd[T], cmd[T + 1] = 0, 1                       # a place with a matrix (the Xbox's: after its vtable)
+    struct.pack_into('<I', cmd, 4 + T, 0)           # the last command of its frame
     struct.pack_into('<HHII', cmd, 12, depth, shape_id, mat, 0)
     cmd_ptr = p.append(bytes(cmd))
     fr = s.at(s.u32(tl + 12))
@@ -785,12 +965,49 @@ def add_image(s, png, parent, frame, x, y):
     else:
         while True:
             co = s.at(c)
-            nxt = s.u32(co + 4)
+            nxt = s.u32(co + 4 + T)
             if not nxt:
-                struct.pack_into('<I', d, co + 4, cmd_ptr)
+                struct.pack_into('<I', d, co + 4 + T, cmd_ptr)
                 break
             c = nxt
     return shape_id
+
+
+def set_alpha(s, c):
+    """A placed thing's opacity (2026-11-29): its colour transform's alpha multiplier (x64, 0..64 = clear..solid; a
+    tint already there kept). A place command with no colour transform -- or one it shares with another placement --
+    gets its own, appended (8 bytes: 4 multipliers, 4 signed offsets) and pointed at from +20. A button record's
+    is inline at +28."""
+    d, p = s.d, s.p
+    a = max(0, min(64, int(round(float(c.get('alpha', 1)) * 64))))
+    if c.get('button_at') is not None:
+        e = int(c['button_at'])
+        d[e + 28 + 3] = a
+        return
+    co = int(c['at'])
+    if d[co + p.T] not in (0, 1):
+        raise PckError('no place command at %#x' % co)
+    ptr = s.u32(co + 20)
+    xo = s.at(ptr) if ptr else None
+    shared = False
+    if xo is not None:
+        n = 0
+        for tl in [0] + [o for _i, (t, o) in p.objects.items() if t == 2]:
+            fr = s.at(s.u32(tl + 12))
+            for f in range(s.u16(tl + 8) if fr is not None else 0):
+                q = s.u32(fr + 8 * f + 4)
+                while q and p.inside(q):
+                    qo = s.at(q)
+                    if d[qo + p.T] in (0, 1) and s.u32(qo + 20) == ptr:
+                        n += 1
+                    q = s.u32(qo + 4 + p.T)
+        shared = n > 1
+    if xo is not None and not shared:
+        d[xo + 3] = a
+        return
+    cx = bytearray(d[xo:xo + 8]) if xo is not None else bytearray((64, 64, 64, 64, 0, 0, 0, 0))
+    cx[3] = a
+    struct.pack_into('<I', d, co + 20, p.append(bytes(cx)))
 
 
 def _safe_colors(s, bo):
@@ -807,9 +1024,9 @@ def _find_cmd(s, kind):
             c = s.u32(fr + 8 * f + 4)
             while c and s.p.inside(c):
                 co = s.at(c)
-                if s.d[co] == kind:
+                if s.d[co + s.p.T] == kind:
                     return co
-                c = s.u32(co + 4)
+                c = s.u32(co + 4 + s.p.T)
     return None
 
 

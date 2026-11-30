@@ -5596,6 +5596,26 @@ function renderAddPanel() {
   const s = cc();
   box.innerHTML = '';
   if (!level) { box.append(el('div', 'muted', 'Open a level to add to it.')); return; }
+  // a Showdown map's two levels (m2 / m4) edited together (2026-11-29): the same setting as the Collision editor's box
+  if (/^LVLS_M[24]\//i.test(level.archive || '')) {
+    let mpOn = true;
+    try { mpOn = localStorage.getItem('rdr.syncMp') !== '0'; } catch { /* no storage */ }
+    if (s.mpSent !== mpOn) { s.mpSent = mpOn; post('mp_sync', { on: mpOn, archive: level.archive }).catch(() => {}); }
+    const mpRow = el('label');
+    mpRow.style.cssText = 'display:flex;gap:6px;align-items:center;font-size:11px;margin-bottom:4px';
+    const mpBox = el('input'); mpBox.type = 'checkbox'; mpBox.checked = mpOn;
+    mpRow.title = "Deleting, adding or moving an object here does the same in this map's other player-count level "
+      + '(Showdown 2 <-> 4): object by object in boxes, lines, zones and collision lists; other files while the two are the same';
+    mpBox.onchange = () => {
+      try { localStorage.setItem('rdr.syncMp', mpBox.checked ? '1' : '0'); } catch { /* no storage */ }
+      s.mpSent = mpBox.checked;
+      post('mp_sync', { on: mpBox.checked, archive: level.archive })
+        .then((r) => toast(mpBox.checked ? `Edits are made in ${r.partner || 'the other variant'} too` : 'Edits go to this variant only', 'good'))
+        .catch((e) => toast(e.message, 'bad'));
+    };
+    mpRow.append(mpBox, document.createTextNode('Edit both Showdown levels (2 and 4 players) together'));
+    box.append(mpRow);
+  }
   if (renderInfo && renderInfo.meshes && !renderInfo.meshes.length) {
     const e0 = el('div', 'muted', 'This level has no models yet (a blank slate): import one below, draw collision in the '
       + 'Collision editor, and place spawns and the rest here. The grid shows the ground plane.');
@@ -5662,6 +5682,18 @@ function renderAddPanel() {
   rc.onchange = () => { s.navReplace = rc.checked; };
   rl.append(rc, document.createTextNode(' Replace the nav paths already there (a new map keeps the nav paths of the level it started from)'));
   box.append(rl);
+  // keep the AI off cliffs (2026-11-28): every join walked, no drops, walls or ground steeper than the angle
+  const navCliffRow = el('label');
+  navCliffRow.style.cssText = 'display:flex;gap:6px;align-items:center;font-size:11px;flex-wrap:wrap';
+  const navCliffBox = el('input'); navCliffBox.type = 'checkbox'; navCliffBox.checked = s.navCliffs !== false;
+  const navCliffDeg = el('input'); navCliffDeg.type = 'number'; navCliffDeg.min = '5'; navCliffDeg.max = '60'; navCliffDeg.step = '1';
+  navCliffDeg.value = String(s.navMaxAngle || 35); navCliffDeg.style.width = '52px'; navCliffDeg.disabled = !navCliffBox.checked;
+  navCliffBox.onchange = () => { s.navCliffs = navCliffBox.checked; navCliffDeg.disabled = !navCliffBox.checked; };
+  navCliffDeg.oninput = () => { s.navMaxAngle = Math.max(5, Math.min(60, +navCliffDeg.value || 35)); };
+  navCliffRow.title = 'Characters keep off cliffs: a path never crosses a drop or a wall face, nor ground steeper than this '
+    + '(the ground between two points is walked a metre at a time). Off: points are joined when their heights are close enough, as before.';
+  navCliffRow.append(navCliffBox, document.createTextNode('Avoid steep cliffs, steeper than'), navCliffDeg, document.createTextNode('°'));
+  box.append(navCliffRow);
   const gb = el('button', null, 'Generate AI nav paths');
   gb.style.cssText = 'width:100%;font-size:11px;margin-top:4px';
   gb.title = 'Paths for the AI over all the ground the player can walk (from the collision): every storey, joined where '
@@ -5670,9 +5702,11 @@ function renderAddPanel() {
     gb.disabled = true; gb.textContent = 'Generating…';
     try {
       const r = await post('navpath_generate', { archive: level.archive, manifest: level.manifest, area: level.area,
-                                                 spacing: s.navSpacing || 10, replace: s.navReplace !== false });
+                                                 spacing: s.navSpacing || 10, replace: s.navReplace !== false,
+                                                 avoid_cliffs: s.navCliffs !== false, max_angle: s.navMaxAngle || 35 });
       if (r.ok === false) throw new Error(r.error_text);
       toast(`${r.added} AI nav paths (${r.points} points) written to ${r.file}` + (r.removed ? `, ${r.removed} old ones out` : '')
+            + (r.spacing && r.spacing > (s.navSpacing || 10) + 0.05 ? `; points ${r.spacing} m apart (spaced out to stay within the game's limit)` : '')
             + ` in ${r.seconds} s. Ctrl+Z undoes it.`, 'good');
       await reloadLevel(true);
       refreshHistory();
@@ -6266,8 +6300,8 @@ function renderCollCreator() {
   if (!level) { box.append(small('Open a level to add collision.')); return; }
   // A Showdown map is two levels (m2, m4): edits made in both while they are the same
   if (/^LVLS_M[24]\//i.test(level.archive || '')) {
-    let pref = false;
-    try { pref = localStorage.getItem('rdr.syncMp') === '1'; } catch {}
+    let pref = true;                                   // on unless unticked (2026-11-29)
+    try { pref = localStorage.getItem('rdr.syncMp') !== '0'; } catch {}
     if (s.mpSent !== pref) { s.mpSent = pref; post('mp_sync', { on: pref, archive: level.archive }).catch(() => {}); }
     box.append(chk('Edit both Multiplayer level variants (m2 + m4)', pref, (v) => {
       try { localStorage.setItem('rdr.syncMp', v ? '1' : '0'); } catch {}
@@ -6276,7 +6310,8 @@ function renderCollCreator() {
         .then((r) => toast(v ? `Edits are made in ${r.partner || 'the other variant'} too, file by file, while it is the same as this one.`
                              : 'Edits go to this variant only.', 'good'))
         .catch((e) => toast(e.message, 'bad'));
-    }, 'Every edit of this map is made in its other player-count level as well, for each file the two have exactly the same'));
+    }, 'Every edit of this map is made in its other player-count level as well: a file the two have the same is copied; '
+      + 'in boxes, lines, zones and collision lists each object deleted, added or changed is made there too'));
   }
 
   // the selected collision first: what you clicked is what you edit
@@ -10484,6 +10519,7 @@ function makeViewer(host, opts = {}) {
 
 let crScene = null, crCam = null, crRenderer = null, crCtl = null;
 let crMesh = null, crBones = null, crChars = null;
+let crShown = null;      // { stem, d }: what the preview draws now (✥ move finds its part's vertices in d.parts)
 
 function crInit() {
   if (crRenderer) return true;
@@ -10626,6 +10662,10 @@ async function renderCharacterParts(entry, host, onImported) {
       const f = file.files[0];
       if (!f) return;
       const objText = await f.text();
+      // a different mesh (another character's hat, a new face: another point count) replaces the part; the same
+      // count is this part reshaped (points moved) -- one button for both (2026-11-29: zzt's hat onto another)
+      const nv = (objText.match(/^v\s/gm) || []).length;
+      if (nv !== p.verts) { file.value = ''; return newMesh(f, objText); }
       const b = { archive: entry.archive, name: entry.file, chunk: p.chunk,
                   obj: objText };
       try {
@@ -10647,7 +10687,7 @@ async function renderCharacterParts(entry, host, onImported) {
     };
     const imp = el('button', '', '↑ obj');
     imp.style.fontSize = '11px';
-    imp.title = 'Import an edited OBJ onto this part';
+    imp.title = 'Import an OBJ onto this part: the same point count reshapes it (points moved); any other mesh (another character\'s hat, say) replaces it';
     imp.onclick = () => file.click();
     // EXPERIMENTAL: a mesh with ANY vertex count. Skinning is copied from
     // the nearest original vertex. Not yet confirmed in-game.
@@ -10658,7 +10698,9 @@ async function renderCharacterParts(entry, host, onImported) {
     mfile.onchange = async () => {
       const f = mfile.files[0];
       if (!f) return;
-      const objText = await f.text();
+      await newMesh(f, await f.text());
+    };
+    async function newMesh(f, objText) {
       const b = { archive: entry.archive, name: entry.file, chunk: p.chunk,
                   obj: objText };
       try {
@@ -10682,7 +10724,7 @@ async function renderCharacterParts(entry, host, onImported) {
         if (onImported) onImported(); else showCreatureModel(entry.stem);
       } catch (e) { toast(e.message, 'bad'); }
       mfile.value = '';
-    };
+    }
     const mimp = el('button', '', '↑ new mesh');
     mimp.style.fontSize = '11px';
     mimp.title = 'EXPERIMENTAL: replace this part with an OBJ of any size '
@@ -10690,12 +10732,248 @@ async function renderCharacterParts(entry, host, onImported) {
       + 'original points. Shown working in PCSX2 on one character so far.';
     mimp.onclick = () => mfile.click();
     if (!p.editable) { out.disabled = imp.disabled = mimp.disabled = true; }
-    row.append(out, imp, mimp, file, mfile);
+    // the body comes in whole as an .rsc (the row above); only hats and faces keep the OBJ upload (2026-11-29, the
+    // user's) -- every part keeps its OBJ download
+    const hatOrFace = /^hat|(^|_)face/i.test(p.name) || /^hat/i.test(entry.stem || '');
+    // another character's hat / face, its textures too, in place of this one (every copy of the bundle; 2026-11-29)
+    const cp = el('button', '', '⇄ change');
+    cp.style.fontSize = '11px';
+    cp.title = 'Put another character\'s ' + (/face/i.test(p.name) ? 'face (its expressions too)' : 'hat') + ' here (its model and textures, as the game draws it), in every copy of this character on the disc. Ctrl+Z undoes it.';
+    cp.onclick = () => copyPartDialog(entry, p, () => {
+      crChars = null;
+      if (onImported) onImported(); else showCreatureModel(entry.stem);
+      renderCharacterParts(entry, host, onImported);
+    });
+    // moved by hand (a changed face that sits off; 2026-11-29)
+    const mv = el('button', '', '✥ move');
+    mv.style.fontSize = '11px';
+    mv.title = 'Move this ' + (/face/i.test(p.name) ? 'face' : 'hat') + ' by a few centimetres (every copy of this character on the disc; each move is one Ctrl+Z)';
+    mv.onclick = () => movePartDialog(entry, p, async () => { crChars = null; if (onImported) await onImported(); else await showCreatureModel(entry.stem); });
+    if (hatOrFace) row.append(out, imp, cp, mv, file, mfile);
+    else row.append(out);
     box.append(row);
   }
   if (!d.parts.length)
     box.innerHTML = '<div class="muted" style="font-size:11px">'
       + 'No editable model parts in this bundle.</div>';
+}
+
+// "✥ move" on a hat / face row (2026-11-29): the part lifted out of the preview as a highlighted copy with move
+// arrows on it -- dragged into place, or typed in centimetres (both kept in step) -- then Apply writes the move
+// (character_part_offset: every copy of the character, one Ctrl+Z). With no preview of this character on screen, the
+// numbers alone.
+function movePartDialog(entry, part, done) {
+  if (window.__crMove) window.__crMove.close();
+  const back = el('div');
+  back.style.cssText = 'position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:200;pointer-events:none';
+  const box = el('div');
+  box.style.cssText = 'pointer-events:auto;width:min(520px,94vw);background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;box-shadow:0 12px 40px rgba(0,0,0,.5)';
+  const h = el('div', '', `Move ${part.name}`);
+  h.style.cssText = 'font:var(--t-head);color:var(--title)';
+  const note = el('div', 'muted', '');
+  note.style.fontSize = '12px';
+  const grid = el('div');
+  grid.style.cssText = 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px';
+  const ins = {};
+  for (const k of ['x', 'y', 'z']) {
+    const w = el('label'); w.style.cssText = 'display:flex;gap:6px;align-items:center';
+    const i = el('input'); i.type = 'number'; i.step = '0.1'; i.value = '0'; i.style.width = '100%';
+    ins[k] = i; w.append(el('span', 'muted', k.toUpperCase() + ' cm'), i); grid.append(w);
+  }
+  const bar = el('div');
+  bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end';
+  const reset = el('button', '', 'Reset');
+  const closeB = el('button', '', 'Close');
+  const go = el('button', 'primary', 'Apply');
+  bar.append(reset, closeB, go);
+  box.append(h, note, grid, bar);
+  back.append(box);
+  document.body.append(back);
+
+  // ---- the 3D part: its vertices in the preview's merged mesh (d.parts: chunk + vertex count, in mesh order)
+  let view = null;
+  const shown = crShown && crShown.stem === entry.stem && crMesh && crScene
+    && $('#tab-creatures') && $('#tab-creatures').classList.contains('on') ? crShown.d : null;
+  if (shown && Array.isArray(shown.parts)) {
+    let start = 0, count = 0;
+    for (const q of shown.parts) {
+      if (q.chunk === part.chunk) { count = q.verts; break; }
+      start += q.verts;
+    }
+    if (count) {
+      const geo = crMesh.geometry;
+      const pos = geo.getAttribute('position');
+      const fullIndex = geo.getIndex().array.slice();
+      // moving a face, the hat's brim is in the way: its range kept apart, hidden unless asked for
+      let hs = 0, hc = 0;
+      if (/face/i.test(part.name)) {
+        let at = 0;
+        for (const q of shown.parts) { if (/^hat/i.test(q.name || '')) { hs = at; hc = q.verts; break; } at += q.verts; }
+      }
+      const mine = [], rest = [], hat = [];
+      for (let t = 0; t < fullIndex.length; t += 3) {
+        const a = fullIndex[t], b = fullIndex[t + 1], c = fullIndex[t + 2];
+        const inside = a >= start && a < start + count && b >= start && b < start + count && c >= start && c < start + count;
+        if (inside) { mine.push(a - start, b - start, c - start); continue; }
+        if (hc && a >= hs && a < hs + hc) { hat.push(a, b, c); continue; }
+        rest.push(a, b, c);
+      }
+      if (hc) {
+        const lab = el('label'); lab.style.cssText = 'display:flex;gap:6px;align-items:center;font-size:12px';
+        const cb = el('input'); cb.type = 'checkbox';
+        cb.onchange = () => geo.setIndex(cb.checked ? rest.concat(hat) : rest);
+        lab.append(cb, el('span', null, 'Show the hat'));
+        grid.after(lab);
+      }
+      const pg = new THREE.BufferGeometry();
+      pg.setAttribute('position', new THREE.Float32BufferAttribute(pos.array.slice(start * 3, (start + count) * 3), 3));
+      const uv = geo.getAttribute('uv');
+      if (uv) pg.setAttribute('uv', new THREE.Float32BufferAttribute(uv.array.slice(start * 2, (start + count) * 2), 2));
+      pg.setIndex(mine);
+      pg.computeVertexNormals();
+      pg.computeBoundingBox();
+      const centre = pg.boundingBox.getCenter(new THREE.Vector3());
+      // the part drawn in its own colour, a little see-through, so the head under it shows while lining it up
+      const solid = new THREE.Mesh(pg, new THREE.MeshStandardMaterial({ color: 0xffb454, roughness: 0.7, transparent: true, opacity: 0.6, side: THREE.DoubleSide }));
+      const wire = new THREE.LineSegments(new THREE.WireframeGeometry(pg), new THREE.LineBasicMaterial({ color: 0xffd28a, transparent: true, opacity: 0.35 }));
+      // the original hidden while it is moved (its triangles taken out of the merged mesh; put back on close)
+      geo.setIndex(rest);
+      // a pivot at the part's middle carries it: the arrows sit on the part, and pivot - centre IS the move
+      const pivot = new THREE.Group();
+      pivot.position.copy(centre);
+      solid.position.copy(centre).negate();
+      wire.position.copy(centre).negate();
+      pivot.add(solid, wire);
+      crScene.add(pivot);
+      const giz = new TransformControls(crCam, crRenderer.domElement);
+      giz.setMode('translate');
+      giz.setSize(0.7);
+      giz.attach(pivot);
+      giz.addEventListener('dragging-changed', (e) => { crCtl.enabled = !e.value; });
+      giz.addEventListener('objectChange', () => {
+        for (const k of ['x', 'y', 'z']) ins[k].value = ((pivot.position[k] - centre[k]) * 100).toFixed(1);
+      });
+      crScene.add(giz);
+      const moveTo = (cm) => { pivot.position.set(centre.x + cm.x / 100, centre.y + cm.y / 100, centre.z + cm.z / 100); };
+      // look at it from close by, from the front (characters face -Z)
+      const size = pg.boundingBox.getSize(new THREE.Vector3());
+      const ext = Math.max(size.x, size.y, size.z, 0.15);
+      const dist = (ext / 2) / Math.tan(THREE.MathUtils.degToRad(crCam.fov) / 2) * 3.2;
+      crCtl.target.copy(centre);
+      crCam.position.set(centre.x + dist * 0.35, centre.y + dist * 0.15, centre.z - dist);
+      crCtl.update();
+      view = {
+        moveTo,
+        offset: () => ({ x: pivot.position.x - centre.x, y: pivot.position.y - centre.y, z: pivot.position.z - centre.z }),
+        dispose: () => {
+          giz.detach();
+          crScene.remove(giz);
+          if (giz.dispose) giz.dispose();
+          crScene.remove(pivot);
+          pg.dispose();
+          if (crMesh && crMesh.geometry === geo) geo.setIndex(Array.from(fullIndex));
+          crCtl.enabled = true;
+        },
+      };
+    }
+  }
+  note.textContent = view
+    ? 'Drag the arrows on the highlighted ' + (/face/i.test(part.name) ? 'face' : 'hat') + ' in the preview, or type centimetres (X: side, Y: up, Z: front/back). Apply writes it to every copy of this character (one Ctrl+Z).'
+      + (/face/i.test(part.name) ? ' The face expressions move with it (Apply without moving puts them back in step with the face).' : '')
+    : 'Open this character in BALANCE > Creatures to drag it in 3D. Centimetres: X to the side, Y up (minus: down), Z front/back. Apply writes it to every copy of this character (one Ctrl+Z).';
+  const fromInputs = () => ({ x: parseFloat(ins.x.value) || 0, y: parseFloat(ins.y.value) || 0, z: parseFloat(ins.z.value) || 0 });
+  for (const k of ['x', 'y', 'z']) ins[k].oninput = () => { if (view) view.moveTo(fromInputs()); };
+  const close = () => {
+    if (view) view.dispose();
+    back.remove();
+    if (window.__crMove === api_) window.__crMove = null;
+  };
+  const api_ = { close };
+  window.__crMove = api_;
+  closeB.onclick = close;
+  reset.onclick = () => { for (const k of ['x', 'y', 'z']) ins[k].value = '0'; if (view) view.moveTo({ x: 0, y: 0, z: 0 }); };
+  go.onclick = async () => {
+    const cm = view ? Object.fromEntries(Object.entries(view.offset()).map(([k, v]) => [k, v * 100])) : fromInputs();
+    const still = Math.abs(cm.x) < 0.01 && Math.abs(cm.y) < 0.01 && Math.abs(cm.z) < 0.01;
+    if (still && !/face/i.test(part.name)) { toast('Move it first (drag the arrows or type a distance)', 'bad'); return; }
+    if (still) { cm.x = cm.y = cm.z = 0; }      // a face not moved: its expressions put back in step with it
+    go.disabled = true;
+    try {
+      const r = await post('character_part_offset', { archive: entry.archive, name: entry.file, chunk: part.chunk, dx: cm.x / 100, dy: cm.y / 100, dz: cm.z / 100 });
+      if (r.ok === false) { toast(r.error_text, 'bad'); go.disabled = false; return; }
+      toast((still ? `${part.name}: its expressions put back in step with it` : `${part.name} moved (${cm.x.toFixed(1)}, ${cm.y.toFixed(1)}, ${cm.z.toFixed(1)} cm)`)
+        + (r.expressions && !still ? ', its expressions with it' : '') + ` in ${r.archives} archive(s). Ctrl+Z undoes it.`, 'good');
+      for (const n of r.notes || []) toast(n, 'bad');
+      await refreshHistory();
+      close();
+      if (done) await done();
+      movePartDialog(entry, part, done);            // again from where it is now, for the next nudge
+    } catch (e) { toast(e.message, 'bad'); go.disabled = false; }
+  };
+}
+
+// "⇄ copy" on a hat / face row: pick a character, then its part of the same kind -> character_part_copy
+async function copyPartDialog(entry, part, done) {
+  if (!crChars) {
+    try { crChars = (await api('characters')).characters; } catch { crChars = []; }
+  }
+  const face = /face/i.test(part.name);
+  const kind = face ? 'face' : 'hat';
+  const back = el('div');
+  back.style.cssText = 'position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+  const box = el('div');
+  box.style.cssText = 'width:min(520px,94vw);background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:14px 16px;display:flex;flex-direction:column;gap:8px';
+  const h = el('div', '', `Put another character's ${kind} on ${entry.stem}`);
+  h.style.cssText = 'font:var(--t-head);color:var(--title)';
+  const who = el('select');
+  for (const c of crChars) if (c.stem !== entry.stem) who.append(new Option(c.stem, c.stem));
+  const which = el('select');
+  const info = el('div', 'muted', '');
+  info.style.fontSize = '12px';
+  const loadParts = async () => {
+    which.innerHTML = '';
+    const c = crChars.find((x) => x.stem === who.value);
+    if (!c) return;
+    try {
+      const d = await api(`character_parts?archive=${encodeURIComponent(c.archive)}&name=${encodeURIComponent(c.file)}`);
+      const same = d.parts.filter((q) => (face ? /face/i.test(q.name) : /^hat/i.test(q.name)));
+      for (const q of (same.length ? same : d.parts)) which.append(new Option(`${q.name} (${q.tris} triangles)`, q.chunk));
+      info.textContent = same.length ? '' : `${c.stem} has no ${kind}: any of its parts can be picked.`;
+    } catch (e) { info.textContent = e.message; }
+  };
+  who.onchange = loadParts;
+  const bar = el('div');
+  bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:6px';
+  const close = () => back.remove();
+  const cancel = el('button', '', 'Cancel'); cancel.onclick = close;
+  const go = el('button', 'primary', 'Change');
+  go.onclick = async () => {
+    const c = crChars.find((x) => x.stem === who.value);
+    if (!c || which.value === '') return;
+    const b = { archive: entry.archive, name: entry.file, chunk: part.chunk,
+                src_archive: c.archive, src_name: c.file, src_chunk: Number(which.value) };
+    go.disabled = true;
+    try {
+      const dry = await post('character_part_copy', { ...b, dry: true });
+      if (dry.ok === false) { toast(dry.error_text, 'bad'); go.disabled = false; return; }
+      if (!confirm(`Replace ${part.name} with ${c.stem}'s ${which.selectedOptions[0].text.split(' ')[0]} in ${dry.copies.length} archive(s)?`
+        + (dry.rebuilds ? `\n\n${dry.rebuilds} of them have no room for it: they are rebuilt to make room on the next Rebuild and play.` : '')
+        + '\n\nOne Ctrl+Z undoes it.')) { go.disabled = false; return; }
+      const r = await post('character_part_copy', b);
+      if (r.ok === false) { toast(r.error_text, 'bad'); go.disabled = false; return; }
+      toast(`${part.name}: now ${c.stem}'s, in ${r.copies.length} archive(s)` + (r.rebuilds ? `, ${r.rebuilds} rebuilt on the next launch` : '') + '. Ctrl+Z undoes it.', 'good');
+      await refreshHistory();
+      close();
+      if (done) done();
+    } catch (e) { toast(e.message, 'bad'); go.disabled = false; }
+  };
+  bar.append(cancel, go);
+  const row = (label, ctl) => { const r = el('div'); r.style.cssText = 'display:grid;grid-template-columns:110px 1fr;gap:8px;align-items:center'; r.append(el('span', 'muted', label), ctl); return r; };
+  box.append(h, row('Character', who), row('Its ' + kind, which), info, bar);
+  back.append(box);
+  back.onclick = (e) => { if (e.target === back) close(); };
+  document.body.append(back);
+  await loadParts();
 }
 
 async function showCreatureModel(stem, lod) {
@@ -10761,6 +11039,7 @@ async function showCreatureModel(stem, lod) {
   }
   crMesh = new THREE.Mesh(geo, mat);
   crScene.add(crMesh);
+  crShown = { stem, d };
 
   // Draw the skeleton too, so a wrong decode is obvious rather than merely
   // ugly: the bone dots have to sit inside the body.
@@ -11127,6 +11406,8 @@ async function loadLevels() {
                  l.unlock ? `unlock: ${l.unlock.criteria} ${l.unlock.value}` : '',
     ].filter(Boolean).join('\n');
     row.append(el('span', 'nm', l.name), el('span', 'tag', tag));
+    const ps2Now = !(window.rdrPlatform && window.rdrPlatform() === 'xbox');   // the sign: the PS2's concern only
+    if (l.ps2_big && ps2Now) row.querySelector('.nm').append(ps2BigSign(l.ps2_big));
     row.onclick = async () => {
       for (const r of box.querySelectorAll('.row')) r.classList.remove('sel');
       row.classList.add('sel');
@@ -11135,6 +11416,7 @@ async function loadLevels() {
         buildLevel(await api('level?' + levelQuery(l.archive, null)));
       } catch (e) { toast('Failed to load: ' + e.message, 'bad'); }
       row.querySelector('.nm').textContent = l.name;
+      if (l.ps2_big && ps2Now) row.querySelector('.nm').append(ps2BigSign(l.ps2_big));
     };
     box.append(row);
   }
@@ -12353,6 +12635,7 @@ async function runTopBuild() {
       const route = xbox ? 'de_x_xbox_build' : 'de_build';
       const label = xbox ? 'Build into the Xbox game' : 'Build into the PS2 game';
       if (!window.rdrDEStartJob) throw new Error('the Data Editor is not ready yet');
+      if (!xbox && !(await askPs2Downscale())) { logBar(label + ': not started (closed)'); return false; }
       const ok = await window.rdrDEStartJob(route, {}, label);
       if (!ok) throw new Error(label + ' stopped (see the Log)');
     }
@@ -12372,6 +12655,129 @@ async function runTopBuild() {
 }
 if ($('#btnBuild')) $('#btnBuild').onclick = runTopBuild;
 window.rdrBuild = runTopBuild;
+
+// Sync mods to PS2 / to Xbox (2026-11-29): each game gets the mod by its own build. Edits made with Game: Xbox picked
+// sit in the mod's .dat folders, not on the PS2 working disc (so PCSX2 may keep running) until Sync mods to PS2.
+let sideState = null;
+async function refreshSideState() {
+  try { sideState = await api('side_state'); } catch { return; }
+  const b = $('#btnSyncPs2');
+  if (!b) return;
+  // only the other game's button (2026-11-29): modding the Xbox -> Sync to PS2; modding the PS2 -> Sync to Xbox
+  const xboxNow = window.rdrPlatform ? window.rdrPlatform() === 'xbox' : !!sideState.xbox;
+  b.style.display = xboxNow ? '' : 'none';
+  const bx = $('#btnSyncXbox');
+  if (bx) bx.style.display = xboxNow ? 'none' : '';
+  const n = (sideState.ps2_waiting || []).length;
+  b.textContent = n ? `Sync to PS2 (${n})` : 'Sync to PS2';
+  b.classList.toggle('primary', !!n);
+  const NL = String.fromCharCode(10);
+  b.title = (n ? `${n} edit(s) made with Game: Xbox picked are not on the PS2 working disc yet:` + NL
+    + sideState.ps2_waiting.slice(0, 12).join(NL) + (n > 12 ? NL + '…' : '') + NL + NL : '')
+    + 'Put the mod on the PS2 working disc (a PS2 build). PCSX2 must be closed.';
+}
+window.rdrRefreshSides = refreshSideState;
+
+// a level too big for the PS2 (2026-11-29): a yellow warning beside it, the reason on hover
+function ps2BigText(b) {
+  const mb = (x) => (x / 1e6).toFixed(1);
+  return 'Too big for the PS2: its level bundle is ' + (b.estimated ? 'about ' : '') + mb(b.size) + ' MB'
+    + (b.estimated ? ' (once made from its Xbox level at the next PS2 build)' : '')
+    + '; the largest the PS2 game ships is ' + mb(b.limit) + ' MB. On the PS2 it may show artifacts over the screen, or not load at all. '
+    + (b.choice === 'downscale' ? 'Sync to PS2 makes its textures half size for the PS2 (your files stay full size).'
+      : b.choice === 'keep' ? 'Kept full size, as you chose (Sync to PS2 asks again when its files change).'
+        : 'Sync to PS2 asks whether to make its textures smaller for the PS2.');
+}
+function ps2BigSign(b) {
+  const w = document.createElement('span');
+  w.textContent = '\u26A0';
+  w.style.cssText = 'color:#f2c335;margin-left:6px;cursor:help;font-size:13px';
+  w.title = ps2BigText(b);
+  return w;
+}
+
+// Before a PS2 build: a level too big for the PS2 not asked about yet -> make its textures smaller for the PS2?
+// -> false when the build should not go ahead (the check failed and the user stopped it)
+// the three-way question (OK / Cancel was not enough: 2026-11-29) -> 'downscale' | 'keep' | 'never' | null (closed)
+function ps2BigDialog(head, lines, note, one) {
+  return new Promise((res) => {
+    const back = document.createElement('div');
+    back.style.cssText = 'position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+    const box = document.createElement('div');
+    box.style.cssText = 'width:min(640px,94vw);background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:14px 16px;'
+      + 'box-shadow:0 18px 60px rgba(0,0,0,.6);display:flex;flex-direction:column;gap:8px';
+    const h = document.createElement('div'); h.style.cssText = 'font:var(--t-head);color:var(--title)'; h.textContent = '\u26A0 ' + head;
+    const ul = document.createElement('div'); ul.style.cssText = 'font:var(--t-mono);font-size:12px;white-space:pre-wrap'; ul.textContent = lines.join(String.fromCharCode(10));
+    const p = document.createElement('div'); p.className = 'muted'; p.textContent = note;
+    const bar = document.createElement('div'); bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px';
+    const done = (v) => { back.remove(); document.removeEventListener('keydown', esc); res(v); };
+    const esc = (e) => { if (e.key === 'Escape') done(null); };
+    document.addEventListener('keydown', esc);
+    const btn = (label, v, cls, tip) => { const b = document.createElement('button'); b.textContent = label; if (cls) b.className = cls; b.title = tip || ''; b.onclick = () => done(v); bar.append(b); };
+    btn('Keep all full size, don\'t ask again', 'never', 'ghost', 'Every level too big for the PS2 goes on full size from now on (Data Editor > Settings asks again)');
+    btn('Keep full size', 'keep', '', 'This time and until ' + (one ? 'its' : 'their') + ' files change');
+    btn('Make textures half size', 'downscale', 'primary', 'In the PS2 copy only (your files stay full size)');
+    box.append(h, ul, p, bar);
+    back.append(box);
+    document.body.append(back);
+  });
+}
+
+async function askPs2Downscale() {
+  let r;
+  try { r = await post('de_x_ps2_size_check', {}); } catch (e) { return confirm('The level sizes could not be checked (' + e.message + '). Build anyway?'); }
+  const ask = (r.levels || []).filter((l) => l.ask);
+  if (!ask.length) return true;
+  const mb = (x) => (x / 1e6).toFixed(1);
+  const NL = String.fromCharCode(10);
+  const lines = ask.map((l) => '- ' + l.archive + ': ' + mb(l.size) + ' MB (models ' + mb(l.models) + ', textures ' + mb(l.textures)
+    + ', collision ' + mb(l.collision) + '); its textures half size: about ' + mb(l.size - l.textures * 0.75) + ' MB');
+  const one = ask.length === 1;
+  const pick = await ps2BigDialog((one ? 'This level is' : 'These levels are') + ' too big for the PS2 (the largest the PS2 game ships is '
+    + mb(ask[0].limit) + ' MB):', lines,
+    'On the PS2 a level this big may show artifacts over the screen (a big .rsc still loads), or not load at all. '
+    + 'Making the textures half size is done in the PS2 copy only: your files stay full size.', one);
+  if (pick === null) return false;                      // closed: nothing built
+  const choices = {};
+  for (const l of ask) choices[l.archive] = pick === 'downscale' ? 'downscale' : 'keep';
+  try { await post('de_x_ps2_downscale_set', { choices, never_ask: pick === 'never' ? true : undefined }); }
+  catch (e) { toast('Your choice could not be kept: ' + e.message, 'bad'); }
+  if (pick === 'never') toast('Levels too big for the PS2 go on full size from now on, without asking (Data Editor > Settings turns the question back on).', 'good');
+  if (window.RDR && window.RDR.refreshLists) window.RDR.refreshLists();
+  return true;
+}
+
+async function syncTo(target) {
+  if (building) return;
+  const xbox = target === 'xbox';
+  const label = xbox ? 'Sync mods to the Xbox game' : 'Sync mods to the PS2 game';
+  building = true; renderBuildButton(buildWaiting);
+  document.body.classList.add('building');
+  try {
+    if (!xbox && (buildWaiting && buildWaiting.queued || []).length) {
+      logBar('Sync: rebuilding ' + buildWaiting.queued.length + ' .dat file(s) with your Studio changes…');
+      await rebuildQueuedArchives();
+    }
+    if (!window.rdrDEStartJob) throw new Error('the Data Editor is not ready yet');
+    if (!xbox && !(await askPs2Downscale())) { logBar(label + ': not started (closed)'); return; }
+    const ok = await window.rdrDEStartJob(xbox ? 'de_x_xbox_build' : 'de_build', {}, label);
+    if (!ok) throw new Error(label + ' stopped (see the Log)');
+    toast(xbox ? 'The Xbox game has the mod now.' : 'The PS2 working disc has the mod now.', 'good');
+    post('note', { text: label + ': done.' }).catch(() => {});
+    if (window.RDR && window.RDR.refreshLists) window.RDR.refreshLists();
+  } catch (e) {
+    logBar(label + ' failed: ' + e.message, 'bad');
+    toast(label + ' failed: ' + e.message, 'bad');
+  } finally {
+    building = false;
+    document.body.classList.remove('building');
+    refreshDiscState();
+    refreshSideState();
+  }
+}
+if ($('#btnSyncPs2')) $('#btnSyncPs2').onclick = () => syncTo('ps2');
+if ($('#btnSyncXbox')) $('#btnSyncXbox').onclick = () => syncTo('xbox');
+refreshSideState();
 
 async function rebuildQueuedArchives() {
   // One rebuild per archive, every queued file in it, as a job polled here.
@@ -12712,6 +13118,7 @@ if ($('#asPickVanilla')) $('#asPickVanilla').onclick = async () => {
 // Who currently owns the working ISO. Without this, "the game won't open" is
 // invisible state you have to already understand to diagnose.
 async function refreshDiscState() {
+  refreshSideState();                 // the Sync mods to PS2 count (2026-11-29)
   const pill = $('#isopill');
   if (!pill) return;
   try {

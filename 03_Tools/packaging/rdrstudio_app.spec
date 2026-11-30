@@ -80,7 +80,7 @@ hiddenimports = [
     "PIL.Image",
     # DISC > Data Editor: the RDR Data Editor's build scripts, imported from
     # rdrstudio/dataeditor_lib through sys.path (so the analysis cannot see them)
-    "ps2build", "modconvert", "rdrtex", "rdrformats", "rdrformats.rsc", "rdrformats.rscwrite",
+    "ps2build", "modconvert", "decimate", "rdrtex", "rdrformats", "rdrformats.rsc", "rdrformats.rscwrite",
     "rdrformats.ps2rsc", "rdrformats.mod", "rdrformats.builder", "rdrformats.skel", "rdrformats.tex",
     "rdrformats.bnd", "rdrformats.bnd_write", "rdrformats.disc", "strtbl_tool",
     "rdrstudio.dataeditor", "rdrstudio.dataeditor_more", "rdrstudio.pendingrebuild",

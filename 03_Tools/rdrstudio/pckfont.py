@@ -43,7 +43,10 @@ def _glyphs_of(sc, fid):
             w, h, rgba, facts = sc.picture(b['info'])
         except (PckError, ValueError, IndexError):
             continue
-        if facts['colors'] != 16:
+        if facts.get('xbox'):
+            if facts.get('format') != 0x0B:             # an Xbox atlas: 256-colour (P8), 16 alpha levels used
+                continue
+        elif facts.get('colors') != 16:
             continue
         a = rgba[..., 3].astype(np.float32) / 255
         gl = {}
@@ -310,11 +313,21 @@ def fill(data, fid, sources, ttf=None, want=PRINTABLE, smallcaps=None):
         raise PckError('nothing to add: no other screen has more letters of this typeface' + ('' if ttf else ', and no TrueType font was given'))
     chars = old_chars + ''.join(add)
     blocks = sc.font_blocks(fid)
+    xbox = bool(getattr(p, 'xbox', False))
+    if xbox:
+        # an Xbox screen (2026-11-29): each atlas's D3D texture header is rewritten in place (its pixels' address and
+        # size), so no two sizes may share one
+        hdrs = []
+        for b in blocks:
+            rec = sc.at(sc.u32(b['info'] + 0x18))
+            hdrs.append(sc.at(sc.u32(rec + 8)) if rec is not None else None)
+        if None in hdrs or len(set(hdrs)) != len(hdrs):
+            raise PckError('font %d: its atlases share a texture header: not filled' % fid)
 
-    def append(raw):
+    def append(raw, align=16):
         nonlocal d
-        while len(d) % 16:
-            d.append(0xCD)
+        while ((p.base + len(d)) if align > 16 else len(d)) % align:      # the Xbox's pixels: by their address
+            d.append(0xCD if align == 16 else 0)
         at = len(d)
         d += raw
         return p.base + at
@@ -336,8 +349,11 @@ def fill(data, fid, sources, ttf=None, want=PRINTABLE, smallcaps=None):
             first_adv.update({c: gl[c][1][2] for c in add})
         facts = pals[size]
         # the palette's alphas: each new pixel takes the nearest
-        pal_a = np.frombuffer(bytes(d[facts['pal'] + 16:facts['pal'] + 16 + 64]), dtype=np.uint8).reshape(16, 4)[:, 3]
-        pal_a = np.minimum(255, pal_a.astype(np.int32) * 255 // 128) / 255
+        if xbox:                                    # the D3D palette's 256 BGRA colours
+            pal_a = np.frombuffer(bytes(d[facts['pal']:facts['pal'] + 1024]), dtype=np.uint8).reshape(256, 4)[:, 3] / 255
+        else:
+            pal_a = np.frombuffer(bytes(d[facts['pal'] + 16:facts['pal'] + 16 + 64]), dtype=np.uint8).reshape(16, 4)[:, 3]
+            pal_a = np.minimum(255, pal_a.astype(np.int32) * 255 // 128) / 255
         cells = [gl[c][0].shape[::-1] if gl[c][0].size else (0, 0) for c in chars]
         # an atlas of a shape the game's own have (as wide as high, or twice): wider until it is not taller
         width = 64
@@ -357,6 +373,22 @@ def fill(data, fid, sources, ttf=None, want=PRINTABLE, smallcaps=None):
                 idx[y:y + a.shape[0], x:x + a.shape[1]] = q
             metrics += struct.pack('<BBBBhhhh', x // 2, y, a.shape[1] if a.size else 0, a.shape[0] if a.size else 0,
                                    int(l), int(tp), int(adv), int(k))
+        if xbox:
+            # the Xbox atlas: P8 pixels in Morton order, appended (256-byte aligned) and the D3D header pointed at
+            # them (+4: the pixels' physical address, +12: the format dword's log2 width / height); its palette kept
+            from .pckscene import xbox_swizzle_index
+            raw = np.zeros(width * height, dtype=np.uint8)
+            raw[xbox_swizzle_index(width, height).ravel()] = idx.ravel()
+            pix_ptr = append(raw.tobytes(), 256)
+            rec = sc.at(sc.u32(b['info'] + 0x18))
+            hdr = sc.at(sc.u32(rec + 8))
+            fd = struct.unpack_from('<I', d, hdr + 12)[0]
+            fd = (fd & ~(0xFF << 20)) | ((width.bit_length() - 1) << 20) | ((height.bit_length() - 1) << 24)
+            struct.pack_into('<I', d, hdr + 4, pix_ptr & 0x7FFFFFFF)
+            struct.pack_into('<I', d, hdr + 12, fd)
+            met_ptr = append(bytes(metrics))
+            new_ptrs[b['at']] = (sc.u32(b['at']), met_ptr, width, height)
+            continue
         # the atlas: copies of the old info, palette and texture header, with the new size
         info = b['info']
         tex = sc.at(sc.u32(info + 0x94))

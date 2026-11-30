@@ -1063,10 +1063,22 @@ def build(img, feats):
             parts.append(("hitlog", *R.build_hitlog(img, rc["hitlog"])))
         if "memwatch" in feats:
             parts.append(("memwatch", *R.build_memwatch(img, rc["watch"])))
-    spans = sorted((p[1][0][0], p[1][-1][0], p[0]) for p in parts if p[1])
-    for (s1, e1, n1), (s2, e2, n2) in zip(spans, spans[1:]):
-        if e1 >= s2:
-            raise ValueError("caves %s and %s overlap" % (n1, n2))
+    # every cave word is one mod's (by address, not by each mod's first and last word: a mod whose list starts with
+    # its code and ends with its data had its span backwards, and unlock-new's cave sat on alttex's data unseen --
+    # players 2-4 lost their alternate looks, 2026-11-29); the runtime blocks no cave word names are listed too
+    taken = {}
+    runtime = {"own textures for players 2-4": (0x000F6000, 0x000F8000)}     # alttex's records (written while playing)
+    for pname, cws, _h in parts:
+        for a_, _w, _c in cws:
+            if a_ in taken and taken[a_] != pname:
+                raise ValueError("caves %s and %s overlap at 0x%08X" % (taken[a_], pname, a_))
+            taken[a_] = pname
+    for owner_, (lo, hi) in runtime.items():
+        if any(n == owner_ for n, _c, _h in parts):
+            clash = sorted({taken[a_] for a_ in taken if lo <= a_ < hi and taken[a_] != owner_})
+            if clash:
+                raise ValueError("caves %s overlap the memory %s uses while playing" % (', '.join(clash), owner_))
+    spans = sorted((min(w[0] for w in p[1]), max(w[0] for w in p[1]), p[0]) for p in parts if p[1])
     dsize = DATA_SIZE_SLOW if "slowmo" in feats else DATA_SIZE
     if any(s < DATA + dsize and DATA <= e for s, e, _ in spans if s >= CAVE_MOVER):
         raise ValueError("a cave overlaps the data block")

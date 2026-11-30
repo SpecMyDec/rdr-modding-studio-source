@@ -10,8 +10,11 @@ from __future__ import annotations
 
 from . import codemods as C
 
-CAVE = 0x000F8000                  # free in the 0x000F0000 block (research F2000-F5FFF, alttex F6000-F7FFF / FA000)
-CAVE_END = 0x000F9000
+# free in the 0x000F0000 block: research F2000-F5FFF, alttex's records F6000-F7FFF + its data F8000-F8047 + its code
+# FA000.. (this cave sat at F8000 until 2026-11-29: over alttex's data, its "%s_%d" name pattern -- players 2-4 lost
+# their alternate looks on the PS2)
+CAVE = 0x000F9000
+CAVE_END = 0x000FA000
 STOCK = frozenset(n.lower() for n in (
     'cheat_bigmoney', 'cheat_goldengun', 'cheat_infinitefocus', 'cheat_invulnerable', 'cheat_showaiinfo',
     'cheat_showposition', 'cheat_sudden_death', 'cheat_sad_stars', 'cheat_no_hud', 'cheat_no_distort',

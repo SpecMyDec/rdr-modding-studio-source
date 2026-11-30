@@ -243,6 +243,24 @@ async function refresh() {
   renderFiles();
   renderDisc();
   if (data.job && data.job.state === 'running' && !pollTimer) { setBusy(true); poll(); }
+  reloadOpenLevelIfChanged();
+}
+
+// the level open in the 3D editor redrawn when its .dat folder's files change here (2026-11-29: an exported .xrsc
+// dropped into a new .dat showed no models until the Studio was restarted)
+let openLevelFilesSig = null;
+function reloadOpenLevelIfChanged() {
+  const L = window.RDR && window.RDR.level;
+  if (!L || !L.archive || !data || !data.files) { openLevelFilesSig = null; return; }
+  const arc = String(L.archive).toLowerCase();
+  const sig = arc + '|' + data.files.filter((f) => String(f.folder).toLowerCase() === arc)
+    .map((f) => f.key + ':' + f.size + ':' + f.mtime).sort().join(',');
+  const before = openLevelFilesSig;
+  openLevelFilesSig = sig;
+  if (before !== null && before.split('|')[0] === arc && before !== sig && window.RDR.reloadLevel) {
+    window.RDR.reloadLevel(true, true).then(() => toast(L.archive + ': its files changed -- the 3D view shows them now', 'good'))
+      .catch(() => { /* the level is busy or gone */ });
+  }
 }
 
 function renderDisc() {
@@ -275,6 +293,37 @@ function renderDisc() {
   }
 }
 
+// the console the Data Editor shows (2026-11-28): the Game picker's. x.tex <-> x.xtex, the Xbox's own font names
+function dePlat() { return (window.rdrPlatform && window.rdrPlatform()) || 'ps2'; }
+const X_EXT = { '.rsc': '.xrsc', '.rnt': '.xrnt', '.znes': '.xznes', '.tex': '.xtex', '.mod': '.xmod', '.shadows': '.xshadows',
+  '.lsh': '.xlsh', '.film': '.xfilm', '.hud': '.xhud', '.mmb': '.xmmb', '.rain': '.xrain', '.flares': '.xflares', '.alpha': '.xalpha', '.pck': '.xck' };
+const P_EXT = Object.fromEntries(Object.entries(X_EXT).map(([a, b]) => [b, a]));
+function fileConsole(name) {
+  const m = /\.[^.\/]+$/.exec(name.toLowerCase()); const e = m ? m[0] : '';
+  if (P_EXT[e] || e === '.xbd' || e === '.xhd') return 'xbox';
+  return X_EXT[e] ? 'ps2' : null;
+}
+function otherNames(name) {
+  const low = name.toLowerCase(); const m = /\.[^.\/]+$/.exec(low); const e = m ? m[0] : '';
+  const stem = low.slice(0, low.length - e.length);
+  if (X_EXT[e]) return [stem + X_EXT[e]].concat(stem.startsWith('berrylium') ? ['berryliumx' + stem.slice(9) + X_EXT[e]] : stem.startsWith('damaged') ? ['damagedx' + stem.slice(7) + X_EXT[e]] : []);
+  if (P_EXT[e]) return [stem + P_EXT[e]].concat(stem.startsWith('berryliumx') ? ['berrylium' + stem.slice(10) + P_EXT[e]] : stem.startsWith('damagedx') ? ['damaged' + stem.slice(8) + P_EXT[e]] : []);
+  return [];
+}
+async function matchOther(where, key) {
+  const name = key.split('/').pop();
+  const other = dePlatName(fileConsole(name) || dePlat()) === 'Xbox' ? 'PS2' : 'Xbox';
+  if (!confirm('Make ' + name + ' the same as the ' + other + "'s copy of it?\n\n"
+    + 'The ' + other + "'s file (the mod's, else that game's own) is made this file's format. The file it replaces goes to the Recycle Bin.")) return;
+  try {
+    const r = await post('de_x_match_other', { where, key, platform: dePlat() });
+    toast(r.note, 'good');
+    if (where === 'mods') await refresh(); else loadWorkbench();
+    if (viewing && viewing.key === key) openFile(viewing);
+  } catch (e) { toast(e.message, 'bad'); }
+}
+function dePlatName(p) { return p === 'xbox' ? 'Xbox' : 'PS2'; }
+
 function folderKind(k) { const f = (data.folders || []).find((x) => x.key === k); return f ? f.kind : null; }
 
 function renderFolders() {
@@ -289,10 +338,49 @@ function renderFolders() {
     const dot = el('span', 'de-dot ' + (data.dots[f.key] || ''));
     dot.title = data.dots[f.key] === 'pending' ? 'Changes waiting for the next Build' : data.dots[f.key] === 'built' ? 'Built into the working disc' : '';
     const name = el('span', null, (f.kind === 'master' ? 'Master' : f.label) + (counts[f.key] ? '  (' + counts[f.key] + ')' : ''));
+    // a long name gives way (an ellipsis, the whole name on hover), so a button or mark after it stays in view
+    name.style.cssText = 'flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis';
+    name.title = name.textContent;
     row.title = f.kind === 'master'
       ? 'Master only changes the level .dat files (lvls_*), front.dat and swat.dat: its files replace a file of their name there, else are added. banks.dat, pupshow.dat and streams.dat are left alone.'
       : f.kind === 'new' ? 'A new archive: built from this folder and added to the disc' : 'Files here go into ' + f.key;
     row.append(dot, name);
+    const big = dePlat() === 'ps2' && data.ps2_big && data.ps2_big[f.key];      // the PS2's concern only
+    if (big) {                                         // too big for the PS2 (2026-11-29)
+      const w = el('span', null, '\u26A0');
+      w.style.cssText = 'color:#f2c335;margin-left:6px;cursor:help';
+      const mb = (x) => (x / 1e6).toFixed(1);
+      w.title = 'Too big for the PS2: its level bundle is ' + (big.estimated ? 'about ' : '') + mb(big.size) + ' MB; the largest the PS2 game ships is '
+        + mb(big.limit) + ' MB. On the PS2 it may show artifacts over the screen, or not load. '
+        + (big.choice === 'downscale' ? 'Sync to PS2 makes its textures half size for the PS2.' : big.choice === 'keep' ? 'Kept full size, as you chose.' : 'Sync to PS2 asks whether to make its textures smaller.');
+      row.append(w);
+    }
+    // a level only the Xbox game ships (Coliseum): "+PS2" puts it in the PS2 build too (2026-11-29)
+    if (f.xbox) {
+      if (f.ps2) {
+        const t = el('span', 'muted', ' on the PS2');
+        t.style.cssText = 'margin-left:6px;font-size:11px;flex:none';
+        t.title = 'In the PS2 build too: Sync to PS2 / Build (PS2) converts it for the PS2 and lets the PS2 game show it';
+        row.append(t);
+      } else {
+        const b = el('button', '', '+PS2');
+        b.style.cssText = 'margin-left:6px;font-size:11px;padding:0 6px;flex:none';
+        b.title = 'Add this Xbox-only level to the PS2 build: its files are copied from the Xbox game into its .dat folder (both Showdown halves); the PS2 build converts it and lets the PS2 game show it';
+        b.onclick = async (e) => {
+          e.stopPropagation();
+          if (!confirm('Add ' + f.key.replace(/^.*\//, '').replace(/[24]\.dat$/, '') + ' to the PS2 build?\n\nIts files are copied from the Xbox game into its .dat folder'
+            + (/^lvls_m[24]\//.test(f.key) ? ' (both Showdown halves, 2 and 4 players)' : '') + '. The next Sync to PS2 / Build (PS2) converts the level for the PS2 and adds what the PS2 game needs to show it.')) return;
+          b.disabled = true; b.textContent = 'Adding…';
+          try {
+            const r = await post('de_x_xbox_to_ps2_archive', { archive: f.key });
+            toast(r.archives.join(' and ') + ' added to the PS2 build: Sync to PS2 converts it', 'good');
+            for (const n of r.notes || []) toast(n, 'good');
+            refresh();
+          } catch (err) { toast(err.message, 'bad'); b.disabled = false; b.textContent = '+PS2'; }
+        };
+        row.append(b);
+      }
+    }
     if (f.injected) {
       const m = el('span', 'de-inj', (data.health || {})[f.key] === 'changed' ? '⚠' : '◆');
       m.title = (data.health || {})[f.key] === 'changed' ? 'Changed in the Studio after your build' : 'Your build of it is on the working disc';
@@ -344,26 +432,29 @@ function wireShowAll() {
 }
 function baseRows(tb, rows) {
   if (!showAll || folder === 'master' || folderKind(folder) !== 'archive') return 0;
-  const got = baseNames.get(folder);
+  const plat = dePlat(), bk = plat + '|' + folder;
+  const got = baseNames.get(bk);
   if (!got) {
-    baseNames.set(folder, 'loading');
-    get('de_archive_names?archive=' + encodeURIComponent(folder))
-      .then((r) => { baseNames.set(folder, r.names || []); renderFiles(); })
-      .catch(() => baseNames.delete(folder));
+    baseNames.set(bk, 'loading');
+    get('de_x_archive_names?archive=' + encodeURIComponent(folder) + '&platform=' + plat)
+      .then((r) => { baseNames.set(bk, r.names || []); renderFiles(); })
+      .catch(() => baseNames.delete(bk));
     return 0;
   }
   if (got === 'loading') return 0;
-  const mine = new Set(rows.map((f) => f.name.toLowerCase()));
+  // a game file the mod has (either console's copy of it) is not shown again as Base
+  const mine = new Set(rows.flatMap((f) => [f.name.toLowerCase()].concat(otherNames(f.name))));
   let n = 0;
   for (const name of got) {
     const base = name.split('/').pop();
     if (mine.has(base.toLowerCase())) continue;
     const tr = el('tr', 'muted');
-    tr.title = 'As the game has it. Double-click to copy it into the mods folder to edit';
+    tr.title = 'As the ' + dePlatName(plat) + ' game has it. Double-click to copy it into the mods folder to edit'
+      + (plat === 'xbox' ? ' (its PS2 copy is made beside it, so both games get your edit)' : '');
     tr.append(el('td', null, name), el('td', 'de-st base', 'Base'), el('td'), el('td'), el('td', 'muted', folder), el('td'));
     tr.ondblclick = async () => {
       try {
-        await post('de_from_game', { archive: folder, names: [name], to: null });
+        await post('de_x_from_game', { archive: folder, names: [name], to: null, platform: plat });
         toast(base + ' copied into the mods folder (' + folder + ')', 'good');
         await refresh();
       } catch (e) { toast(e.message, 'bad'); }
@@ -379,7 +470,19 @@ function renderFiles() {
   const tb = $('#deTable tbody');
   tb.innerHTML = '';
   const isMaster = folder === 'master';
-  const rows = data.files.filter((f) => f.folder === folder);
+  // a file with its other-console copy beside it (x.tex + x.xtex) is shown as the console picked has it (2026-11-28)
+  const plat = dePlat();
+  const inFolder = data.files.filter((f) => f.folder === folder);
+  const here = new Set(inFolder.map((f) => f.key.toLowerCase()));
+  const dirOf = (k) => k.slice(0, k.lastIndexOf('/') + 1).toLowerCase();
+  let hiddenPairs = 0;
+  const rows = inFolder.filter((f) => {
+    const c = fileConsole(f.name);
+    if (!c || c === plat) return true;
+    const twin = otherNames(f.name).some((n) => here.has(dirOf(f.key) + n));
+    if (twin) hiddenPairs++;
+    return !twin;
+  });
   const removed = (data.removed || []).filter((k) => k.startsWith(folder === 'master' ? 'master/' : folder + '/'));
   const keys = rows.map((f) => f.key);
   for (const f of rows) {
@@ -418,6 +521,7 @@ function renderFiles() {
         { label: 'Delete…', run: deleteSelected },
         { label: 'Open its folder', run: () => openFolder('mods', f.key) },
         { label: 'Copy to the Workbench', run: () => transfer('mods', [...selected], 'workbench', wbFolder(), false) },
+        { label: 'Match to the other console (' + (fileConsole(f.name) === 'xbox' || (!fileConsole(f.name) && plat === 'xbox') ? 'the PS2' : 'the Xbox') + "'s copy)", disabled: selected.size !== 1, run: () => matchOther('mods', f.key) },
         '-',
         { label: 'Master: Replace only (the .dat files that have it)', disabled: !isMaster, run: () => setSelectedMaster('replace') },
         { label: 'Master: Add to all (every level .dat, front.dat and swat.dat)', disabled: !isMaster, run: () => setSelectedMaster('add') },
@@ -450,7 +554,8 @@ function renderFiles() {
   $('#deMasterCounts').textContent = master.length ? `(${master.length - nAdd} Replace only, ${nAdd} Add to all)` : '(Master is empty)';
   const waiting = data.files.filter((f) => f.status === 'new' || f.status === 'changed').length + (data.removed || []).length;
   $('#deSummary').textContent = `${data.files.length} mod file(s)` + (waiting ? `, ${waiting} waiting for a Build` : ', all built')
-    + `  ·  ${folder === 'master' ? 'Master' : folder}`;
+    + `  ·  ${folder === 'master' ? 'Master' : folder}  ·  ${dePlatName(plat)} files`
+    + (hiddenPairs ? `  (${hiddenPairs} ${dePlatName(plat === 'xbox' ? 'ps2' : 'xbox')} cop${hiddenPairs === 1 ? 'y' : 'ies'} of them hidden)` : '');
 }
 
 async function setModes(names, mode) {
@@ -1006,9 +1111,12 @@ async function deleteDatDialog() {
 async function fromGameDialog() {
   if (folderKind(folder) !== 'archive') { toast('Select one of the game\'s .dat folders first', 'bad'); return; }
   let names;
-  try { names = (await get('de_archive_names?archive=' + encodeURIComponent(folder))).names; } catch (e) { toast(e.message, 'bad'); return; }
-  dialog('Add from game: ' + folder, (b) => {
-    b.append(el('p', 'muted', 'Copies the chosen files of ' + folder + ' (as the working disc has them, with the Studio\'s edits) out to change or look at. ' + names.length + ' files.'));
+  const plat = dePlat();
+  try { names = (await get('de_x_archive_names?archive=' + encodeURIComponent(folder) + '&platform=' + plat)).names; } catch (e) { toast(e.message, 'bad'); return; }
+  dialog('Add from game: ' + folder + (plat === 'xbox' ? ' (Xbox)' : ''), (b) => {
+    b.append(el('p', 'muted', plat === 'xbox'
+      ? 'Copies the chosen files of the Xbox game\'s ' + folder + ' out to change or look at. Into its .dat folder, each gets its PS2 copy beside it, so an edit reaches both games. ' + names.length + ' files.'
+      : 'Copies the chosen files of ' + folder + ' (as the working disc has them, with the Studio\'s edits) out to change or look at. ' + names.length + ' files.'));
     const to = el('select');
     to.append(new Option('Its .dat folder (the next Build puts them on the disc)', 'dat'),
               new Option('The Workbench (to work on; never built)', 'workbench'));
@@ -1029,7 +1137,7 @@ async function fromGameDialog() {
     if (!pick.length) return true;
     const dest = b._to();
     try {
-      const r = await post('de_from_game', { archive: folder, names: pick, to: dest === 'workbench' ? 'workbench' : null });
+      const r = await post('de_x_from_game', { archive: folder, names: pick, to: dest === 'workbench' ? 'workbench' : null, platform: plat });
       toast(r.copied.length + ' file(s) copied into ' + (dest === 'workbench' ? 'the Workbench (From ' + folder.replace('/', '_') + ')' : folder), 'good');
       refresh();
       if (dest === 'workbench') loadWorkbench();
@@ -1930,6 +2038,7 @@ function wbMenu(x, y) {
     { label: 'Remove…', disabled: !wb.sel.size, run: wbRemove },
     '-',
     { label: 'Copy to the selected .dat folder (' + (folder === 'master' ? 'Master' : folder) + ')', disabled: !wb.sel.size, run: wbToDat },
+    { label: 'Match to the other console', disabled: wb.sel.size !== 1 || (wb.items || []).some((i) => i.dir && i.path === [...wb.sel][0]), run: () => matchOther('workbench', [...wb.sel][0]) },
     { label: 'Open in Explorer', run: () => openFolder('workbench', wb.sel.size === 1 ? [...wb.sel][0] : '') },
   ]);
 }
@@ -2026,8 +2135,9 @@ async function loadModDialog() {
     }
     list.selectedIndex = 0;
     list.ondblclick = () => b.parentNode.querySelector('.de-load-ok')?.click();
-    const l = el('label'); saveFirst = el('input'); saveFirst.type = 'checkbox'; saveFirst.checked = !!box._current;
-    l.append(saveFirst, el('span', null, ' Save the current files first' + (box._current ? ' (as ' + box._current + ')' : '')));
+    // ticked always (2026-11-29): with no current Mod name it was off, and loading sent unsaved work to the Recycle Bin
+    const l = el('label'); saveFirst = el('input'); saveFirst.type = 'checkbox'; saveFirst.checked = true;
+    l.append(saveFirst, el('span', null, ' Save the current files first' + (box._current ? ' (as ' + box._current + ')' : ' (as a new saved Mod)')));
     b.append(list, el('p', 'muted', 'The Mod\'s files take the place of the mods folder\'s and the Workbench\'s (those go to the Recycle Bin). Build puts them on the working disc.'), l);
     b._get = () => list.value;
   }, [{ label: 'Cancel' }, { label: 'Load', cls: 'primary de-load-ok', run: async (b) => {
@@ -2035,13 +2145,18 @@ async function loadModDialog() {
     if (!n) return true;
     try {
       if (saveFirst.checked) {
-        const cur = box._current || await ask('Save the current files', 'A name for the current files:', 'My RDR Mod');
-        if (cur) await post('de_x_mod_save', { name: cur });
+        const d = new Date(), p2 = (x) => String(x).padStart(2, '0');
+        const stamp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}${p2(d.getMinutes())}`;
+        const cur = box._current || await ask('Save the current files', 'A name for the current files:', 'Before loading ' + stamp);
+        if (!cur) return true;                       // no name: nothing loaded (the current files stay)
+        await post('de_x_mod_save', { name: cur });
       }
-      await post('de_x_mod_load', { name: n });
-      toast('Loaded ' + n + ': Build puts it on the working disc', 'good');
+      const r = await post('de_x_mod_load', { name: n });
+      toast('Loaded ' + n + ': Build puts it on the working disc' + (r.undo_dropped ? ` (${r.undo_dropped} undo step(s) of the previous mod's levels cleared)` : ''), 'good');
       selected.clear(); clearViewer(); wb.sel.clear();
       refresh(); loadWorkbench(); loadSaved();
+      // an open level shows the loaded mod's files at once, not after the next edit
+      if (window.RDR && window.RDR.reloadLevel) { try { await window.RDR.reloadLevel(true); if (window.RDR.refreshHistory) window.RDR.refreshHistory(); } catch (e) { /* no level open */ } }
     } catch (e) { toast(e.message, 'bad'); }
   } }]);
 }
@@ -2222,6 +2337,20 @@ async function settingsView() {
   row(c, 'Workbench', s.workbench, true, [['Open', () => openFolder('workbench', '')]]);
   row(c, 'Saved Mods', s.saved, true, [['Open', () => openFolder('saved', '')]]);
   row(c, 'Cache (extracted archives)', s.cache, true, []);
+  {
+    // levels too big for the PS2 (2026-11-29): Sync to PS2 asks whether to make their textures half size
+    const cc = card('Levels too big for the PS2', 'A level bigger than the largest the PS2 game ships (4.3 MB) may show artifacts over the screen on the PS2, or not load. '
+      + 'Sync to PS2 can make its textures half size in the PS2 copy (your files stay full size).');
+    const lab = el('label'); lab.style.cssText = 'display:flex;gap:6px;align-items:center';
+    const cb = el('input'); cb.type = 'checkbox';
+    try { cb.checked = !(await post('de_x_ps2_downscale_state', {})).never_ask; } catch (e) { cb.checked = true; }
+    cb.onchange = async () => {
+      try { await post('de_x_ps2_downscale_set', { choices: {}, never_ask: !cb.checked }); toast(cb.checked ? 'Sync to PS2 asks again about levels too big for the PS2' : 'Levels too big for the PS2 go on full size without asking', 'good'); }
+      catch (e) { toast(e.message, 'bad'); }
+    };
+    lab.append(cb, el('span', null, 'Ask whether to make their textures smaller when syncing to the PS2'));
+    cc.append(lab);
+  }
   c = card('Building', 'Archives are laid out as the game\'s own: every file 32 bytes after the last but never across a 2048 byte sector, '
     + 'in the original\'s load order, each file compressed or stored as the original, names compressed. That is what keeps '
     + 'loading as fast as the unedited game, so there are no compression switches here: the original\'s settings are always used.');
@@ -2402,7 +2531,7 @@ async function addCharacterDialog(opts = {}) {
       l.append(r, el('span', null, ' ' + label)); how.append(l); return r;
     };
     const rCopy = mk('copy', 'Copy from an existing character (its model too)', true);
-    const rOwn = mk('rsc', 'Use an .rsc from my files (a model exported by the RDR Blender add-on)', false);
+    const rOwn = mk('rsc', 'Use a model from my files (an .rsc + .rnt, or a .mod / .xmod with its textures: the RDR Blender add-on\'s, or the Workbench\'s)', false);
     b.append(how);
     const grid = el('div');
     grid.style.cssText = 'display:grid;grid-template-columns:150px 1fr;gap:8px;align-items:center';
@@ -2414,8 +2543,8 @@ async function addCharacterDialog(opts = {}) {
     const KINDS = [['cr', 'tuning (.cr)'], ['skel', 'skeleton'], ['dam', 'damage'], ['hot', 'hit spots'], ['msd', 'motion'],
                    ['rep', 'rep'], ['sphs', 'spheres'], ['swt', 'collision'], ['ars', 'ars'], ['tail', 'tail'], ['acc', 'accessories']];
     const pick = el('input'); pick.type = 'file'; pick.multiple = true;
-    pick.accept = '.rsc,.rnt,.tex,.xrsc,.xrnt,.xtex,.xmod,' + KINDS.map(([k]) => '.' + k).join(',');
-    const picked = el('div', 'muted', 'Pick the .rsc and its .rnt; also the .skel it was made on, its .tex textures, and any character files of your own (Ctrl+click)');
+    pick.accept = '.rsc,.rnt,.tex,.mod,.xrsc,.xrnt,.xtex,.xmod,' + KINDS.map(([k]) => '.' + k).join(',');
+    const picked = el('div', 'muted', 'Pick the .rsc and its .rnt (or a .mod / .xmod model); also the .skel it was made on, its .tex textures, and any character files of your own (Ctrl+click)');
     const pickWrap = el('div'); pickWrap.append(pick, picked);
     const fileLabel = el('span', 'muted', 'Your files');
     // the rest of the character: copied from the character picked, kind by kind; a file of yours replaces the copy
@@ -2470,11 +2599,15 @@ async function addCharacterDialog(opts = {}) {
       // the PS2's .rsc + .rnt, or the Xbox's .xrsc + .xrnt (converted on the server)
       const rsc = files.find((f) => /\.x?rsc$/i.test(f.name));
       const rnt = files.find((f) => /\.x?rnt$/i.test(f.name));
-      if (!rsc || !rnt) { toast('Pick your model\'s .rsc and its .rnt (both; the Xbox .xrsc + .xrnt work too)', 'bad'); return true; }
-      if (/^lvl_/i.test(rsc.name)) { toast('That is a level bundle, not a character', 'bad'); return true; }
-      body.rsc_b64 = await readAsB64(rsc);
-      body.rnt_b64 = await readAsB64(rnt);
-      body.rsc_name = rsc.name;
+      // or a loose model (.mod / .xmod: the Workbench's Xbox copies of a character) with its textures: built into a bundle there
+      const loose = files.some((f) => /\.x?mod$/i.test(f.name));
+      if ((!rsc || !rnt) && !loose) { toast('Pick your model: its .rsc + .rnt (the Xbox .xrsc + .xrnt work too), or a .mod / .xmod with its textures', 'bad'); return true; }
+      if (rsc && /^lvl_/i.test(rsc.name)) { toast('That is a level bundle, not a character', 'bad'); return true; }
+      if (rsc && rnt) {
+        body.rsc_b64 = await readAsB64(rsc);
+        body.rnt_b64 = await readAsB64(rnt);
+        body.rsc_name = rsc.name;
+      }
       const sk = files.find((f) => /\.skel$/i.test(f.name));
       if (sk) body.skel_b64 = await readAsB64(sk);
       // the rest: character files of yours (used instead of the copies) and its .tex textures (kept in the Workbench)
@@ -3120,7 +3253,7 @@ async function showdownEditor(startCode) {
       }
       return null;
     }
-    if (startCode) setTimeout(() => pick(startCode), 0);      // opened from Add to Showdown's Edit
+    if (typeof startCode === 'string' && startCode) setTimeout(() => pick(startCode), 0);      // opened from Add to Showdown's Edit
     async function pick(code) {
       if (st.dirty && st.code && code !== st.code && !confirm('Leave ' + nameOf(st.code) + '\'s place unsaved?')) return;
       st.code = code;
@@ -3629,6 +3762,7 @@ async function hudTextPage() {
 // (rdrstudio/pck.py): a line keeps about the letters it had and only the letters its font has.
 
 let pckScreens = null;
+let pckScreensPlat = null;     // the game the cached list is for
 // what happens to letters a font lacks: added on save when "Fill missing letters on save" is ticked, else refused
 function pckAfNote() {
   let on = false;
@@ -3760,6 +3894,21 @@ async function pckEditor(where, key, archive, host) {
           left.append(inp);
           return inp;
         });
+        // "Add a line" (2026-11-29): new lines after the last, in its font and colour, one line spacing apart
+        const extra = [];
+        const addB = el('button', '', '+ Add a line');
+        addB.style.cssText = 'align-self:flex-start;font-size:12px';
+        addB.title = 'A new line under the last one, in its font, size and colour, lined up as the text is';
+        if (!x.runs.length) addB.disabled = true;
+        addB.onclick = () => {
+          const inp = el('input'); inp.style.width = '100%'; inp.placeholder = 'new line';
+          inp.oninput = () => sync();
+          addB.before(inp);
+          extra.push(inp);
+          inp.focus();
+          sync();
+        };
+        left.append(addB);
         const fontsUsed = [...new Set(x.runs.map((r) => r.font))];
         const charsNote = el('div', 'muted');
         charsNote.style.cssText = 'font-size:12px;word-break:break-all';
@@ -3776,10 +3925,23 @@ async function pckEditor(where, key, archive, host) {
             const dx = alignSel.value === 'center' ? (r.w - nw) / 2 : alignSel.value === 'right' ? r.w - nw : 0;
             return { r, v, nw, nx: r.x + dx };
           });
+          // the added lines, laid as the server lays them: under the last line, one line spacing apart
+          if (extra.length && lines.length) {
+            const n = x.runs.length, lastR = x.runs[n - 1], lastL = lines[n - 1];
+            const gap = n > 1 && lastR.y !== x.runs[n - 2].y ? lastR.y - x.runs[n - 2].y : lastR.size * 1.2;
+            extra.forEach((inp, j) => {
+              const v = inp.value;
+              const f = t.fonts[String(lastR.font)];
+              const nw = pckWidth(f, lastR.size, v);
+              const nx = alignSel.value === 'center' ? lastL.nx + (lastL.nw - nw) / 2 : alignSel.value === 'right' ? lastL.nx + lastL.nw - nw : lastL.nx;
+              const r = { ...lastR, y: lastR.y + gap * (j + 1), x: nx, w: nw, text: '', glyphs: 0, added: true };
+              lines.push({ r, v, nw, nx });
+            });
+          }
           const minX = Math.min(...lines.map((l) => Math.min(l.r.x, l.nx)));
           const maxX = Math.max(...lines.map((l) => Math.max(l.r.x + l.r.w, l.nx + l.nw)));
-          const minY = Math.min(...x.runs.map((r) => r.y - r.size));
-          const maxY = Math.max(...x.runs.map((r) => r.y + r.size * 0.3));
+          const minY = Math.min(...lines.map((l) => l.r.y - l.r.size));
+          const maxY = Math.max(...lines.map((l) => l.r.y + l.r.size * 0.3));
           const W = Math.max(1, maxX - minX), H = Math.max(1, maxY - minY);
           const k = Math.min(300 / W, 160 / H, 1 / 10);
           cv.width = Math.ceil(W * k) + 12; cv.height = Math.ceil(H * k) + 12;
@@ -3803,7 +3965,7 @@ async function pckEditor(where, key, archive, host) {
           for (const l of lines) {
             const f = t.fonts[String(l.r.font)];
             const n = l.v === l.r.text ? l.r.glyphs : pckGlyphs(f, l.v);
-            used += n ? 4 + 4 * n : 0;
+            used += n ? 4 + 4 * n + (l.r.added ? 8 : 0) : 0;
             miss = miss.concat(pckMissing(f, l.v));
           }
           miss = [...new Set(miss)];
@@ -3814,8 +3976,10 @@ async function pckEditor(where, key, archive, host) {
           warn.style.color = 'var(--warn, #d9a33a)';
           warn.textContent = (miss.length ? 'Not in its font: ' + miss.map((m) => (m === ' ' ? 'space' : m)).join(' ') + pckAfNote() + ' ' : '')
             + (wide.length ? `${wide.length} line(s) are wider than they were: check they still fit the page. ` : '');
-          const vals = inputs.map((i) => i.value);
-          const same = vals.every((v, i) => v === x.runs[i].text) && alignSel.value === (x.align || 'left');
+          const added = extra.map((i) => i.value);
+          while (added.length && !added[added.length - 1].trim()) added.pop();      // empty lines at the end: none
+          const vals = inputs.map((i) => i.value).concat(added);
+          const same = !added.length && vals.every((v, i) => v === x.runs[i].text) && alignSel.value === (x.align || 'left');
           if (same) delete edits[x.id]; else edits[x.id] = { kind: 'text', lines: vals, align: alignSel.value };
           card.style.borderColor = edits[x.id] ? 'var(--accent)' : '';
           changed();
@@ -3890,11 +4054,82 @@ async function pckPage(keepPane) {
   if (!list) return;
   const pane = document.querySelector('#pckPane');
   if (pane && !pane.childElementCount) pane.append(pckEmptyNote());
+  // the game picked decides which copies are shown: the PS2's .pck or the Xbox's .xck (2026-11-28)
+  const plat = (window.rdrPlatform && window.rdrPlatform()) || 'ps2';
+  if (pckScreens && pckScreensPlat !== plat) pckScreens = null;
   if (!pckScreens) {
-    if (!keepPane) { list.innerHTML = ''; list.append(el('div', 'pad muted', 'Reading the Flash screens…')); }
-    try { pckScreens = (await get('de_x_pcks')).screens; } catch (e) { list.innerHTML = ''; list.append(el('div', 'pad muted', e.message)); return; }
+    if (!keepPane) { list.innerHTML = ''; list.append(el('div', 'pad muted', 'Reading the ' + (plat === 'xbox' ? 'Xbox' : 'PS2') + ' Flash screens…')); }
+    try { pckScreens = (await get('de_x_pcks?platform=' + plat)).screens; pckScreensPlat = plat; }
+    catch (e) { list.innerHTML = ''; list.append(el('div', 'pad muted', e.message)); return; }
   }
   const f = document.querySelector('#pckFilter');
+  // (the per-screen "Match texts / pictures to the other console" buttons: taken out 2026-11-29, the user's --
+  // "Match all screens" below does both)
+  // every screen of the game picked matched to the other console's copy (a Data Editor job; 2026-11-28)
+  if (f && !document.querySelector('#pckMatchEvery')) {
+    const b = el('button', '', 'Match all screens to the other console…');
+    b.id = 'pckMatchEvery';
+    b.style.cssText = 'width:100%;margin-top:6px';
+    b.title = "Every screen of the game picked (PS2 .pck or Xbox .xck) made the same as the other console's copy: its texts, its pictures, or both. A screen that changes goes in its .dat folder (the next Build takes it in); one already the same is left alone.";
+    b.onclick = () => {
+      const plat = (window.rdrPlatform && window.rdrPlatform()) || 'ps2';
+      const me = plat === 'xbox' ? 'Xbox' : 'PS2', them = plat === 'xbox' ? 'PS2' : 'Xbox';
+      dialog('Match all ' + me + ' screens to the ' + them + "'s", (body) => {
+        body.append(el('p', 'muted', 'Every ' + me + ' Flash screen made the same as its ' + them + ' copy (each as the mod has it: its .dat folder\'s copy, else the game\'s own). '
+          + 'A screen that changes is put in its .dat folder, so the next Build takes it in; one that is already the same is left alone.'));
+        const sel = el('select');
+        sel.append(new Option('Texts only', 'texts'), new Option('Pictures only', 'pictures'), new Option('Texts and pictures', 'both'));
+        sel.style.width = '100%';
+        body.append(sel);
+        body._what = () => sel.value;
+      }, [{ label: 'Cancel' }, { label: 'Match all', cls: 'primary', run: async (body) => {
+        try { await post('de_x_pck_match_every', { what: body._what(), platform: plat }); } catch (e) { toast(e.message, 'bad'); return; }
+        b.disabled = true;
+        const tick = async () => {
+          let j;
+          try { j = await get('de_job'); } catch (e) { setTimeout(tick, 1500); return; }
+          const last = (j.log || []).slice(-1)[0] || '';
+          b.textContent = 'Matching… ' + last.trim().split(' ')[0];
+          if (j.state === 'running') { setTimeout(tick, 1000); return; }
+          b.disabled = false; b.textContent = 'Match all screens to the other console…';
+          const r = j.result || {};
+          if (j.state === 'done') toast((r.changed || []).length + ' screen(s) changed and put in their .dat folders; ' + (r.same || 0) + ' already the same', 'good');
+          else toast(last || 'Not finished', 'bad');
+          pckScreens = null; pckPage(true);
+          if (window.rdrRefreshDE) { try { refresh(); } catch (e) { /* the page */ } }
+        };
+        setTimeout(tick, 800);
+      } }]);
+    };
+    f.parentNode.append(b);
+  }
+  // the other console's button icons (2026-11-29): the HUD font's face-button sheet copied into every archive
+  if (f && !document.querySelector('#pckIcons')) {
+    const b = el('button', '', 'Copy button icons to the other console…');
+    b.id = 'pckIcons';
+    b.style.cssText = 'width:100%;margin-top:6px';
+    b.title = "The face-button icons (PS2 cross / triangle / square / circle, Xbox A / Y / X / B) are in the HUD font's sheet 02 (berrylium_02.tex / berryliumx_02.xtex), which every archive has: the other console's sheet is put in each archive's .dat folder.";
+    b.onclick = () => {
+      dialog('Button icons', (body) => {
+        body.append(el('p', 'muted', 'The face-button icons the game shows in its prompts and menus. Copying puts the other console\'s icon sheet in every archive\'s .dat folder '
+          + '(front, swat and each level: about 70), so the next Build of that game shows them. Shoulder buttons and triggers are laid out differently on the two consoles and stay as they are.'));
+        const sel = el('select');
+        sel.style.width = '100%';
+        sel.append(new Option('PS2 icons on the Xbox (cross, triangle, square, circle instead of A, Y, X, B)', 'to_xbox'),
+          new Option('Xbox icons on the PS2 (A, Y, X, B instead of cross, triangle, square, circle)', 'to_ps2'),
+          new Option('Each console\'s own icons back (take the copied sheets out)', 'restore'));
+        if (((window.rdrPlatform && window.rdrPlatform()) || 'ps2') === 'ps2') sel.value = 'to_ps2';
+        body.append(sel);
+        body._dir = () => sel.value;
+      }, [{ label: 'Cancel' }, { label: 'Copy', cls: 'primary', run: async (body, btn) => {
+        btn.disabled = true;
+        try { toast((await post('de_x_button_icons', { direction: body._dir() })).note, 'good'); }
+        catch (e) { toast(e.message, 'bad'); btn.disabled = false; return true; }
+        if (window.rdrRefreshDE) { try { refresh(); } catch (e) { /* the page */ } }
+      } }]);
+    };
+    f.parentNode.append(b);
+  }
   // every screen's fonts filled at once (a Data Editor job; each changed screen goes in its .dat folder)
   if (!document.querySelector('#pckFillEvery')) {
     const b = el('button', '', 'Fill fonts in all screens…');
@@ -3937,8 +4172,9 @@ async function pckPage(keepPane) {
       if (r.dataset.k === onKey) r.classList.add('on');
       r.style.padding = '4px 12px';
       const n = el('span', null, s.name.split('/').pop()); n.style.flex = '1';
-      r.append(n, el('span', 'muted', s.archive + (s.edited ? ' · in its .dat folder' : '')));
-      r.title = 'Edit the text of ' + s.name + ' (' + s.archive + ')';
+      r.append(n, el('span', 'muted', (s.platform === 'xbox' ? 'Xbox · ' : '') + s.archive + (s.edited ? ' · in its .dat folder' : '')));
+      r.title = 'Edit the text of ' + s.name + ' (' + s.archive + (s.platform === 'xbox' ? ', the Xbox game\'s' : '') + ')'
+        + '. Text changes saved here are made to the other game\'s copy too, where its text is the same; pictures stay each game\'s own.';
       r.onclick = async () => {
         if (pane && pane._dirty && pane._dirty() && !confirm('Leave the screen you are editing without saving?')) return;
         for (const x of list.querySelectorAll('.de-wbrow')) x.classList.remove('on');
@@ -3946,6 +4182,7 @@ async function pckPage(keepPane) {
         try {
           // the screen opens in the Pages view (its Text view button switches to the lines)
           const o = await post('de_x_pck_open', { archive: s.archive, name: s.name });
+          if (pane) { pane.dataset.where = o.where; pane.dataset.key = o.key; pane.dataset.archive = o.archive; }
           await pckPagesOpen(o.where, o.key, o.archive, pane);
         } catch (e) { toast(e.message, 'bad'); }
       };
@@ -3962,7 +4199,11 @@ export function init(bridge) {
   A = bridge;
   window.rdrDEStartJob = startJob;                               // the header's Build
   window.rdrNewDat = newDatDialog;                               // the level editor's "New level" button
-  window.rdrRefreshDE = () => refresh();                         // the Game picker: each game's own statuses
+  window.rdrRefreshDE = () => {                                  // the Game picker: each game's own statuses
+    refresh();
+    const pl = document.querySelector('#pckList');                // and the Flash screens of the game picked
+    if (pl && pl.offsetParent) pckPage();
+  };
   const logBtn = document.querySelector('#deLogBtn');            // the bar is under every tab
   if (logBtn) logBtn.onclick = logDialog;
   const cancelBtn = document.querySelector('#deCancel');
@@ -3979,7 +4220,7 @@ export function init(bridge) {
   const mpNew = document.querySelector('#crMpNew');
   if (mpNew) mpNew.onclick = newShowdownCharacter;
   const mpEdit = document.querySelector('#crMpEdit');
-  if (mpEdit) mpEdit.onclick = showdownEditor;
+  if (mpEdit) mpEdit.onclick = () => showdownEditor();      // (not the click event as its first character: 2026-11-29)
   const delChar = document.querySelector('#crDelChar');
   if (delChar) {
     delChar.onclick = deleteCharacterDialog;

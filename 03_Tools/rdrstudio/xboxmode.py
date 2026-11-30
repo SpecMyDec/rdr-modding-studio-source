@@ -35,7 +35,7 @@ import subprocess
 import time
 
 OUT_NAME = 'RDR Modding Studio'           # the Studio's folder in the recomp's mods folder
-XBOX_FILES = ('.xrsc', '.xrnt', '.xznes', '.xtex', '.xmod', '.xfilm', '.xhud', '.xlsh', '.xshadows', '.xmmb',
+XBOX_FILES = ('.xrsc', '.xrnt', '.xznes', '.xtex', '.xmod', '.xck', '.xfilm', '.xhud', '.xlsh', '.xshadows', '.xmmb',
               '.xflares', '.xrain', '.xalpha', '.xbd', '.xhd')
 
 
@@ -483,7 +483,11 @@ class Xbox:
                 if ext == '.xznes' and sib in byname and os.path.getmtime(byname[sib]) > os.path.getmtime(path) + 2:
                     log('  %s: older than its .znes (the editor\'s edits are there) -- made again from it' % inner)
                     continue
+                # only when the PS2 bundle is the NEWER one (the editor changed it alone). An add-on export writes the
+                # .rsc first and then the .xrsc, and they differ on purpose ("Xbox only" collections: the PS2 one can
+                # be collision alone) -- the 4 KB PS2 stub was converted over a 13 MB Xbox mansion (2026-11-29)
                 if ext == '.xrsc' and low.rsplit('/', 1)[-1].startswith('lvl_') and sib in byname and \
+                        os.path.getmtime(byname[sib]) > os.path.getmtime(path) + 2 and \
                         self._level_pair_stale(open(byname[sib], 'rb').read(), open(path, 'rb').read()):
                     # a level bundle pair the editor keeps together that has come apart: the PS2 one is converted
                     log('  %s: its .xrsc no longer matches its .rsc chunk for chunk -- the .rsc converted instead'
@@ -520,9 +524,13 @@ class Xbox:
             if '\tadd' in modes:
                 log('Master files set to "Add to all" go only where the Xbox game has a file of that name: the Xbox '
                     'game reads loose files by name.')
+        # a screen the mod also gives as .xck (the Flash screen editor makes the Xbox copy's text changes too) goes in
+        # as that; only the ones without are reported
+        have_x = {i.lower().rsplit('/', 1)[-1][:-4] for files in out.values() for i in files if i.lower().endswith('.xck')}
+        pck_left = [i for i in pck_left if i.lower().rsplit('/', 1)[-1][:-4] not in have_x]
         if pck_left:
-            log('Not on the Xbox yet: %d Flash screen(s) (%s) -- the Xbox game reads .xck, its own build of them, '
-                'which the Studio does not convert yet' % (len(pck_left), ', '.join(sorted(set(pck_left))[:6])))
+            log('Not on the Xbox yet: %d Flash screen(s) (%s) -- edit it in the Flash screen editor (its texts go into '
+                'the Xbox copy, .xck, too)' % (len(pck_left), ', '.join(sorted(set(pck_left))[:6])))
         # the Studio's other editors write the working disc itself: its files that differ from the stock disc are
         # the mod too (where the mods folder has no file of theirs -- that is the Data Editor's, built onto it)
         disc_rows = self._disc_edits(targeted, master, loose, log)
@@ -700,6 +708,21 @@ class Xbox:
         for name, b in leftover.items():
             with open(os.path.join(dest, name), 'wb') as f:
                 f.write(b)
+        # lineup 2's own background: also loose here -- the recomp's lineup mod (src/game/lineup.cpp,
+        # HasOwnBackground) uses it only when the mods folder has it, and a copy packed in front.dat / swat.dat alone
+        # left lineup 2 on lineup 1's background (2026-11-29, the user's test)
+        own_bg = 0
+        for name in ('ui_characterlineup2l24b.xtex', 'ui_characterlineup2r24b.xtex'):
+            b = next((files[name] for a in ('front.dat', 'swat.dat') for files in [per.get(a) or {}] if name in files),
+                     None)
+            if b is None:
+                b = leftover.get(name)
+            if b is not None:
+                with open(os.path.join(dest, name), 'wb') as f:
+                    f.write(b)
+                own_bg += 1
+        if own_bg:
+            log('Lineup 2 has its own background: put in %s too (where the Xbox lineup mod looks for it)' % dest)
         self.record_build(every)
         log('Done in %d s: %d archive(s) rebuilt into the Xbox game files (%s), %d unchanged, %d put back as '
             'unedited%s. Play starts the Xbox game with them.'
@@ -1061,7 +1084,7 @@ class Xbox:
 
     def _name_alternates(self, out, log):
         """Players 2-4's per-texture alternates (the Showdown editor's <code>0N_<k>.tex, k = the texture's place in
-        the order the model's parts use them) named for the Xbox after the texture they replace: gbw02_vest.png.xtex.
+        the order the model's parts use them) named for the Xbox after the texture they replace: gbw02_vest.xtex.
         The recomp's alttex (src/game/alttex.cpp) looks each texture of the model up by that name."""
         from . import altlooks as AL
         orders = {}
@@ -1081,7 +1104,14 @@ class Xbox:
                         orders[code] = []
                 if k >= len(orders[code]):
                     continue
-                new = inner[:len(inner) - len(base)] + '%s%s_%s.xtex' % (code, n, orders[code][k])
+                # named WITHOUT the picture's extension (gbw02_vest.xtex, not gbw02_vest.png.xtex): the game asks for
+                # "gbw02_Vest" and opens gbw02_vest.xtex; the recomp's .png. alias is for loose mods files only, and
+                # these go into swat.dat (2026-11-29: P2-4 drew player 1's textures on the Xbox)
+                tname = orders[code][k]
+                stem, ext = os.path.splitext(tname)
+                if ext.lower() in ('.png', '.tga', '.bmp', '.jpg', '.jpeg', '.dds'):
+                    tname = stem
+                new = inner[:len(inner) - len(base)] + '%s%s_%s.xtex' % (code, n, tname.lower())
                 files[new] = files.pop(inner)
                 renamed += 1
         if renamed:

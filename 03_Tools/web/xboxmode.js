@@ -166,6 +166,8 @@ async function pick(p) {
     maybeAskBackup(firstSetup);
     // the Data Editor's statuses (Built / changed / new) are each game's own: shown for the one picked now
     if (window.rdrRefreshDE) { try { window.rdrRefreshDE(); } catch { /* the page is not open */ } }
+    if (window.rdrRefreshSides) { try { window.rdrRefreshSides(); } catch { /* not ready */ } }   // the Sync button: the other game's
+    if (window.RDR && window.RDR.refreshLists) { try { window.RDR.refreshLists(); } catch { /* not ready */ } }  // the PS2 size signs
     toast(p === 'xbox'
       ? 'Xbox: Build puts the mod into the recomp\'s game files, and Play builds first, then starts RDR.exe.'
       : 'PS2: Build puts the mod on the working disc and Play starts PCSX2.', 'good');

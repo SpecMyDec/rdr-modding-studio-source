@@ -591,6 +591,80 @@ class JobCancelled(Exception):
     """A long job stopped because /api/job_cancel asked it to."""
 
 
+_NODE_HEAD = None
+
+
+def _node_blocks(text):
+    """(head, [(name, block text)], tail) of a level file of named objects -- "node <name> {", "Box <name> {" or
+    "Line <name> {" blocks after a "Num... N" count line -- or None when it is not one."""
+    import re as _re
+    global _NODE_HEAD
+    if _NODE_HEAD is None:
+        _NODE_HEAD = _re.compile(r'(?m)^[ \t]*(?:node|Box|Line)[ \t]+(\S+)[ \t]*\{')
+    starts = list(_NODE_HEAD.finditer(text))
+    if not starts and not _re.match(r'\s*Num\w+\s+0\b', text):
+        return None
+    blocks = []
+    pos = starts[0].start() if starts else len(text)
+    head = text[:pos]
+    for m in starts:
+        if m.start() < pos:
+            return None                                     # nested: not a plain list
+        depth, k = 0, m.end() - 1
+        while k < len(text):
+            if text[k] == '{':
+                depth += 1
+            elif text[k] == '}':
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        if depth:
+            return None
+        end = k + 1
+        while end < len(text) and text[end] in '\r\n':
+            end += 1
+        blocks.append((m.group(1), text[m.start():end]))
+        pos = end
+    return head, blocks, text[pos:]
+
+
+def _merge_nodes(old, new, theirs, rename):
+    """`theirs` (the other Showdown variant's copy of a file) given the edit old -> new made to this one, object by
+    object (see Studio.write). None when a file is not a list of named objects."""
+    try:
+        a, b, t = (x.decode('latin-1') for x in (rename(old), rename(new), theirs))
+    except Exception:                                       # noqa: BLE001
+        return None
+    pa, pb, pt = _node_blocks(a), _node_blocks(b), _node_blocks(t)
+    if pa is None or pb is None or pt is None:
+        return None
+    olds, news = dict(pa[1]), dict(pb[1])
+    if len(olds) != len(pa[1]) or len(news) != len(pb[1]):
+        return None                                         # names repeat: no safe way to tell objects apart
+    gone = {n for n in olds if n not in news}
+    changed = {n: blk for n, blk in news.items() if olds.get(n) != blk}
+    if not gone and not changed:
+        return None
+    out, seen = [], set()
+    for n, blk in pt[1]:
+        if n in gone:
+            continue
+        out.append((n, changed.get(n, blk)))
+        seen.add(n)
+    for n, blk in pb[1]:                                    # new here: added there, in this file's order
+        if n in changed and n not in seen:
+            out.append((n, blk))
+    head = pt[0]
+    import re as _re
+    head = _re.sub(r'^(\s*Num\w+[ \t]+)\d+', lambda m: m.group(1) + str(len(out)), head, count=1)
+    body = ''.join(blk for _n, blk in out)
+    nl = '\r\n' if '\r\n' in t else '\n'
+    if body and not body.endswith(('\n', '\r')):
+        body += nl
+    return (head + body + pt[2]).encode('latin-1')
+
+
 class Studio:
     """Shared state: the two discs plus caches."""
 
@@ -749,6 +823,7 @@ class Studio:
                 self.note(self._locked_reason())
             self.vanilla = Game(self.vanilla_path, writable=False)
             self._levels = {}
+            self._side_store = {}           # its archives belonged to the discs just closed (2026-11-29)
             old = self.journal
             keep = old.entries if old else None
             session = os.path.join(cfg.MODS, "_session.rdrmod.json")
@@ -955,7 +1030,7 @@ class Studio:
     # "Edit both Multiplayer level variants": a Showdown map is two levels, lvl_<name>2 (LVLS_M2) and lvl_<name>4
     # (LVLS_M4); with this on, an edit of a file of one that the other has exactly the same (its level name aside)
     # is made in the other too, in the same undo step.
-    sync_mp = False
+    sync_mp = True          # on unless the box is unticked (2026-11-29, the user's: deletes in m2 made in m4 too)
 
     def _mp_partner(self, archive, filename):
         """(partner archive, partner file name, renamer) of a Showdown level file, or None."""
@@ -978,7 +1053,7 @@ class Studio:
         if self._mods_folder_of(archive):
             return self._mods_only_view(archive, filename)
         try:
-            return self.game.archive(archive).read(filename)
+            return self.disc.archive(archive).read(filename)
         except Exception:                                   # noqa: BLE001
             return None
 
@@ -994,6 +1069,15 @@ class Studio:
                     group = group or self.journal.new_group()
                     self.write(other, oname, rename(data), label, group, grow, _mirror_mp=False)
                     self._drop_level(other)
+                elif mine is not None and theirs is not None:
+                    # the two have come apart (the 4-player one has more spawns, say): a file of named objects (boxes,
+                    # lines, zones, bounds) gets the edit object by object -- what was deleted here is deleted there,
+                    # what was added or changed here is added / changed there; its own other objects stay
+                    merged = _merge_nodes(mine, data, theirs, rename)
+                    if merged is not None and merged != theirs:
+                        group = group or self.journal.new_group()
+                        self.write(other, oname, merged, label, group, grow, _mirror_mp=False)
+                        self._drop_level(other)
         folder = self._mods_folder_of(archive)
         if folder:
             with self.lock:
@@ -1008,6 +1092,10 @@ class Studio:
                 self.journal.record(archive, filename, data, label, group)
                 self._drop_level(archive)
                 return len(data), len(data)
+        if self._xbox_side():
+            # Game: Xbox picked: the edit goes to the mod's .dat folder only (the PS2 working disc gets it at the next
+            # PS2 build: "Sync mods to PS2") -- so PCSX2 may keep running (2026-11-29)
+            return self._xbox_write(archive, filename, data, label, group)
         with self.lock:
             # An edit says "I want the disc" outright, so it overrides the
             # handover grace period -- but not the emulator actually holding
@@ -1032,6 +1120,13 @@ class Studio:
             self.journal.record(archive, filename, data, label, group)
             self._drop_level(archive)
             self._mirror([(archive, filename, data)])
+            try:                            # on the PS2 disc now: no longer an Xbox edit waiting for it
+                de = _data_editor_for(self)
+                if de is not None and de.ps2_waiting():
+                    de.ps2_waiting_set(archive, filename, False)
+                    self._side_cache_clear()
+            except Exception:                                   # noqa: BLE001
+                pass
             if filename.lower().endswith(("_lods.rsc", ".skel")):
                 # the Animation tab's lists (rigs, skeletons) describe these
                 for attr in ("_rig_index", "_skel_index", "_skel_names", "_skel_parents"):
@@ -1084,6 +1179,11 @@ class Studio:
     def _undo_read(self, archive, filename):
         """A mods-folder level file as it is now, for undo's check (None: not checked -- a disc file, or a level
         shown from a cache copy)."""
+        cur = getattr(self.journal, "current", None)
+        if cur is not None and getattr(cur, "side", None) == "xbox" and not self._mods_folder_of(archive):
+            de = _data_editor_for(self)
+            p = os.path.join(de.mods, *archive.lower().split("/"), *filename.replace("\\", "/").split("/"))
+            return open(p, "rb").read() if os.path.isfile(p) else None
         folder = self._mods_folder_of(archive)
         if not folder or self._mods_level_folders().get(archive.upper()) != folder:
             return None
@@ -1112,11 +1212,18 @@ class Studio:
 
     def _raw_write(self, archive, filename, data):
         """Undo/redo path -- must NOT append to the journal."""
+        cur = getattr(self.journal, "current", None)
+        if cur is not None and getattr(cur, "side", None) == "xbox" and not self._mods_folder_of(archive):
+            self._xbox_raw(archive, filename, data)
+            return
         folder = self._mods_folder_of(archive)
         if folder:
             self._mods_only_write(folder, filename, data)
             self._drop_level(archive)
             return
+        if self.game is None:
+            raise ValueError('%s :: %s is a PS2 working disc edit, and the disc is in use (PCSX2 has it): close '
+                             'PCSX2 to undo it' % (archive, filename))
         try:
             self.game.archive(archive).patch(filename, data)
         except SlotOverflow:
@@ -1220,6 +1327,11 @@ class Studio:
         with self.lock:
             if self.game is not None:
                 return
+            # Game: Xbox picked: nothing reads or writes the PS2 working disc (Studio.disc is the stock disc and the
+            # mod), so it is not taken back from PCSX2 -- each try re-opened both discs and dropped every cached
+            # level every 3 s, and an edit could miss the object it was sent for (2026-11-29)
+            if not force and self.vanilla is not None and self._xbox_side():
+                return
             now = time.time()
             if not force and now - getattr(self, "_last_open_try", 0) < 3.0:
                 return
@@ -1255,7 +1367,113 @@ class Studio:
         through here; they go via `write()`, which refuses when locked.
         """
         self.ensure_open()
-        return self.game or self.vanilla
+        base = self.game or self.vanilla
+        # the game picked decides what is read (2026-11-29): with Game: Xbox, the stock disc and the mod's .dat
+        # folders (the Xbox build's own input) -- never the PS2 working disc, so PCSX2 may hold it; with Game: PS2,
+        # the working disc, and any Xbox edits not on it yet on top (a PS2 edit then builds on them, not over them)
+        try:
+            de = _data_editor_for(self)
+            if de is not None and self.vanilla is not None:
+                if self._xbox_side():
+                    return _SideGame(self.vanilla, de.mods, None, self._side_cache())
+                w = de.ps2_waiting()
+                if w:
+                    return _SideGame(base, de.mods, w, self._side_cache())
+        except Exception:                                   # noqa: BLE001
+            pass
+        return base
+
+    def _xbox_side(self):
+        """Whether Game: Xbox is picked (data_editor/xbox_game.json, read again when it changes)."""
+        de = _data_editor_for(self)
+        if de is None:
+            return False
+        p = os.path.join(de.home, 'xbox_game.json')
+        try:
+            st = os.stat(p)
+        except OSError:
+            return False
+        ck = (st.st_mtime_ns, st.st_size)
+        if getattr(self, '_side_ck', None) != ck:
+            try:
+                plat = json.load(open(p, encoding='utf-8')).get('platform')
+            except (OSError, ValueError):
+                plat = None
+            self._side_ck, self._side_x = ck, plat == 'xbox'
+            self._side_store = {}
+        return self._side_x
+
+    def _side_cache(self):
+        if not hasattr(self, '_side_store'):
+            self._side_store = {}
+        return self._side_store
+
+    def _side_cache_clear(self):
+        self._side_store = {}
+
+    def _xbox_write(self, archive, filename, data, label="", group=None):
+        """An edit with Game: Xbox picked: into the mod's .dat folder for the archive (the Xbox build's input), waiting
+        for the PS2 (the next PS2 build, "Sync mods to PS2"). The PS2 working disc is not touched: PCSX2 may run."""
+        de = _data_editor_for(self)
+        name = filename.replace("\\", "/")
+        dest = os.path.join(de.mods, *archive.lower().split("/"), *name.split("/"))
+        with self.lock:
+            key = (archive, filename)
+            if not hasattr(self.journal, "bases"):
+                self.journal.bases = {}
+            if key not in self.journal.bases and not any(e.key == key for e in self.journal.entries):
+                try:
+                    before = self.disc.archive(archive).read(filename)
+                except Exception:                           # noqa: BLE001
+                    before = None
+                self.journal.bases[key] = before if before is not None else b""
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            tmp = dest + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, dest)
+            self.journal.record(archive, filename, data, label, group)
+            if self.journal.entries:
+                self.journal.entries[-1].side = "xbox"
+                self.journal._autosave(force=True)
+            de.ps2_waiting_set(archive, filename)
+            self._side_cache_clear()
+            self._drop_level(archive)
+            return len(data), len(data)
+
+    def _xbox_raw(self, archive, filename, data):
+        """Undo / redo of an Xbox-side edit: the .dat folder's copy put back (taken out when it is the stock file's)."""
+        de = _data_editor_for(self)
+        name = filename.replace("\\", "/")
+        dest = os.path.join(de.mods, *archive.lower().split("/"), *name.split("/"))
+        try:
+            stock = self.vanilla.archive(archive).read(filename)
+        except Exception:                                   # noqa: BLE001
+            stock = None
+        if not data or (stock is not None and data == stock):
+            if os.path.isfile(dest):
+                os.remove(dest)
+            try:                            # its .dat folder too, when that left it empty
+                top = os.path.normpath(de.mods)
+                d = os.path.dirname(dest)
+                while os.path.normpath(d) != top and os.path.isdir(d) and not os.listdir(d):
+                    os.rmdir(d)
+                    d = os.path.dirname(d)
+            except OSError:
+                pass
+            de.ps2_waiting_set(archive, filename, False)
+        else:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as fh:
+                fh.write(data)
+            de.ps2_waiting_set(archive, filename)
+        self._side_cache_clear()
+        self._drop_level(archive)
+
+    def side_state(self):
+        de = _data_editor_for(self)
+        w = de.ps2_waiting() if de is not None else {}
+        return dict(xbox=self._xbox_side(), ps2_waiting=sorted('%s/%s' % (v['archive'], v['name']) for v in w.values()))
 
     def skeleton_index(self, archive="SWAT.DAT"):
         """`.skel` name -> bone count, for one archive.
@@ -1802,26 +2020,35 @@ class Studio:
                 for g in (self.game, self.vanilla):
                     if g is not None:
                         g._cache.pop(archive.upper(), None)
+            # a level of the mods folder read again when its folder's files changed since (2026-11-29: an exported
+            # .xrsc dropped into a new .dat -- by the Data Editor or Explorer -- left the open Studio showing the
+            # blank level it had read before)
+            cached = self._levels.get(key)
+            if cached is not None and getattr(cached, '_mods_sig', None) is not None and \
+                    self._view_sig(archive) != cached._mods_sig:
+                self._levels.pop(key, None)
             if reload or key not in self._levels:
                 # Fall back to the pristine disc while the working one is
                 # locked by the emulator: browsing and inspecting still work,
-                # only writing is unavailable.
-                src = self.game or self.vanilla
+                # only writing is unavailable. (self.disc: the game picked's view -- 2026-11-29)
+                src = self.disc
                 try:
                     on_disc = archive.upper() in {a.upper() for a in src.archives()}
                 except Exception:                           # noqa: BLE001
                     on_disc = True
+                sig = self._view_sig(archive)
                 if not on_disc:
                     folder = self._mods_level_folders().get(archive.upper())
                     if folder:
                         src = _FolderLevelGame(src, archive, folder)
                 lv = Level(src, archive, manifest, area=area)
+                lv._mods_sig = sig
                 lv.grow_by_rebuild = bool(src is self.game and self.rebuild_on_overflow)
                 # A level whose parse hit a READ error is short some objects,
                 # and caching it means editing a half-level for the rest of the
                 # session. A decode error is different -- that file will fail
                 # the same way every time, so caching it is correct.
-                if any("short read" in e or "decompress" in e for e in lv.errors):
+                if any("short read" in e or "decompress" in e or "closed file" in e for e in lv.errors):
                     return lv
                 self._levels[key] = lv
                 # Alias the resolved area too: the first open asks with
@@ -1845,6 +2072,27 @@ class Studio:
                                                "asset-index.json"))
         self._assets.data(rebuild=rebuild)
         return self._assets
+
+    def _view_sig(self, archive):
+        """What a level's view is read from: the game picked, its .dat folder's files, the waiting list."""
+        de = _data_editor_for(self)
+        try:
+            w = os.path.getmtime(de._waiting_path()) if de is not None else 0
+        except OSError:
+            w = 0
+        return (self._xbox_side(), self._mods_sig(archive), w)
+
+    def _mods_sig(self, archive):
+        """The mods folder's files of a level (names, sizes, times), or None when it has no folder there."""
+        de = _data_editor_for(self)
+        if de is None:
+            return None
+        folder = os.path.join(de.mods, *archive.lower().split('/'))
+        try:
+            return tuple(sorted((e.name, e.stat().st_size, e.stat().st_mtime_ns) for e in os.scandir(folder)
+                                if e.is_file()))
+        except OSError:
+            return None
 
     def _drop_level(self, archive):
         """Invalidate every cached view of an archive (all manifests/areas)."""
@@ -3109,6 +3357,9 @@ class Handler(BaseHTTPRequestHandler):
             w, h, rgba = res
             return self._send(200, T.encode_png(w, h, rgba), "image/png")
 
+        if route == "side_state":
+            # Game: Xbox edits not on the PS2 working disc yet (the header's Sync mods to PS2)
+            return self._send(200, s.side_state())
         if route == "disc_state":
             # Whether the working ISO is grabbable right now, WITHOUT taking
             # it. Polled by the header so "why won't the game open" is visible
@@ -3159,6 +3410,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 cat = modes.catalog(s.disc, stock=s.vanilla)
                 cat += s.mods_levels({e["archive"].upper() for e in cat})
+                try:                    # too big for the PS2: a warning beside it in the list (2026-11-29)
+                    from .dataeditor_more import more as _more
+                    big = _more(_data_editor(s)).ps2_level_sizes()
+                    for e in cat:
+                        if e["archive"].lower() in big:
+                            e["ps2_big"] = big[e["archive"].lower()]
+                except Exception:                           # noqa: BLE001
+                    pass
                 # the game's levels in their groups again (Coliseum among the Showdown maps)
                 order = {"campaign": 0, "bonus": 1, "showdown2": 2, "showdown4": 3, "frontend": 4, "custom": 5}
                 cat.sort(key=lambda e: (order.get(e["mode"], 9),
@@ -5151,7 +5410,13 @@ class Handler(BaseHTTPRequestHandler):
         if route == "de_job":
             return self._send(200, de.job_status())
         if route == "de_overview":
-            return self._send(200, de.overview())
+            ov = de.overview()
+            try:                        # .dat folders of levels too big for the PS2 (a warning beside each)
+                from .dataeditor_more import more as _more
+                ov["ps2_big"] = _more(de).ps2_level_sizes()
+            except Exception:                               # noqa: BLE001
+                pass
+            return self._send(200, ov)
         if route == "de_file":
             base = de.workbench if one("in") == "workbench" else None
             data = de.read_file(one("key", ""), base)
@@ -5283,7 +5548,10 @@ class Handler(BaseHTTPRequestHandler):
                                        "settings_reset", "export_patch",
                                        "export_iso", "export_open",
                                        "mod_import", "job_cancel",
-                                       "codemods_build") and not parsed.path[5:].startswith("de_"):
+                                       "codemods_build") and not parsed.path[5:].startswith("de_") \
+                    and not self.studio._xbox_side():
+                # (Game: Xbox picked: edits go to the mod, not the PS2 disc -- taking it from PCSX2 on every request
+                # re-opened both discs each time and the next request read from closed files: 2026-11-29)
                 self.studio.ensure_open(force=True)
             return self._api_post(parsed.path[5:], self._body())
         except Exception as ex:
@@ -5603,6 +5871,26 @@ class Handler(BaseHTTPRequestHandler):
                             rnt = d
                         elif not n.lower().endswith(".skel"):
                             extra[n] = d
+                if rsc is None:
+                    # no bundle: a loose model (.mod, or an .xmod made one above) and its textures built into one
+                    # (2026-11-29: the Workbench's Xbox copies of a character are <code>_lod_01.xmod + .xtex files)
+                    mods = [(n, d) for n, d in extra.items() if n.lower().endswith(".mod")]
+                    if mods:
+                        _data_editor(s)
+                        import modconvert as _MCa
+                        texs = {n: d for n, d in extra.items() if n.lower().endswith(".tex")}
+                        rsc, rnt = _MCa.bundle_from_mods(mods, texs, xnotes)
+                        xnotes.append("Your model built into a bundle from %s and %d texture(s)"
+                                      % (", ".join(n for n, _d in mods), len(texs)))
+                own = body.get("copy") is not None or bool(extra) or bool(xb) or rsc is not None
+                if own and (rsc is None or rnt is None):
+                    # (only with "Use a model from my files": "Copy from an existing character" sends no files -- its
+                    # model is the source's; 2026-11-29 this check refused every copy)
+                    got_names = sorted(set(extra) | set(xb) | ({body.get("rsc_name")} if body.get("rsc_name") else set()))
+                    raise ValueError("No model came through: pick its .rsc + .rnt, the Xbox .xrsc + .xrnt, or a .mod / "
+                                     ".xmod with its .tex / .xtex textures. Received: %s.%s"
+                                     % (", ".join(got_names) or "nothing",
+                                        (" Converting them: " + "; ".join(xnotes)) if xnotes else ""))
                 added = _data_editor(s).add_character(body.get("source", ""), body.get("code", ""), rsc, rnt, skl, extra,
                                                       body.get("copy"))
             except (_dem.Busy, ValueError) as ex:
@@ -6658,6 +6946,134 @@ class Handler(BaseHTTPRequestHandler):
                                         worst_error=round(drift, 6),
                                         used=used, slot=slot))
 
+        if route == "character_part_offset":
+            # A hat or face moved by hand (2026-11-29, the user's: a changed face sat off): every vertex shifted by
+            # (dx, dy, dz) metres -- the bind pose is translation only, so a shift of the stored (bone-local)
+            # positions is the same shift on the standing figure -- in every copy of the bundle, ONE undo step.
+            from . import geomedit
+            from .rsc import Rsc as _Rsc, replace_chunk as _replace_chunk, parse_rnt as _parse_rnt
+            name = (body.get("name") or "").lower()
+            try:
+                chunk = int(body["chunk"])
+                dx, dy, dz = (float(body.get(k) or 0) for k in ("dx", "dy", "dz"))
+            except (KeyError, TypeError, ValueError):
+                return self._send(200, dict(ok=False, error_text="Give the part and how far to move it"))
+            if max(abs(dx), abs(dy), abs(dz)) > 2.0:
+                return self._send(200, dict(ok=False, error_text="Move at most 2 m at a time"))
+
+            def names_of(arc):
+                try:
+                    return _parse_rnt(s.disc.archive(arc).read(name.rsplit(".", 1)[0] + ".rnt")) or {}
+                except Exception:                              # noqa: BLE001
+                    return {}
+            want = names_of(body.get("archive")).get(chunk)
+            outs, worst, notes, synced = {}, 0.0, [], False
+            if not (dx or dy or dz) and not (want or "").lower().endswith("_face"):
+                return self._send(200, dict(ok=False, error_text="Give a distance to move it"))
+            for a in [a for a in s.disc.locate(name) if a] or [body.get("archive")]:
+                try:
+                    cur = s.disc.archive(a).read(name)
+                    idx = {v: k for k, v in names_of(a).items()}.get(want, chunk) if want else chunk
+                    R = _Rsc(cur, name)
+                    m = R.model(idx)
+                    if not m or not geomedit.editable(m):
+                        raise ValueError("part %d has no editable vertices" % idx)
+                    raw = geomedit.transform(R.raw(idx), m, lambda x, y, z: (x + dx, y + dy, z + dz))
+                    out = _replace_chunk(cur, idx, raw, label=name)
+                    back = _Rsc(out, name).model(idx)["verts"]
+                    if (want or "").lower().endswith("_face"):
+                        # the expressions' base positions (MPH0) moved with it: the game animates the face from them,
+                        # and left behind the face sprang back as it moved (2026-11-29, the user's in-game test)
+                        from .rsc import mph_resync as _mph_resync
+                        mp = [c for c in _Rsc(out, name).chunks if c.tag == "MPH0"]
+                        if mp:
+                            try:
+                                out = _replace_chunk(out, mp[0].index, _mph_resync(_Rsc(out, name).raw(mp[0].index), back),
+                                                     label=name)
+                                synced = True
+                            except ValueError as ex:
+                                notes.append("%s: its expressions could not follow (%s)" % (a, ex))
+                    worst = max([worst] + [max(abs(g[0] - v[0] - dx), abs(g[1] - v[1] - dy), abs(g[2] - v[2] - dz))
+                                           for v, g in zip(m["verts"], back)])
+                except Exception as ex:                        # noqa: BLE001
+                    return self._send(200, dict(ok=False, error_text="%s in %s: %s. Nothing was changed." % (name, a, ex)))
+                outs[a] = out
+            p = None
+            try:
+                p = geomedit.precision(_Rsc(next(iter(outs.values())), name).model(idx))
+            except Exception:                                  # noqa: BLE001
+                pass
+            if p and worst > p["step"] * 1.5:
+                return self._send(200, dict(ok=False, error_text=(
+                    "That moves it past the %.1f m this part can reach from its bone (points would be cut off by %.3f m). "
+                    "Nothing was changed." % (p["range"] / 2, worst))))
+            group = s.journal.new_group()
+            for a, out in outs.items():
+                s.write(a, name, out, "%s moved %.3f %.3f %.3f m" % (want or "part %d" % chunk, dx, dy, dz), group)
+            s.note("%s :: %s moved (%.3f, %.3f, %.3f) m in %d archive(s)" % (name, want or chunk, dx, dy, dz, len(outs)))
+            return self._send(200, dict(ok=True, archives=len(outs), part=want, expressions=synced, notes=notes))
+
+        if route == "character_part_copy":
+            # A hat or face of another character (its model, textures and all, exactly as the game draws it) in place
+            # of this character's -- in every copy of the bundle on the disc, ONE undo step (2026-11-29: zzt's hat
+            # onto another character; an OBJ of another point count cannot replace a hat, a copy can)
+            from .rsc import Rsc as _Rsc, add_model as _add_model, parse_rnt as _parse_rnt
+            name = (body.get("name") or "").lower()
+            src_arc, src_name = body.get("src_archive"), (body.get("src_name") or "").lower()
+            try:
+                src_chunk, chunk = int(body["src_chunk"]), int(body["chunk"])
+            except (KeyError, TypeError, ValueError):
+                return self._send(200, dict(ok=False, error_text="Pick the part to copy and the part it replaces"))
+            try:
+                src = s.disc.archive(src_arc).read(src_name)
+            except Exception as ex:                            # noqa: BLE001
+                return self._send(200, dict(ok=False, error_text="%s could not be read (%s)" % (src_name, ex)))
+
+            def part_name(arc, bundle, idx):
+                try:
+                    return (_parse_rnt(s.disc.archive(arc).read(bundle.rsplit(".", 1)[0] + ".rnt")) or {}).get(idx)
+                except Exception:                              # noqa: BLE001
+                    return None
+            want = part_name(body.get("archive"), name, chunk)
+            copies = [a for a in s.disc.locate(name) if a] or [body.get("archive")]
+            plan, outs = [], {}
+            for a in copies:
+                try:
+                    cur = s.disc.archive(a).read(name)
+                    idx = chunk
+                    if want:                                   # each copy's own number for that part
+                        names = {v: k for k, v in (_parse_rnt(s.disc.archive(a).read(name.rsplit(".", 1)[0] + ".rnt"))
+                                                   or {}).items()}
+                        idx = names.get(want, chunk)
+                    out, rep = _add_model(cur, src, src_chunk, label=name, into=idx)
+                    if (want or "").lower().endswith("_face"):
+                        # a face's expressions are morph targets (the bundle's MPH0) addressed to ITS vertices: the
+                        # source's come along in place of this bundle's (2026-11-29: srd's face on mrd scrambled once
+                        # it moved -- mrd's morphs drove srd's mesh; every face bundle on the disc has both or neither)
+                        sm = [c for c in _Rsc(src, src_name).chunks if c.tag == "MPH0"]
+                        tm = [c for c in _Rsc(out, name).chunks if c.tag == "MPH0"]
+                        if len(sm) != 1 or len(tm) != 1:
+                            raise ValueError("a face needs its morph targets (MPH0) on both sides: %s has %d, %s has %d"
+                                             % (src_name, len(sm), name, len(tm)))
+                        from .rsc import replace_chunk as _replace_chunk
+                        out = _replace_chunk(out, tm[0].index, _Rsc(src, src_name).raw(sm[0].index), label=name)
+                        rep["morphs"] = True
+                except Exception as ex:                        # noqa: BLE001
+                    return self._send(200, dict(ok=False, error_text="%s in %s: %s. Nothing was changed." % (name, a, ex)))
+                fit = s.disc.archive(a).would_fit(name, out)
+                plan.append(dict(archive=a, stored=fit["stored"], slot=fit["slot"], fits=fit["fits"]))
+                outs[a] = out
+            if body.get("dry"):
+                return self._send(200, dict(ok=True, dry=True, copies=plan, part=want,
+                                            rebuilds=sum(1 for p in plan if not p["fits"]),
+                                            textures=len(rep.get("textures") or [])))
+            group = s.journal.new_group()
+            for a, out in outs.items():
+                s.write(a, name, out, "%s from %s" % (want or "part %d" % chunk, src_name), group)
+            s.note("%s :: %s replaced by %s's chunk %d in %d archive(s)" % (name, want or chunk, src_name, src_chunk,
+                                                                             len(outs)))
+            return self._send(200, dict(ok=True, copies=plan, part=want, rebuilds=sum(1 for p in plan if not p["fits"])))
+
         if route == "character_model_import":
             # EXPERIMENTAL: an OBJ with ANY vertex count replaces a character
             # part; skinning is copied from the nearest original vertex. See
@@ -6684,6 +7100,12 @@ class Handler(BaseHTTPRequestHandler):
                 out, rep = skinwrite.import_obj(cur, chunk, body["obj"], bw,
                                                 label=name)
             except skinwrite.SkinError as ex:
+                if "not a rigged" in str(ex):
+                    return self._send(400, {"error": "A hat (or another part fixed to one bone) can only be reshaped "
+                                            "from an OBJ (the same points moved), not replaced by a different mesh. "
+                                            "To put another character's hat on, use its ⇄ change button; a new "
+                                            "hat of your own comes in with the whole character as an .rsc (the "
+                                            "Blender add-on). Nothing was changed."})
                 return self._send(400, {"error": str(ex).rstrip(". ")
                                         + ". Nothing was changed."})
             except Exception as ex:                    # noqa: BLE001
@@ -6976,7 +7398,13 @@ class Handler(BaseHTTPRequestHandler):
                 spacing = max(1.0, min(20.0, float(body.get("spacing") or 10.0)))
             except (TypeError, ValueError):
                 spacing = 10.0
-            lines = navgen.generate(tris, spacing=spacing)
+            cliffs = None
+            if body.get("avoid_cliffs"):
+                try:
+                    cliffs = max(5.0, min(60.0, float(body.get("max_angle") or 35.0)))
+                except (TypeError, ValueError):
+                    cliffs = 35.0
+            lines = navgen.generate(tris, spacing=spacing, cliffs=cliffs)
             if not lines:
                 return self._send(200, dict(ok=False, error_text="No walkable ground found in the collision"))
             text = lvl._read(target).decode("latin-1")
@@ -8486,6 +8914,122 @@ class _LevelFiles:
 
     def toc(self, archive):
         return list(self.lvl.dave)
+
+
+class _SideEntry:
+    """A file a .dat folder adds to an archive (Studio.disc's view): what Level asks of a Dave entry."""
+    __slots__ = ("index", "name", "name_offset", "offset", "size_full", "size_comp", "slot")
+
+    def __init__(self, name, size):
+        self.index, self.name, self.name_offset, self.offset = -1, name, 0, 0
+        self.size_full = self.size_comp = self.slot = size
+
+    compressed = False
+
+    @property
+    def ext(self):
+        base = self.name.rsplit("/", 1)[-1]
+        return base.rsplit(".", 1)[-1].lower() if "." in base else ""
+
+
+class _OverlayDave:
+    """An archive with a .dat folder's files read in place of (or beside) its own -- read only."""
+
+    def __init__(self, dave, files):
+        self._d = dave
+        own = {e.name.lower() for e in dave} if dave is not None else set()
+        base_of = {}
+        for n in own:
+            base_of.setdefault(n.rsplit("/", 1)[-1], n)
+        self._files = {}
+        for rel, path in files.items():
+            if rel in own:
+                self._files[rel] = path
+            elif rel.rsplit("/", 1)[-1] in base_of and "/" in rel:      # a character dropped in as a folder
+                self._files[base_of[rel.rsplit("/", 1)[-1]]] = path
+            else:
+                self._files[rel] = path
+        self._new = [_SideEntry(n, os.path.getsize(pth)) for n, pth in sorted(self._files.items()) if n not in own]
+        self._extra = {e.name: e for e in self._new}
+
+    def __iter__(self):
+        if self._d is not None:
+            yield from self._d
+        yield from self._new
+
+    @property
+    def entries(self):
+        return list(self)
+
+    def find(self, name):
+        try:
+            return self._d.find(name)
+        except Exception:                                   # noqa: BLE001
+            e = self._extra.get(name.lower())
+            if e is None:
+                raise
+            return e
+
+    def read(self, x):
+        n = (x if isinstance(x, str) else x.name).replace("\\", "/").lower()
+        p = self._files.get(n)
+        if p is not None:
+            with open(p, "rb") as fh:
+                return fh.read()
+        return self._d.read(x)
+
+    def patch(self, *_a, **_k):
+        raise RuntimeError("this view is read only: edits go through Studio.write")
+
+    def __getattr__(self, attr):
+        return getattr(self._d, attr)
+
+
+class _SideGame:
+    """Studio.disc with Game: Xbox picked (the stock disc + every file of the mod's .dat folders: what the Xbox build
+    is made from) or with Game: PS2 and Xbox edits waiting (the working disc + those files). `only`: the waiting list
+    ({key: {archive, name}}), or None for every file. 2026-11-29."""
+
+    TTL = 3.0
+
+    def __init__(self, base, mods, only, cache):
+        self._base, self._mods, self._only, self._cache = base, mods, only, cache
+
+    def _files(self, name):
+        from .dataeditor import is_xbox_only
+        folder = os.path.join(self._mods, *name.lower().split("/"))
+        out = {}
+        if self._only is not None:
+            for v in self._only.values():
+                if v.get("archive", "").lower() == name.lower():
+                    pth = os.path.join(folder, *v["name"].replace("\\", "/").split("/"))
+                    if os.path.isfile(pth):
+                        out[v["name"].replace("\\", "/").lower()] = pth
+            return out
+        if not os.path.isdir(folder):
+            return out
+        for r, _d, fs in os.walk(folder):
+            for f in fs:
+                lo = f.lower()
+                if lo in ("readme.txt", "rdr_folder.txt") or lo.endswith(".tmp") or is_xbox_only(f):
+                    continue
+                out[os.path.relpath(os.path.join(r, f), folder).replace(os.sep, "/").lower()] = os.path.join(r, f)
+        return out
+
+    def archive(self, name):
+        import time as _t
+        key = (self._only is None, name.upper())
+        hit = self._cache.get(key)
+        if hit and _t.time() - hit[0] < self.TTL:
+            return hit[1]
+        d = self._base.archive(name)
+        files = self._files(name)
+        out = _OverlayDave(d, files) if files else d
+        self._cache[key] = (_t.time(), out)
+        return out
+
+    def __getattr__(self, attr):
+        return getattr(self._base, attr)
 
 
 class _FolderLevelGame:

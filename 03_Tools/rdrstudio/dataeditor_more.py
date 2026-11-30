@@ -17,6 +17,7 @@ here takes a path on the machine from the page.
 from __future__ import annotations
 
 import base64
+import json
 import contextlib
 import io
 import os
@@ -1630,7 +1631,7 @@ class More:
     def sd_options_key(self):
         """What the build's 'anything changed?' key adds for swat.dat (an option changes no file)."""
         import json
-        return json.dumps(self.sd_options(), sort_keys=True)
+        return json.dumps(self.sd_options(), sort_keys=True) + ' alt-vram %d 1' % self.ALT_VRAM     # the PS2 fit rule
 
     _SD_BUNDLE = re.compile(r'^(\w+)_lods\.rsc$', re.I)
     _SD_ALT = re.compile(r'^(\w+?)0[2-4]_\d+\.tex$', re.I)
@@ -1651,7 +1652,7 @@ class More:
                 return new
             return data
         mm = self._SD_ALT.match(name)
-        if mm and self.sd_options(mm.group(1))['alt_small']:
+        if mm and (self.sd_options(mm.group(1))['alt_small'] or self._alts_too_big(mm.group(1), log)):
             got = TX.decode_tex_file(data)
             if got:
                 w, h, px = got[:3]
@@ -1659,6 +1660,26 @@ class More:
                 if (tw, th) != (w, h):
                     return AL.encode_alt(px, w, h, tw, th)
         return data
+
+    # players 2-4's alternates of one character, full size, past this many bytes do not fit the PS2's video memory
+    # (about 760 KB was free with four gbw on the select screen, 2026-11-16): the game then quietly keeps the
+    # character's own textures (2026-11-29: gbw's 18 alternates at 256 x 256, 1.2 MB, showed as player 1's)
+    ALT_VRAM = 600_000
+
+    def _alts_too_big(self, code, log=None):
+        top = self.de.folder_path('swat.dat')
+        pat = re.compile(r'%s0[2-4]_\d+\.tex$' % re.escape(code), re.I)
+        total = 0
+        for r, _d, fs in os.walk(top):
+            total += sum(os.path.getsize(os.path.join(r, f)) for f in fs if pat.match(f))
+        big = total > self.ALT_VRAM
+        said = self.__dict__.setdefault('_alts_said', set())
+        if big and log and (code, total) not in said:
+            said.add((code, total))
+            log('  %s: its alternate looks for players 2-4 are %.1f MB full size, more than the PS2 video memory '
+                'holds (players 2-4 would show player 1 textures): made 128 x 128 at most on the PS2 disc anyway '
+                '(the Xbox keeps them full size)' % (code, total / 1e6))
+        return big
 
     def _sd_roster(self):
         if getattr(self, '_sd_roster_cache', None) is None:
@@ -1696,7 +1717,7 @@ class More:
         from PIL import Image
         from . import texture as TX
         exclude = {c.lower().removeprefix('m') if len(c) == 4 and c.startswith('m') else c.lower()
-                   for c in (exclude or []) if c}
+                   for c in (exclude or []) if c and isinstance(c, str)}
 
         def png(im):
             buf = _io.BytesIO(); im.save(buf, 'PNG')
@@ -2017,7 +2038,7 @@ class More:
         from .convcache import ConvCache
         cache = ConvCache(self.de.workbench, 'To PS2')
         sig = hashlib.sha1(json.dumps([sorted((n.lower(), hashlib.sha1(d).hexdigest()) for n, d in files.items()),
-                                       alpha or {}, bool(resize)], sort_keys=True, default=str).encode()).hexdigest()
+                                       alpha or {}, bool(resize), 'models 2'], sort_keys=True, default=str).encode()).hexdigest()
         key = 'set|%s' % sig
         hit = cache.get(key)
         if hit is not None:
@@ -2492,9 +2513,25 @@ class More:
                         made_keys = {}
                     rel = os.path.relpath(os.path.join(folder, pr), self.de.mods).replace(os.sep, '/').lower()
                     st_pr = os.stat(os.path.join(folder, pr))
-                    if made_keys.get(rel) != [st_pr.st_size, st_pr.st_mtime_ns]:
+                    # a PS2 bundle with no models beside an Xbox one with them -- New .dat's blank placeholder, or an
+                    # export whose every object is "Xbox only" -- is no PS2 level of the mod's: the Xbox one is converted
+                    # (2026-11-29: Sync to PS2 put the mansion's 4 KB placeholder on the PS2, no geometry)
+                    stub = False
+                    try:
+                        from rdrformats import rsc as _R
+                        ptags = {c.tag for c in _R.read_chunks(open(os.path.join(folder, pr), 'rb').read())}
+                        if 'MOD0' not in ptags:
+                            stub = 'MOD0' in {c.tag for c in _R.read_chunks(open(os.path.join(folder, xr), 'rb').read())}
+                    except Exception:                           # noqa: BLE001
+                        stub = False
+                    if stub:
+                        log('%s/%s: its PS2 level bundle holds no models (a placeholder) -- the Xbox level is converted '
+                            'for the PS2' % (group, arch_dir))
+                    elif made_keys.get(rel) != [st_pr.st_size, st_pr.st_mtime_ns]:
                         continue                                # not (or no longer) the Studio's copy: the mod's own
-                if pr and os.path.getmtime(os.path.join(folder, pr)) >= os.path.getmtime(os.path.join(folder, xr)):
+                else:
+                    stub = False
+                if pr and not stub and os.path.getmtime(os.path.join(folder, pr)) >= os.path.getmtime(os.path.join(folder, xr)):
                     try:                                        # converted before -- by a writer that was right?
                         pdata = open(os.path.join(folder, pr), 'rb').read()
                         prob = dict(MC.level_problems(pdata))
@@ -2573,7 +2610,144 @@ class More:
                     pass
                 for n in notes[n0:]:
                     log('  ' + n)
+                try:                                            # bigger than any level the PS2 game ships?
+                    size = os.path.getsize(os.path.join(folder, stem + '.rsc'))
+                    if size > self.PS2_LEVEL_MAX:
+                        w = ('%s: WARNING -- its PS2 level bundle is %.1f MB; the largest the PS2 game ships is %.1f MB '
+                             "(lvl_perfnew). It may not load on the PS2: lighter PS2 geometry (the Blender add-on's PS2 "
+                             'export) is the way to fit it' % (arch, size / 1e6, self.PS2_LEVEL_MAX / 1e6))
+                        log('  ' + w)
+                        notes.append(w)
+                except OSError:
+                    pass
         return notes
+
+    PS2_LEVEL_MAX = 4_300_000      # bytes: the largest shipped PS2 level bundle is 4.24 MB (lvl_perfnew)
+
+    # ---- levels too big for the PS2 (2026-11-29, the user's): allowed (a big Blender .rsc loads, with artifacts over
+    # the screen), marked with a warning in the level lists, and Sync to PS2 asks whether to make its textures
+    # smaller for the PS2 -- in the built copy only; the mods folder's files stay full size
+
+    def _ps2_choice_path(self):
+        return os.path.join(self.de.home, 'ps2_downscale.json')
+
+    def _level_sig(self, folder, stem):
+        out = []
+        for ext in ('.rsc', '.xrsc'):
+            p = os.path.join(folder, stem + ext)
+            try:
+                st = os.stat(p)
+                out.append([ext, st.st_size, st.st_mtime_ns])
+            except OSError:
+                pass
+        return out
+
+    def ps2_downscale_choices(self):
+        try:
+            return json.load(open(self._ps2_choice_path(), encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+
+    def ps2_level_sizes(self):
+        """{archive (lower case): info} for each level of the mods folder whose PS2 level bundle is (or, converted
+        from its Xbox one, will be) bigger than the largest the PS2 game ships. info: archive, size, estimated (made
+        from the Xbox bundle at the next PS2 build), limit, choice ('downscale' / 'keep' / None: not asked yet)."""
+        out = {}
+        choices = self.ps2_downscale_choices()
+        for group in ('lvls_m2', 'lvls_m4', 'lvls_sng'):
+            top = os.path.join(self.de.mods, group)
+            if not os.path.isdir(top):
+                continue
+            for d in sorted(os.listdir(top)):
+                folder = os.path.join(top, d)
+                if not (d.lower().endswith('.dat') and os.path.isdir(folder)):
+                    continue
+                stem = 'lvl_' + d[:-4].lower()
+                pr, xr = os.path.join(folder, stem + '.rsc'), os.path.join(folder, stem + '.xrsc')
+                ps = os.path.getsize(pr) if os.path.isfile(pr) else 0
+                xs = os.path.getsize(xr) if os.path.isfile(xr) else 0
+                est = False
+                size = ps
+                if ps < 65536 and xs:                   # a placeholder (or none): the Xbox level is converted
+                    size, est = int(xs * 0.87), True
+                if size <= self.PS2_LEVEL_MAX:
+                    continue
+                arch = '%s/%s' % (group, d.lower())
+                c = choices.get(arch) or {}
+                choice = c.get('choice') if c.get('sig') == self._level_sig(folder, stem) else None
+                if choice is None and choices.get('_never_ask'):
+                    choice = 'keep'                     # every level full size, not asked (the user's choice)
+                out[arch] = {'archive': arch, 'size': size, 'estimated': est, 'limit': self.PS2_LEVEL_MAX,
+                             'choice': choice, 'never_ask': bool(choices.get('_never_ask'))}
+        return out
+
+    def ps2_size_check(self):
+        """Before a PS2 build (Sync to PS2): the Xbox levels converted first (as the build does), then every level
+        too big for the PS2 with what fills it. -> [info + models, textures, collision (bytes), ask]."""
+        from rdrformats import rsc as _R
+        try:
+            self.xbox_levels(lambda s: self.de._log(s))
+        except Exception as ex:                                 # noqa: BLE001
+            self.de._log('Xbox levels not converted before the size check (%s)' % ex)
+        out = []
+        for arch, info in sorted(self.ps2_level_sizes().items()):
+            folder = os.path.join(self.de.mods, *arch.split('/'))
+            stem = 'lvl_' + arch.split('/')[1][:-4]
+            parts = {'MOD0': 0, 'MIP0': 0, 'PAL0': 0, 'BND0': 0}
+            try:
+                for c in _R.read_chunks(open(os.path.join(folder, stem + '.rsc'), 'rb').read()):
+                    if c.tag in parts:
+                        parts[c.tag] += len(c.data)
+                info['size'] = os.path.getsize(os.path.join(folder, stem + '.rsc'))
+                info['estimated'] = False
+            except Exception:                                   # noqa: BLE001
+                pass
+            info.update(models=parts['MOD0'], textures=parts['MIP0'] + parts['PAL0'], collision=parts['BND0'],
+                        ask=info.get('choice') is None)
+            if info['size'] > self.PS2_LEVEL_MAX:
+                out.append(info)
+        return out
+
+    def ps2_downscale_set(self, choices, never_ask=None):
+        """{archive: 'downscale' | 'keep'}, kept with the level's files as they are now (asked again when they change).
+        never_ask True: every level kept full size and nothing asked again (False: asked again)."""
+        cur = self.ps2_downscale_choices()
+        if never_ask is not None:
+            cur['_never_ask'] = bool(never_ask)
+        for arch, choice in (choices or {}).items():
+            arch = arch.lower()
+            folder = os.path.join(self.de.mods, *arch.split('/'))
+            stem = 'lvl_' + arch.split('/')[-1][:-4]
+            cur[arch] = {'choice': 'downscale' if choice == 'downscale' else 'keep', 'sig': self._level_sig(folder, stem)}
+        with open(self._ps2_choice_path(), 'w', encoding='utf-8') as f:
+            json.dump(cur, f, indent=1)
+        return cur
+
+    def ps2_downscale_packed(self, archive, files, log=print):
+        """The PS2 build: a level the user chose to downscale gets its level bundle's textures made smaller in the
+        built copy (`files`, {name: bytes}, changed in place)."""
+        arch = archive.lower()
+        c = self.ps2_downscale_choices().get(arch) or {}
+        if c.get('choice') != 'downscale':
+            return
+        folder = os.path.join(self.de.mods, *arch.split('/'))
+        stem = 'lvl_' + arch.split('/')[-1][:-4]
+        if c.get('sig') != self._level_sig(folder, stem):
+            log('  %s: its files changed since you chose to downscale it -- built full size (Sync to PS2 asks again)'
+                % archive)
+            return
+        key = next((k for k in files if k.lower().rsplit('/', 1)[-1] == stem + '.rsc'), None)
+        if key is None:
+            return
+        import modconvert as MC
+        try:
+            new, n, before, after = MC.downscale_level_textures(files[key])
+        except Exception as ex:                                 # noqa: BLE001
+            log('  %s: its textures could not be made smaller (%s): built full size' % (archive, ex))
+            return
+        log('  %s: %d texture(s) made half size for the PS2 (textures %.1f -> %.1f MB; the level %.1f -> %.1f MB)'
+            % (archive, n, before / 1e6, after / 1e6, len(files[key]) / 1e6, len(new) / 1e6))
+        files[key] = new
 
     def xbox_sweep(self):
         """Every Xbox file in the mods folder, however it got there (Explorer, a Blender export folder, an old
@@ -2583,16 +2757,45 @@ class More:
         import modconvert as MC
         xb = tuple(MC.BACK)
         root = self.de.mods
-        found = []
+        found, remade = [], []
+        try:
+            from .xboxmode import xbox as _xbox
+            stamps = _xbox(self.de).made()
+        except Exception:                                       # noqa: BLE001
+            stamps = {}
         for r, _d, fs in os.walk(root):
             have = {f.lower() for f in fs}
             for f in fs:
                 lo = f.lower()
                 if not lo.endswith(xb) or (lo.startswith('lvl_') and not lo.endswith(MC.TEXT_FORMATS)):
                     continue
+                if lo.startswith(tuple(self.XBOX_NAMES)):
+                    continue                                    # the Xbox's own fonts (berryliumx ...): the PS2 has its own under its names
                 stem, ext = os.path.splitext(lo)
                 if (stem + MC.BACK[ext]) in have:
-                    continue                                    # converted before (or a PS2 copy given): kept
+                    # converted before (or a PS2 copy given): kept -- unless it is the Studio's copy, untouched since it
+                    # was made, of an Xbox file edited after (2026-11-28: an edit to the Xbox file is the PS2's too)
+                    q = os.path.join(r, next(x for x in fs if x.lower() == stem + MC.BACK[ext]))
+                    rec = stamps.get(os.path.relpath(q, root).replace(os.sep, '/').lower())
+                    try:
+                        qs, xs = os.stat(q), os.stat(os.path.join(r, f))
+                    except OSError:
+                        continue
+                    if not (rec and rec == [qs.st_size, qs.st_mtime_ns] and xs.st_mtime_ns > rec[1] + 1_000_000_000):
+                        continue
+                    if ext == '.xrnt':
+                        continue                                # goes with its .xrsc
+                    try:
+                        os.remove(q)
+                    except OSError:
+                        continue
+                    if ext == '.xrsc':
+                        rq = os.path.join(r, stem + '.rnt')
+                        if os.path.isfile(rq):
+                            os.remove(rq)
+                    remade.append(q)
+                    found.append(os.path.join(r, f))
+                    continue
                 if ext == '.xrnt' and stem + '.xrsc' in have:
                     continue                                    # goes with its .xrsc
                 found.append(os.path.join(r, f))
@@ -2607,6 +2810,10 @@ class More:
                 notes += [n if n.startswith('LEVEL ') else '%s: %s' % (r, n) for n in got]
             except Exception as ex:                             # noqa: BLE001
                 notes.append('%s: its Xbox files could not be converted (%s): left as they are' % (r, ex))
+        if remade:
+            notes.append('%d PS2 cop%s made again from %s edited Xbox file%s (%s)' % (
+                len(remade), 'y' if len(remade) == 1 else 'ies', 'its' if len(remade) == 1 else 'their',
+                '' if len(remade) == 1 else 's', ', '.join(os.path.basename(q) for q in remade[:6])))
         return notes
 
     def paste_text(self, folder, text):
@@ -3068,6 +3275,23 @@ class More:
                     out.append({'archive': a, 'name': n, 'edited': os.path.isfile(mine)})
         return out
 
+    def xck_open(self, archive, name):
+        """An Xbox Flash screen to edit: its .dat folder's copy, else a copy in the Workbench (Flash screens) of the
+        Xbox game's own."""
+        mine = os.path.join(self.de.folder_path(archive), *name.split('/'))
+        if os.path.isfile(mine):
+            return {'where': 'mods', 'key': os.path.relpath(mine, self.de.mods).replace(os.sep, '/'), 'archive': archive}
+        wb_rel = 'Flash screens/%s/%s' % (archive.replace('/', '_'), name.rsplit('/', 1)[-1])
+        wb = self.de._safe(wb_rel, self.de.workbench)
+        if not os.path.isfile(wb):
+            raw = self._screen_bytes('xbox', archive, name)
+            if raw is None:
+                raise ValueError('the Xbox game\'s %s has no %s' % (archive, name))
+            os.makedirs(os.path.dirname(wb), exist_ok=True)
+            with open(wb, 'wb') as fh:
+                fh.write(raw)
+        return {'where': 'workbench', 'key': wb_rel, 'archive': archive}
+
     def hud_open(self, archive, name, folder='HUD text'):
         """The table to edit: its .dat folder's copy when it has one, else a copy in the Workbench (your edited
         copy, if the Workbench has it already, else the game's)."""
@@ -3151,16 +3375,621 @@ class More:
 
     # ------------------------------------------------------------ Flash screens (.pck)
 
-    def pcks(self):
-        """The game's Flash screens: every .pck the archives hold, and whether its .dat folder has one of its own."""
+    def pcks(self, platform=None):
+        """The game's Flash screens: every .pck the archives hold (the Xbox game's .xck with Game: Xbox picked), and
+        whether its .dat folder has one of its own."""
+        if (platform or self._platform()) == 'xbox':
+            out = []
+            for a, n in self._xbox_screens():
+                mine = os.path.join(self.de.folder_path(a), *n.split('/'))
+                out.append({'archive': a, 'name': n, 'edited': os.path.isfile(mine), 'platform': 'xbox'})
+            return out
         index, _d, _h = self.de.index()
         out = []
         for a, info in sorted(index['archives'].items()):
             for n in info.get('names', []):
                 if n.lower().endswith('.pck'):
                     mine = os.path.join(self.de.folder_path(a), *n.split('/'))
-                    out.append({'archive': a, 'name': n, 'edited': os.path.isfile(mine)})
+                    out.append({'archive': a, 'name': n, 'edited': os.path.isfile(mine), 'platform': 'ps2'})
         return out
+
+    # ---- both games' Flash screens (2026-11-28, the user's): the Xbox game's .xck shown with Game: Xbox picked, and
+    # an edit to either made to the other's copy of the screen as well -- its texts only, never its pictures (the
+    # two games' button icons differ). The .xck is the .pck's objects at the same field offsets (rdrstudio/pck.py)
+
+    # ---- the Data Editor per console (2026-11-28, the user's): with Game: Xbox picked the archives' files are the Xbox
+    # game's (.xtex, .xmod ...), and any file can be made its other-console counterpart's ("Match to the other console")
+
+    def archive_names_for(self, archive, platform=None):
+        """The names in a game archive: the PS2 disc's, or with the Xbox picked, the Xbox game's."""
+        if (platform or self._platform()) != 'xbox':
+            return self.de.archive_names(archive)
+        g = self._xbox_game()
+        if g is None:
+            raise ValueError('The Xbox game files are not set (Settings: the Xbox game)')
+        return [n for n in g.archives.get(archive, {}).get('names', []) if not n.endswith('/')]
+
+    def from_xbox_game(self, archive, names, to=None):
+        """Files of the Xbox game's archive copied out, as from_game does for the PS2's: into its .dat folder (each
+        given its PS2 copy beside it, so the PS2 build has the same file -- the PS2 game's own while the Xbox one is
+        unedited) or the Workbench ("From <archive>")."""
+        g = self._xbox_game()
+        if g is None:
+            raise ValueError('The Xbox game files are not set (Settings: the Xbox game)')
+        if archive not in g.archives:
+            raise ValueError('The Xbox game has no %s' % archive)
+        if to == 'workbench':
+            dest = os.path.join(self.de.workbench, 'From ' + archive.replace('/', '_'))
+            os.makedirs(dest, exist_ok=True)
+            write_folder_file(dest, archive)
+        else:
+            self._busy_check('mods')
+            dest = self.de.folder_path(archive)
+        os.makedirs(dest, exist_ok=True)
+        full = {n.lower(): n for n in g.archives[archive].get('names', [])}
+        full.update({n.lower().rsplit('/', 1)[-1]: n for n in g.archives[archive].get('names', [])})
+        got, rels = [], []
+        for n in names:
+            path = full.get(n.lower()) or full.get(n.lower().rsplit('/', 1)[-1])
+            raw = g.get(archive, path) if path else None
+            if raw is None:
+                continue
+            out = os.path.join(dest, path.rsplit('/', 1)[-1])
+            with open(out, 'wb') as f:
+                f.write(raw)
+            got.append(path)
+            rels.append(os.path.relpath(out, self.de.mods).replace(os.sep, '/'))
+        if to != 'workbench' and rels:
+            try:
+                self.xbox_in_place('mods', rels, levels=False)
+            except Exception:                                   # noqa: BLE001
+                pass                                            # the sweep tries again
+        return got
+
+    @staticmethod
+    def _archive_of(where, key):
+        """The game archive a mods / Workbench file belongs to (swat.dat, lvls_m2/bridge2.dat ...), or None."""
+        import re
+        parts = key.replace('\\', '/').split('/')[:-1]
+        if where == 'mods':
+            for i, x in enumerate(parts):
+                if x.lower().endswith('.dat'):
+                    return '/'.join(parts[:i + 1]).lower()
+            return None
+        for x in reversed(parts):
+            m = re.match(r'^(?:from )?(.+\.dat)$', x, re.I)
+            if m:
+                a = m.group(1).lower()
+                return re.sub(r'^(lvls_(?:m2|m4|sng))_', r'\1/', a)
+        return None
+
+    def _other_names(self, name, to_xbox):
+        """The other console's names for a file, the likeliest first (x.tex <-> x.xtex; the Xbox's own font names)."""
+        import modconvert as MC
+        base = os.path.basename(name)
+        first = MC.target_name(base, to_xbox)
+        if base.lower().endswith('.pck') and to_xbox:
+            first = base[:-4] + '.xck'
+        elif base.lower().endswith('.xck') and not to_xbox:
+            first = base[:-4] + '.pck'
+        out = [first]
+        stem, ext = os.path.splitext(first)
+        for x, p in self.XBOX_NAMES.items():
+            if not to_xbox and stem.lower().startswith(x):
+                out.append(p + stem[len(x):] + ext)
+            if to_xbox and stem.lower().startswith(p) and not stem.lower().startswith(x):
+                out.append(x + stem[len(p):] + ext)
+        return out
+
+    def _file_platform(self, name):
+        import modconvert as MC
+        ext = os.path.splitext(name)[1].lower()
+        if ext in MC.BACK or ext in XBOX_EXTS or ext == '.xck':
+            return 'xbox'
+        if ext in MC.EXT or ext == '.pck':
+            return 'ps2'
+        return None                                              # a file of the same name and format on both
+
+    def _other_copy(self, where, key, to_xbox):
+        """(name, bytes, where from) of the other console's copy of a file: the mod's (beside it, or in its .dat
+        folder), else the other game's own -- never a PS2 copy the Studio made from this very file."""
+        import modconvert as MC
+        p = self.path(where, key)
+        folder = os.path.dirname(p)
+        arch = self._archive_of(where, key)
+        try:
+            from .xboxmode import xbox as _xbox
+            stamps = _xbox(self.de).made()
+        except Exception:                                       # noqa: BLE001
+            stamps = {}
+
+        def made_from_mine(q):
+            if where != 'mods' or to_xbox:
+                return False
+            rec = stamps.get(os.path.relpath(q, self.de.mods).replace(os.sep, '/').lower())
+            st = os.stat(q)
+            return rec == [st.st_size, st.st_mtime_ns]
+        names = self._other_names(key, to_xbox)
+        same = os.path.basename(p).lower() in [n.lower() for n in names]
+        if not same:
+            have = {f.lower(): f for f in os.listdir(folder)} if os.path.isdir(folder) else {}
+            for n in names:
+                q = os.path.join(folder, have[n.lower()]) if n.lower() in have else None
+                if q and os.path.isfile(q) and not made_from_mine(q):
+                    return n, open(q, 'rb').read(), 'the mod\'s copy beside it'
+            if arch and where != 'mods':
+                for n in names:
+                    q = os.path.join(self.de.folder_path(arch), n)
+                    if os.path.isfile(q):
+                        return n, open(q, 'rb').read(), 'the mod\'s copy in %s' % arch
+        if to_xbox:
+            g = self._xbox_game()
+            if g is None:
+                raise ValueError('The Xbox game files are not set (Settings: the Xbox game)')
+            for n in names:
+                _a, d = g.find(n.lower(), prefer=[arch] if arch else ())
+                if d is not None:
+                    return n, d, 'the Xbox game\'s own'
+            return names[0], None, ''
+        for n in names:
+            d = None
+            if arch:
+                try:
+                    d = self.de.s.disc.archive(arch.upper()).read(n)
+                except Exception:                               # noqa: BLE001
+                    d = None
+            if d is None:
+                d = self._game_file(n)
+            if d is not None:
+                return n, d, 'the PS2 game\'s own'
+        return names[0], None, ''
+
+    def match_other(self, where, key, platform=None):
+        """A file made the same as its other-console counterpart ("Match to the other console"): the other game's
+        copy (the mod's, else that game's own) made this file's format -- an Xbox texture the PS2's art in the Xbox's
+        size and type, say. The file it replaces goes to the Recycle Bin. A Flash screen takes the other copy's
+        texts (its pictures stay)."""
+        import modconvert as MC
+        from rdrformats import tex as TEX
+        self._busy_check(where)
+        p = self.path(where, key)
+        if not os.path.isfile(p):
+            raise ValueError('%s is not there' % key)
+        name = os.path.basename(p)
+        low = name.lower()
+        if low.endswith(('.pck', '.xck')):
+            return self.pck_match(where, key)
+        mine_plat = self._file_platform(name) or (platform or self._platform())
+        want_xbox = mine_plat != 'xbox'         # the counterpart is the OTHER console's
+        other, data, src = self._other_copy(where, key, want_xbox)
+        theirs = 'Xbox' if want_xbox else 'PS2'
+        if data is None:
+            raise ValueError('The %s game has no %s' % (theirs, other))
+        mine = open(p, 'rb').read()
+        ext, oext = os.path.splitext(low)[1], os.path.splitext(other.lower())[1]
+        notes = []
+        if ext == oext:
+            out = data                                          # the same format on both games
+        elif {ext, oext} == {'.tex', '.xtex'}:
+            out = MC.convert_texture(data, ext == '.xtex', like=mine)
+        elif {ext, oext} == {'.mod', '.xmod'}:
+            games = [g for g in (self._xbox_game(),) if g is not None]
+
+            class _Ps2:
+                def find(_s, n, prefer=()):
+                    d = self._game_file(n)
+                    return (None, d) if d else (None, None)
+            out = MC.convert_model(data, name, ext == '.xmod', {}, games + [_Ps2()], notes)
+        elif ext in MC.TEXT_FORMATS and oext == MC.BACK.get(ext):
+            raise ValueError('%s: matching an Xbox %s to the PS2\'s is not done yet -- the Xbox build makes the '
+                             'PS2 file the Xbox\'s' % (name, ext))
+        elif oext in MC.TEXT_FORMATS and ext == MC.BACK.get(oext):
+            out, _how = MC.text_to_ps2(data, oext, self.xbox_clean(other), self._game_file(name))
+        else:
+            raise ValueError('%s: a %s is converted with its level or character by the build, not on its own -- '
+                             'match its .dat folder\'s files one by one, or copy the other console\'s in' % (name, ext))
+        if out == mine:
+            return '%s is already the same as the %s\'s %s (%s).' % (name, theirs, other, src)
+        recycle([p])
+        with open(p, 'wb') as fh:
+            fh.write(out)
+        tail = ''
+        if where == 'mods' and not want_xbox:
+            tail = ' Its PS2 copy beside it is made again from it.'
+            try:
+                self.xbox_sweep()
+            except Exception:                                   # noqa: BLE001
+                pass
+        return 'Matched %s to the %s\'s %s (%s). The old file is in the Recycle Bin.%s%s' % (
+            name, theirs, other, src, tail, (' ' + '; '.join(notes)) if notes else '')
+
+    # ---- button icons (2026-11-29, the user's): the HUD font sheet 02 holds the face buttons -- the PS2's cross /
+    # triangle / square / circle in berrylium_02.tex, the Xbox's A / Y / X / B at the same spots in berryliumx_02.xtex
+    # (round 24). Every archive has its copy (front, swat, each level), so the other console's sheet goes into each
+    # archive's .dat folder. Sheet 04 (shoulder buttons and triggers) is laid out differently on the two: not copied.
+    ICON_SHEETS = {'ps2': 'berrylium_02.tex', 'xbox': 'berryliumx_02.xtex'}
+
+    def _icon_archives(self, plat):
+        """{archive: (path in it, the game's own bytes)} of every archive of that game holding its icon sheet."""
+        want = self.ICON_SHEETS[plat]
+        out = {}
+        if plat == 'ps2':
+            index, _d, _h = self.de.index()
+            for arch, info in index['archives'].items():
+                hit = next((n for n in info.get('names', []) if n.lower().rsplit('/', 1)[-1] == want), None)
+                if hit:
+                    out[arch] = (hit, None)
+            return out
+        g = self._xbox_game()
+        if g is None:
+            raise ValueError('The Xbox game files are not set (Settings: the Xbox game)')
+        for arch, info in g.archives.items():
+            hit = next((n for n in info.get('names', []) if n.lower().rsplit('/', 1)[-1] == want), None)
+            if hit:
+                out[arch] = (hit, None)
+        return out
+
+    def _icon_own(self, plat, arch, path):
+        """The game's own icon sheet of an archive (not the mod's)."""
+        if plat == 'ps2':
+            try:
+                return self.de.s.disc.archive(arch.upper()).read(path)
+            except Exception:                                   # noqa: BLE001
+                try:
+                    return self.de.s.disc.archive(arch).read(path)
+                except Exception:                               # noqa: BLE001
+                    return None
+        return self._xbox_game().get(arch, path)
+
+    def button_icons(self, direction):
+        """direction 'to_xbox': the PS2's button icons on the Xbox; 'to_ps2': the Xbox's on the PS2; 'restore': each
+        console's own back (the sheets this put in the .dat folders taken out). -> a note."""
+        import modconvert as MC
+        self._busy_check('mods')
+        if direction == 'restore':
+            gone = []
+            for plat in ('ps2', 'xbox'):
+                name = self.ICON_SHEETS[plat]
+                try:
+                    archs = self._icon_archives(plat)
+                except ValueError:
+                    continue
+                for arch in archs:
+                    p = os.path.join(self.de.folder_path(arch), name)
+                    if os.path.isfile(p):
+                        gone.append(p)
+            if not gone:
+                return 'No copied button icons in the .dat folders: both consoles have their own.'
+            recycle(gone)
+            return ('Each console\'s own button icons back: %d icon sheet(s) taken out of the .dat folders (in the '
+                    'Recycle Bin). Build to put the games back as they were.' % len(gone))
+        if direction not in ('to_xbox', 'to_ps2'):
+            raise ValueError('direction: to_xbox, to_ps2 or restore')
+        to_xbox = direction == 'to_xbox'
+        src_plat, dst_plat = ('ps2', 'xbox') if to_xbox else ('xbox', 'ps2')
+        src_archs = self._icon_archives(src_plat)
+        dst_archs = self._icon_archives(dst_plat)
+        if not dst_archs:
+            raise ValueError('The %s game has no %s' % (dst_plat.upper() if dst_plat == 'ps2' else 'Xbox',
+                                                       self.ICON_SHEETS[dst_plat]))
+        src_arch = 'front.dat' if 'front.dat' in src_archs else sorted(src_archs)[0]
+        src = self._icon_own(src_plat, src_arch, src_archs[src_arch][0])
+        if not src:
+            raise ValueError('The %s icon sheet could not be read' % self.ICON_SHEETS[src_plat])
+        made, put = {}, []
+        for arch, (path, _x) in sorted(dst_archs.items()):
+            like = self._icon_own(dst_plat, arch, path)
+            key = like[:14] if like else b''
+            if key not in made:
+                made[key] = MC.convert_texture(src, to_xbox, like=like)
+            folder = self.de.folder_path(arch)
+            os.makedirs(folder, exist_ok=True)
+            p = os.path.join(folder, self.ICON_SHEETS[dst_plat])
+            if os.path.isfile(p):
+                if open(p, 'rb').read() == made[key]:
+                    continue
+                recycle([p])
+            with open(p, 'wb') as fh:
+                fh.write(made[key])
+            put.append(arch)
+        them, me = ('PS2', 'Xbox') if to_xbox else ('Xbox', 'PS2')
+        if not put:
+            return "The %s button icons are already on the %s in all %d archives' .dat folders." % (them, me, len(dst_archs))
+        return ('The %s button icons put on the %s: %s in %d archive(s)\' .dat folders%s. Build the %s game to see '
+                'them (shoulder buttons and triggers are laid out differently on the two consoles: left as they are).'
+                % (them, me, self.ICON_SHEETS[dst_plat], len(put),
+                   '' if len(put) == len(dst_archs) else ' (%d already had them)' % (len(dst_archs) - len(put)), me))
+
+    def xbox_archive_to_ps2(self, archive):
+        """A level only the Xbox game ships (Coliseum: lvls_m2/colseum2.dat, lvls_m4/colseum4.dat) put in the PS2
+        build ("+PS2" in the Data Editor, 2026-11-29): the Xbox game's archive imported into its .dat folder as a
+        whole (import_archive: an archive the PS2 disc has not keeps every file), and its Showdown twin with it. The
+        PS2 build then converts the level for the PS2 (xbox_levels: a PS2 base map for the files every map shares,
+        the level's own place over it), lists its stage, and adds the code mod that lets the PS2 game show it."""
+        g = self._xbox_game()
+        if g is None:
+            raise ValueError('The Xbox game files are not set (Settings: the Xbox game)')
+        arch = (archive or '').lower()
+        index, _d, _h = self.de.index()
+        if arch in index['archives']:
+            raise ValueError('%s is on the PS2 disc already' % arch)
+        todo = [arch]
+        m = re.fullmatch(r'lvls_m([24])/(.+)([24])\.dat', arch)
+        if m:                                           # a Showdown map: both halves (two- and four-player)
+            o = '4' if m.group(1) == '2' else '2'
+            twin = 'lvls_m%s/%s%s.dat' % (o, m.group(2), o)
+            if twin in {a.lower() for a in g.archives} and twin not in index['archives']:
+                todo.append(twin)
+        notes = []
+        for a in todo:
+            real = next((x for x in g.archives if x.lower() == a), None)
+            if real is None:
+                raise ValueError('The Xbox game has no %s' % a)
+            r = self.de.import_archive(a.rsplit('/', 1)[-1], g.data(real), into=a.rsplit('/', 1)[0])
+            notes.append(r['note'])
+        return {'archives': todo, 'notes': notes}
+
+    def _platform(self):
+        try:
+            from .xboxmode import xbox as _xbox
+            return _xbox(self.de).platform()
+        except Exception:                                       # noqa: BLE001
+            return 'ps2'
+
+    def _xbox_game(self):
+        """The Xbox game's files as modconvert reads them (the unedited reference, else its game files), or None."""
+        import modconvert as MC
+        from .xboxmode import xbox as _xbox
+        st = _xbox(self.de).state()
+        root = st.get('reference') or (st.get('backup') if st.get('backup_exists') else '') or st.get('assets')
+        if not root or not os.path.isdir(root):
+            return None
+        return MC.Game(root, os.path.join(self.de.cache, 'xbox_build_xbox'), True)
+
+    def _xbox_screens(self):
+        g = self._xbox_game()
+        if g is None:
+            return []
+        out = []
+        for a in sorted(g.archives):
+            for n in g.index['archives'].get(a, {}).get('names', []):
+                if n.lower().endswith('.xck'):
+                    out.append((a, n))
+        return out
+
+    def _screen_bytes(self, platform, archive, name):
+        """A screen of either game as the mod has it: its .dat folder's copy, else the game's own."""
+        mine = os.path.join(self.de.folder_path(archive), *name.split('/'))
+        if os.path.isfile(mine):
+            return open(mine, 'rb').read()
+        if platform == 'xbox':
+            g = self._xbox_game()
+            return g.get(archive, name) if g is not None else None
+        files = self.de._disc_files()
+        if archive in files:
+            return PB.read_entry(self.de._disc_read(files[archive]), name)[1]
+        return None
+
+    def _counter_file(self, arch, name, into_mods):
+        """Where the other game's copy of a screen is kept beside the one edited: its .dat folder (an edit in the mods
+        folder) or the Workbench (Flash screens), as the edited one is. -> (path, its bytes there or the mod's / game's
+        own when it has none there yet)."""
+        if into_mods:
+            dest = os.path.join(self.de.folder_path(arch), *name.split('/'))
+        else:
+            dest = self.de._safe('Flash screens/%s/%s' % (arch.replace('/', '_'), name.rsplit('/', 1)[-1]),
+                                 self.de.workbench)
+        plat = 'xbox' if name.lower().endswith('.xck') else 'ps2'
+        data = open(dest, 'rb').read() if os.path.isfile(dest) else self._screen_bytes(plat, arch, name)
+        return dest, data
+
+    def _counterparts(self, name):
+        """[(platform, archive, name)] the other game's copies of a screen (x.pck <-> x.xck), in every archive."""
+        base = name.rsplit('/', 1)[-1]
+        stem, ext = os.path.splitext(base.lower())
+        if ext == '.pck':
+            want = stem + '.xck'
+            return [('xbox', a, n) for a, n in self._xbox_screens() if n.rsplit('/', 1)[-1].lower() == want]
+        if ext == '.xck':
+            want = stem + '.pck'
+            index, _d, _h = self.de.index()
+            return [('ps2', a, n) for a, info in sorted(index['archives'].items())
+                    for n in info.get('names', []) if n.rsplit('/', 1)[-1].lower() == want]
+        return []
+
+    @staticmethod
+    def _text_map(data):
+        from . import pck as PK
+        out = {}
+        for t in PK.Pck(data).texts():
+            if t.get('kind') == 'text' and 'error' not in t:
+                out[t['id']] = ('text', [r['text'] for r in t['runs']])
+            elif t.get('kind') == 'edit':
+                out[t['id']] = ('edit', t['text'])
+        return out
+
+    def _mirror_screen(self, key, old, changes, into_mods):
+        """The text changes of a saved screen made to the other game's copies too: each text / edit text changed only
+        where the other copy's text is what this one's was (an Xbox-only wording is left alone), and a text's
+        matrix where the text is the same. Pictures, layout records and fonts are each game's own. -> a note."""
+        from . import pckscene as PS
+        want = [c for c in changes if c.get('kind') in ('text', 'edit', 'textm')]
+        if not want:
+            return ''
+        try:
+            mine = self._text_map(old)
+        except Exception:                                       # noqa: BLE001
+            return ''
+        notes = []
+        for plat, arch, name in self._counterparts(key):
+            dest, data = self._counter_file(arch, name, into_mods)
+            if not data:
+                continue
+            try:
+                theirs = self._text_map(data)
+            except Exception as ex:                             # noqa: BLE001
+                notes.append('%s: not read (%s)' % (name, ex))
+                continue
+            done = skipped = 0
+            for c in want:
+                oid = int(c.get('id', -1))
+                if oid not in mine or theirs.get(oid) != mine[oid]:
+                    skipped += 1                # a different text there (or none): the other game's own
+                    continue
+                try:
+                    data = PS.apply(data, [c], autofill=False)
+                    done += 1
+                except Exception:                               # noqa: BLE001
+                    skipped += 1                # a letter its font has not (fonts are not filled on the other copy)
+            if not done:
+                if skipped:
+                    notes.append('%s: none of the changes matched its texts' % name)
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, 'wb') as fh:
+                fh.write(data)
+            notes.append('%s (%s, %s): %d change(s)%s' % (name, 'Xbox' if plat == 'xbox' else 'PS2', arch, done,
+                                                           ', %d left (its own text there)' % skipped if skipped else ''))
+        return ('; also made to the other game\'s copy -- ' + '; '.join(notes)) if notes else ''
+
+    # ---- "Match to the other console" (2026-11-28): one screen, or every screen of the game picked
+
+    def _match_texts_data(self, data, theirs):
+        """(new bytes, matched, refused) -- every text and edit text the two copies share, by object, given the other
+        copy's words."""
+        from . import pckscene as PS
+        mine, other = self._text_map(data), self._text_map(theirs)
+        changes = []
+        for oid, (kind, val) in other.items():
+            have = mine.get(oid)
+            if not have or have[0] != kind or have == (kind, val):
+                continue
+            if kind == 'text' and len(val) == len(have[1]):
+                changes.append({'kind': 'text', 'id': oid, 'lines': val, 'align': 'keep'})
+            elif kind == 'edit':
+                changes.append({'kind': 'edit', 'id': oid, 'text': val})
+        done, refused = 0, []
+        for c in changes:
+            try:
+                data = PS.apply(data, [c], autofill=False)
+                done += 1
+            except Exception as ex:                             # noqa: BLE001
+                refused.append('%s (%s)' % (c['id'], str(ex)[:60]))
+        return data, done, refused
+
+    def _match_pictures_data(self, data, theirs):
+        """(new bytes, matched, skipped) -- every picture of the same size, by object, made the other copy's."""
+        from . import pckscene as PS
+        mine, other = PS.Scene(data), PS.Scene(theirs)
+        changes, skipped = [], 0
+        for oid, (t, _o) in sorted(mine.p.objects.items()):
+            if t != 4 or oid not in other.p.objects or other.p.objects[oid][0] != 4:
+                continue
+            try:
+                x, y = mine.bitmap(oid)[0], other.bitmap(oid)[0]
+            except Exception:                                   # noqa: BLE001
+                skipped += 1
+                continue
+            if x.shape != y.shape:
+                skipped += 1
+                continue
+            if abs(x.astype(int) - y.astype(int)).mean() < 10.0:
+                # the same picture already: the two games' codings (DXT, a 256-colour palette) differ by up to ~6
+                continue
+            changes.append({'kind': 'bitmap', 'id': oid, 'png': base64.b64encode(PS.png_of(y)).decode(),
+                            'mode': 'resize'})
+        done = 0
+        for c in changes:
+            try:
+                data = PS.apply(data, [c], autofill=False)
+                done += 1
+            except Exception:                                   # noqa: BLE001
+                skipped += 1
+        return data, done, skipped
+
+    def _match_one(self, where, key):
+        p = self.path(where, key)
+        others = self._counterparts(key)
+        if not others:
+            raise ValueError('%s has no copy on the other game' % key.rsplit('/', 1)[-1])
+        plat, arch, name = others[0]
+        return p, open(p, 'rb').read(), self._counter_file(arch, name, where == 'mods')[1], plat, name
+
+    def pck_match_pictures(self, where, key):
+        """A screen's pictures made the other game's copy's, object by object (a picture of the same size). Its texts
+        are left as they are."""
+        self._busy_check(where)
+        p, data, theirs, plat, name = self._match_one(where, key)
+        data, done, skipped = self._match_pictures_data(data, theirs)
+        with open(p, 'wb') as fh:
+            fh.write(data)
+        return 'Matched %d picture(s) to %s (%s).%s Texts are left as they are.' % (
+            done, name.rsplit('/', 1)[-1], 'Xbox' if plat == 'xbox' else 'PS2',
+            (' %d left (a different size or not readable).' % skipped) if skipped else '')
+
+    def pck_match(self, where, key):
+        """A screen's texts made the other game's copy's: every text and edit text the two share, by object, takes the
+        other copy's words. Pictures are left as they are."""
+        self._busy_check(where)
+        p, data, theirs, plat, name = self._match_one(where, key)
+        data, done, refused = self._match_texts_data(data, theirs)
+        with open(p, 'wb') as fh:
+            fh.write(data)
+        return 'Matched %d text(s) to %s (%s)%s. Pictures are left as they are.' % (
+            done, name, 'Xbox' if plat == 'xbox' else 'PS2', ('; not matched: ' + ', '.join(refused[:5])) if refused else '')
+
+    def pck_match_every(self, what, platform=None):
+        """Every screen of the game picked (the PS2's .pck, or the Xbox's .xck) matched to the other game's copy --
+        its texts, its pictures, or both. A screen that changes goes in its .dat folder (the next Build takes it in);
+        one already the same is left alone, so nothing is copied out for nothing. Each side as the mod has it: the
+        .dat folder's copy, else the game's own. A Data Editor job."""
+        plat = platform or self._platform()
+        other = 'ps2' if plat == 'xbox' else 'xbox'
+        log = self.de._log
+        screens = self.pcks(plat)
+        log('Matching the %s of %d %s screens to the %s\'s copies' % (
+            {'texts': 'texts', 'pictures': 'pictures'}.get(what, 'texts and pictures'), len(screens),
+            'Xbox' if plat == 'xbox' else 'PS2', 'PS2' if plat == 'xbox' else 'Xbox'))
+        changed, same, none, failed = [], 0, 0, []
+        for i, sc in enumerate(screens):
+            self.de._stop_point('while matching the screens')
+            arch, name = sc['archive'], sc['name']
+            twins = self._counterparts(name)
+            twin = next((t for t in twins if t[1] == arch), twins[0] if twins else None)
+            if not twin:
+                none += 1
+                continue
+            try:
+                data = self._screen_bytes(plat, arch, name)
+                theirs = self._screen_bytes(other, twin[1], twin[2])
+                if not data or not theirs:
+                    none += 1
+                    continue
+                new, nt, npic = data, 0, 0
+                if what in ('texts', 'both'):
+                    new, nt, _r = self._match_texts_data(new, theirs)
+                if what in ('pictures', 'both'):
+                    new, npic, _s = self._match_pictures_data(new, theirs)
+            except Exception as ex:                             # noqa: BLE001
+                failed.append(name)
+                log('  %s: not matched (%s)' % (name, str(ex)[:80]))
+                continue
+            if new == data:
+                same += 1
+                continue
+            dest = os.path.join(self.de.folder_path(arch), *name.split('/'))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, 'wb') as fh:
+                fh.write(new)
+            changed.append(name)
+            log('  %s (%s): %s' % (name.rsplit('/', 1)[-1], arch, ', '.join(
+                x for x in (('%d text(s)' % nt) if nt else '', ('%d picture(s)' % npic) if npic else '') if x)))
+            if i % 10 == 9:
+                log('  ... %d of %d screens read' % (i + 1, len(screens)))
+        log('Done: %d screen(s) changed and put in their .dat folders (the next Build takes them in), %d already the '
+            'same, %d with no copy on the other game%s' % (len(changed), same, none,
+                                                           (', %d not readable' % len(failed)) if failed else ''))
+        return {'changed': changed, 'same': same, 'no_copy': none, 'failed': failed}
 
     def pck_read(self, where, key):
         from . import pck as PK
@@ -3568,6 +4397,10 @@ class More:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.copyfile(p, dest)
             note += " and put it in %s's .dat folder (it goes in at the next build)" % put_in
+        try:                # the same text changes in the other game's copy (its pictures its own)
+            note += self._mirror_screen(key, old, changes, into_mods=bool(put_in) or where == 'mods')
+        except Exception as ex:                                 # noqa: BLE001
+            note += '; not made to the other game\'s copy (%s)' % ex
         return note
 
     # ---- filling a font (rdrstudio/pckfont.py)
@@ -3607,7 +4440,29 @@ class More:
         from . import pckscene as PS
         parts = key.replace(os.sep, '/').split('/')
         own = '%s/%s' % (parts[-2], parts[-1]) if len(parts) >= 2 else parts[-1]
-        return [('%s (this screen)' % parts[-1], PS.Scene(data))] + self._pck_sources(skip=own)
+        mine = [('%s (this screen)' % parts[-1], PS.Scene(data))]
+        if key.lower().endswith('.xck'):
+            # an Xbox screen: the Xbox game's other screens first (the same typeface letter for letter), then the PS2's
+            # (by shape: their alpha steps differ)
+            return mine + self._xck_sources(skip=own) + self._pck_sources()
+        return mine + self._pck_sources(skip=own)
+
+    def _xck_sources(self, skip=None):
+        """Every .xck of the Xbox game (the mod's copy where its .dat folder has one), as scenes."""
+        from . import pckscene as PS
+        hit = _PCK_SOURCES.get('xbox')
+        if not hit:
+            got = []
+            for a, n in self._xbox_screens():
+                try:
+                    raw = self._screen_bytes('xbox', a, n)
+                    if raw:
+                        got.append(('%s/%s' % (a, n), PS.Scene(raw)))
+                except (ValueError, OSError):
+                    pass
+            hit = got
+            _PCK_SOURCES['xbox'] = hit
+        return [x for x in hit if not skip or x[0].replace('/', '_').lower() != skip.replace('/', '_').lower()]
 
     def pck_ttfs(self):
         """The TrueType / OpenType fonts on this computer (and ones added here), for filling a font."""
@@ -3703,7 +4558,10 @@ class More:
         A job: it reads every screen several times over."""
         notes = []
         for s in self.pcks():
-            o = self.hud_open(s['archive'], s['name'], 'Flash screens')
+            # the Xbox's .xck (Game: Xbox picked) from the Xbox game, not the PS2 disc (2026-11-29: "swat.dat has no
+            # creditsx.xck" stopped the job)
+            o = (self.xck_open if s['name'].lower().endswith('.xck') else
+                 (lambda a, n: self.hud_open(a, n, 'Flash screens')))(s['archive'], s['name'])
             try:
                 n = self.pck_fill_all(o['where'], o['key'], ttf_id, put_in=s['archive'] if o['where'] != 'mods' else None,
                                       in_job=True)
@@ -3830,6 +4688,11 @@ def handle_get(h, route, q):
     de = _data_editor(h.studio)
     m = more(de)
     one = lambda k, d=None: (q.get(k) or [d])[0]  # noqa: E731
+    if route == 'de_x_archive_names':                          # an archive's names: the PS2 disc's or the Xbox game's
+        try:
+            return 200, {'names': m.archive_names_for(one('archive', ''), one('platform') or None)}, None
+        except ValueError as ex:
+            return 400, {'error': str(ex)}, None
     if route == 'de_x_tree':
         return 200, m.tree(one('where', 'workbench')), None
     if route == 'de_x_saved':
@@ -3843,7 +4706,7 @@ def handle_get(h, route, q):
     if route == 'de_x_settings':
         return 200, m.settings(), None
     if route == 'de_x_pcks':
-        return 200, {'screens': m.pcks()}, None
+        return 200, {'screens': m.pcks(one('platform', '') or None), 'platform': one('platform', '') or m._platform()}, None
     if route == 'de_x_pck':
         return 200, m.pck_read(one('where', 'workbench'), one('key', '')), None
     if route == 'de_x_pck_ttfs':
@@ -3981,7 +4844,27 @@ def handle_post(h, route, body):
     if route == 'de_x_mod_save':
         return dict(ok=True, name=m.save_mod(g('name', '')))
     if route == 'de_x_mod_load':
-        return dict(ok=True, name=m.load_mod(g('name', '')))
+        name = m.load_mod(g('name', ''))
+        # the editor's view of the levels the mods folder holds is now another mod's (2026-11-29: TEST2's floor changed
+        # under the open level at the next edit, and Ctrl+Z could have written the old mod's files into the new one):
+        # its levels read again, and the undo steps of mods-folder levels dropped (the working disc's kept)
+        dropped = 0
+        st = h.studio
+        try:
+            with st.lock:
+                j = st.journal
+                if j is not None:
+                    keep = [e for e in j.entries if st._mods_folder_of(e.archive) is None]
+                    dropped = len(j.entries) - len(keep)
+                    j.entries = keep
+                    j.redo_stack = []
+                    if hasattr(j, 'bases'):
+                        j.bases = {}
+                    j._autosave(force=True)
+                st._levels = {}
+        except Exception:                                       # noqa: BLE001
+            pass
+        return dict(ok=True, name=name, undo_dropped=dropped)
     if route == 'de_x_mod_delete':
         return dict(ok=m.delete_mod(g('name', ''), bool(g('permanent'))))
     if route == 'de_x_mod_import':
@@ -3989,7 +4872,34 @@ def handle_post(h, route, body):
     if route == 'de_x_hud_open':
         return dict(ok=True, **m.hud_open(g('archive', ''), g('name', '')))
     if route == 'de_x_pck_open':
+        if (g('name', '') or '').lower().endswith('.xck'):
+            return dict(ok=True, **m.xck_open(g('archive', ''), g('name', '')))
         return dict(ok=True, **m.hud_open(g('archive', ''), g('name', ''), 'Flash screens'))
+    if route == 'de_x_from_game':
+        if (g('platform') or m._platform()) == 'xbox':
+            return dict(ok=True, copied=m.from_xbox_game(g('archive', ''), g('names') or [], g('to') or None))
+        return dict(ok=True, copied=de.from_game(g('archive', ''), g('names') or [], to=g('to') or None))
+    if route == 'de_x_xbox_to_ps2_archive':                 # "+PS2": a level only the Xbox ships, into the PS2 build
+        return dict(ok=True, **m.xbox_archive_to_ps2(g('archive', '')))
+    if route == 'de_x_button_icons':                         # Flash screens: the other console's button icons
+        return dict(ok=True, note=m.button_icons(g('direction', '')))
+    if route == 'de_x_match_other':
+        return dict(ok=True, note=m.match_other(g('where', 'mods'), g('key', ''), g('platform') or None))
+    if route == 'de_x_ps2_size_check':                         # before a PS2 build: levels too big for the PS2
+        return dict(ok=True, levels=m.ps2_size_check())
+    if route == 'de_x_ps2_downscale_set':
+        cur = m.ps2_downscale_set(g('choices') or {}, g('never_ask'))
+        return dict(ok=True, never_ask=bool(cur.get('_never_ask')))
+    if route == 'de_x_ps2_downscale_state':
+        return dict(ok=True, never_ask=bool(m.ps2_downscale_choices().get('_never_ask')))
+    if route == 'de_x_pck_match_every':
+        what = g('what') if g('what') in ('texts', 'pictures', 'both') else 'texts'
+        return dict(started=de.start('Match every Flash screen to the other console', m.pck_match_every, what,
+                                     g('platform') or None))
+    if route == 'de_x_pck_match':
+        if g('what') == 'pictures':
+            return dict(ok=True, note=m.pck_match_pictures(g('where', 'workbench'), g('key', '')))
+        return dict(ok=True, note=m.pck_match(g('where', 'workbench'), g('key', '')))
     if route == 'de_x_pck_font_plan':
         sc = g('smallcaps')
         return dict(ok=True, **m.pck_font_plan(g('where', 'workbench'), g('key', ''), int(g('id', 0)), g('ttf') or None,

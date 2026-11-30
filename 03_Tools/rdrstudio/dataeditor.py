@@ -79,7 +79,7 @@ class _Bytes:
         pass
 
 
-XBOX_ONLY = ('.xrsc', '.xrnt', '.xznes', '.xtex', '.xmod', '.xshadows', '.xlsh', '.xfilm', '.xhud', '.xmmb', '.xrain',
+XBOX_ONLY = ('.xrsc', '.xrnt', '.xznes', '.xtex', '.xmod', '.xck', '.xshadows', '.xlsh', '.xfilm', '.xhud', '.xmmb', '.xrain',
              '.xflares', '.xalpha', '.xbd', '.xhd')
 
 
@@ -99,6 +99,7 @@ def _key(p):
 class DataEditor:
     def __init__(self, studio):
         self.s = studio
+        DataEditor.working_iso = getattr(studio, "modded_path", None)   # whose PCSX2 counts (pcsx2_running)
         from .pendingrebuild import data_editor_home
         self.home = data_editor_home(studio.modded_path)
         self.mods = os.path.join(self.home, "mods")
@@ -323,19 +324,51 @@ class DataEditor:
 
     PCSX2_BUSY = ("PCSX2 is running, and it has the working disc. Close PCSX2 and build again. Nothing was written.")
 
+    _pcsx2_seen = (0.0, False)
+    working_iso = None                  # the PS2 working disc's path (set by the Data Editor; Studio.modded_path)
+
     @staticmethod
-    def pcsx2_running():
-        """Is a PCSX2 process running? Asked of Windows' task list: PCSX2 opens the disc SHARED, so a test open of
-        the file succeeds while the game is running, and the build then failed half way with no message."""
+    def pcsx2_running(iso=None):
+        """Is PCSX2 running RED DEAD REVOLVER -- the working disc? PCSX2 opens a disc SHARED, so a test open of the
+        file succeeds while the game runs, and the build then failed half way with no message: so its processes are
+        asked. One running another game (2026-11-29, the user's: Spy Hunter tests) does not count: its command line
+        names another disc file, or (started from its game list) its window title names another game."""
         if os.name != 'nt':
             return False
+        import time as _t
+        seen_at, seen = DataEditor._pcsx2_seen
+        if _t.time() - seen_at < 3.0:
+            return seen
+        iso = (iso or DataEditor.working_iso or '').replace('/', '\\').lower()
+        base = os.path.basename(iso)
         try:
             import subprocess
+            flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             out = subprocess.run(['tasklist', '/FO', 'CSV', '/NH'], capture_output=True, text=True, timeout=10,
-                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).stdout.lower()
-            return 'pcsx2' in out
+                                 creationflags=flags).stdout.lower()
+            if 'pcsx2' not in out:
+                DataEditor._pcsx2_seen = (_t.time(), False)
+                return False
+            ps = ("Get-CimInstance Win32_Process -Filter \"Name like 'pcsx2%'\" | ForEach-Object { "
+                  "$p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; "
+                  "[string]$_.CommandLine + [char]9 + [string]$p.MainWindowTitle }")
+            rows = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', ps], capture_output=True,
+                                  text=True, timeout=20, creationflags=flags).stdout.lower().splitlines()
         except Exception:                                       # noqa: BLE001
-            return False
+            DataEditor._pcsx2_seen = (_t.time(), True)
+            return True                                         # cannot tell: as before, PCSX2 counts
+        ours = False
+        for row in rows:
+            if not row.strip():
+                continue
+            cmd, _sep, title = row.partition('\t')
+            cmd = cmd.replace('/', '\\')
+            if (iso and iso in cmd) or (base and base in cmd) or 'red dead' in title:
+                ours = True
+                break
+            # another disc on its command line, or its game list with no game: another game, not the working disc
+        DataEditor._pcsx2_seen = (_t.time(), ours)
+        return ours
 
     def check_pcsx2(self):
         if self.pcsx2_running():
@@ -375,6 +408,11 @@ class DataEditor:
     def mod_files(self):
         index, _dats, holders = self.index()
         fresh = PB.new_archives(self.mods, index['archives'])
+        # a folder of an archive the PS2 disc has not that holds only Xbox files (Coliseum's, given the Xbox's button
+        # icons by "Copy button icons": berryliumx_02.xtex alone) is the Xbox game's, not a new PS2 archive -- built,
+        # it stopped Sync to PS2 with "an archive with no entries has no valid TOC" (2026-11-29)
+        fresh = {k: v for k, v in fresh.items()
+                 if any(not is_xbox_only(f) for _r, _d, fs in os.walk(v) for f in fs)}
         loose, targeted, every, master = PB.mod_files(self.mods, list(index['archives']) + list(fresh))
         return index, holders, fresh, loose, targeted, every, master
 
@@ -428,7 +466,8 @@ class DataEditor:
         except Exception:                                       # noqa: BLE001
             xgame = []
         for p in xgame:
-            folders.append({'key': p, 'label': p + '  (Xbox game)', 'kind': 'new', 'xbox': True,
+            # 'ps2': its .dat folder holds PS2 files -- "+PS2" added it to the PS2 build (or a mod gave them)
+            folders.append({'key': p, 'label': p + '  (Xbox game)', 'kind': 'new', 'xbox': True, 'ps2': p in fresh,
                             'injected': p in st['archives'], 'health': health.get(p)})
         for p in sorted(fresh):
             if p in xgame:
@@ -639,7 +678,10 @@ class DataEditor:
             if all(m._mod_or_disc('front.dat', n) for n in ('ui_characterlineup2l24b.tex', 'ui_characterlineup2r24b.tex')):
                 want.add('lineup2bg')
         # Coliseum's map in the mods folder: the game's own "never on the PS2" check of lvl_colseum taken off
-        if any(os.path.isdir(os.path.join(self.mods, g, n)) for g, n in (('lvls_m2', 'colseum2.dat'), ('lvls_m4', 'colseum4.dat'))):
+        # (a folder of Xbox files only -- the Xbox button icons Copy button icons puts in every Xbox archive -- is not
+        # a PS2 Coliseum: 2026-11-29)
+        if any(os.path.isdir(p) and any(not is_xbox_only(f) for _r, _d, fs in os.walk(p) for f in fs)
+               for p in (os.path.join(self.mods, g, n) for g, n in (('lvls_m2', 'colseum2.dat'), ('lvls_m4', 'colseum4.dat')))):
             want.add('colseum')
         # a character model in the mods folder: players 2-4 with no alternate texture keep its own (codemods_alttex)
         top = self.folder_path('swat.dat')
@@ -1294,6 +1336,37 @@ class DataEditor:
 
     # ------------------------------------------------------------------ Build: mods -> rebuilt archives -> working disc
 
+    # ---- edits made with Game: Xbox picked (2026-11-29, the user's: Xbox changes without closing PCSX2): they are in
+    # the mod's .dat folders but not on the PS2 working disc yet -- the next PS2 build ("Sync mods to PS2") puts them
+    # there. {"archive/file": {archive, name}}
+    def _waiting_path(self):
+        return os.path.join(self.cache, 'ps2_waiting.json')
+
+    def ps2_waiting(self):
+        try:
+            return json.load(open(self._waiting_path(), encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+
+    def ps2_waiting_set(self, archive, name, on=True):
+        w = self.ps2_waiting()
+        k = '%s/%s' % (archive.lower(), name.replace('\\', '/').lower())
+        if on:
+            w[k] = {'archive': archive, 'name': name}
+        elif k not in w:
+            return
+        else:
+            w.pop(k, None)
+        os.makedirs(self.cache, exist_ok=True)
+        with open(self._waiting_path(), 'w', encoding='utf-8') as f:
+            json.dump(w, f, indent=0)
+
+    def ps2_waiting_clear(self):
+        try:
+            os.remove(self._waiting_path())
+        except OSError:
+            pass
+
     def build(self):
         log = self._log
         self.check_pcsx2()
@@ -1562,6 +1635,10 @@ class DataEditor:
             order = PB.new_archive_order(p, folder, _VanillaHeads(self.s.vanilla_path), _Dats(None, index),
                                          index['archives'])
             packed = self.pack_folder(folder)
+            try:                                        # a level too big for the PS2 the user chose to downscale
+                _more(self).ps2_downscale_packed(p, packed, log)
+            except Exception as ex:                     # noqa: BLE001
+                log('  %s: not downscaled (%s)' % (p, ex))
             for n in PB.fit_level_counts(packed):      # in the built copy; the mods folder is left as it is
                 log('  ' + n)
             for w in PB.check_view_rooms(packed):
@@ -1658,6 +1735,7 @@ class DataEditor:
         log('Done in %d s: %d archive(s) rebuilt into the working disc%s%s.' % (
             time.time() - t0, len(built) + len(new_built), (', %d put back' % len(back)) if back else '',
             (', %d without changes left as they are' % len(skipped)) if skipped else ''))
+        self.ps2_waiting_clear()            # the Xbox side's edits are on the PS2 working disc now
         return {'built': sorted(built) + sorted(new_built), 'restored': back, 'conflicts': conflicts}
 
     def _put_back(self, iso, disc, st, p, log):

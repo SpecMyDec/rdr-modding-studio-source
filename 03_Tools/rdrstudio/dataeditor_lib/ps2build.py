@@ -902,11 +902,11 @@ def strip_walkrun(folder, stem):
 
 
 def blank_slate(folder, stem, pmt_chunks):
-    """New .dat "Blank slate": after strip_geometry, a level with nothing of the template's but its spawns (and its
-    lights, fog, sounds and shared files): a level bundle of the template's physics materials (PMT0) and one bound that
-    stops nothing, far under the level, in lvl_<x>_custom.bnds -- somewhere for the Studio's Collision editor and model
-    importer to add to -- and one box and one line kept of each box / line file (every level of the game lists some:
-    the Xbox crashed loading a level with none). -> notes."""
+    """New .dat "Blank slate": after strip_geometry, a level with nothing of the template's but its spawns (player
+    spawns, AI spawn points, duel spots; its lighting, fog, sounds and shared files stay too): a level bundle of the
+    template's physics materials (PMT0) and one bound that stops nothing, far under the level, in
+    lvl_<x>_custom.bnds -- somewhere for the Studio's Collision editor and model importer to add to -- and every box
+    and line file emptied (see below). -> notes."""
     import sys as _sys
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in _sys.path:
@@ -939,33 +939,43 @@ def blank_slate(folder, stem, pmt_chunks):
         text = re.sub(r'(?is)(^\s*Bounds\s*\{)(.*?)(\})', lambda m: m.group(1) + '\r\n%s_custom.bnds  \r\n' % stem
                       + m.group(3), text, count=1, flags=re.M)
         open(lvl, 'wb').write(text.encode('latin-1'))
-    kept = 0
+    # only its spawns (2026-11-29, the user's): the player spawns, AI spawn points and duel spots stay; every box and
+    # line file is emptied but stays listed (a level whose .lvl lists none crashed the Xbox; a file with no entries
+    # is fine -- TEST2 played so). Two things every shipped level has at least one of stay as one: a nav path (moved
+    # onto the first player spawn, a 1 m stub for Generate AI nav paths to replace) and a light glow (the sun).
+    spawn = (0.0, 0.0, 0.0)
+    sp = os.path.join(folder, stem + '.spwn')
+    if os.path.isfile(sp):
+        m = re.search(r'Position\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)', open(sp, 'rb').read().decode('latin-1'))
+        if m:
+            spawn = tuple(float(v) for v in m.groups())
+    emptied = 0
     for f in os.listdir(folder):
         low = f.lower()
-        if not (low.startswith(stem + '_') or low.startswith(stem + '.')) or not low.endswith(('.bxes', '.lnes')):
+        if not (low.startswith(stem + '_') or low.startswith(stem + '.')):
             continue
         p = os.path.join(folder, f)
-        text = open(p, 'rb').read().decode('latin-1')
-        m = re.search(r'(?m)^[ 	]*(?:node|Box|Line)\s+\S+\s*\{', text)
-        if not m:
-            continue
-        depth, k = 0, m.end() - 1
-        while k < len(text):
-            if text[k] == '{':
-                depth += 1
-            elif text[k] == '}':
-                depth -= 1
-                if depth == 0:
-                    break
-            k += 1
-        key = 'NumBoxes' if low.endswith('.bxes') else 'NumLineNodes'
-        head = re.search(key + r'[ \t]+\d+[^\r\n]*', text)
-        out = (key + ' 1 ') + '\r\n\r\n' + text[m.start():k + 1] + '\r\n'
-        if head is None:
-            out = text[m.start():k + 1] + '\r\n'
-        open(p, 'wb').write(out.encode('latin-1'))
-        kept += 1
-    return ['blank slate: an empty level bundle and collision file, one box / line kept in %d file(s)' % kept]
+        if low.endswith('.bxes'):
+            open(p, 'wb').write(b'NumBoxes 0 \r\n')
+            emptied += 1
+        elif low.endswith('_path.lnes'):
+            x, y, z = spawn
+            node = ['NumLineNodes 1 ', '', 'node line_navPath_blank_01 {', '\tmatrix', '\t{',
+                    '\t\t1.000000\t0.000000\t0.000000', '\t\t0.000000\t1.000000\t0.000000',
+                    '\t\t0.000000\t0.000000\t1.000000', '\t\t0.000000\t0.000000\t0.000000', '\t}',
+                    '\tattributes 0 {', '\t}', '\tVertices 2 {',
+                    '\t\t%.6f\t%.6f\t%.6f' % (x, y, z), '\t\t%.6f\t%.6f\t%.6f' % (x + 1.0, y, z), '\t}', '}', '']
+            open(p, 'wb').write('\r\n'.join(node).encode('latin-1'))
+        elif low.endswith('.lnes'):
+            open(p, 'wb').write(b'NumLineNodes 0 \r\n')
+            emptied += 1
+        elif low.endswith('.glows'):
+            text = open(p, 'rb').read().decode('latin-1').replace('\r\n', '\n')
+            m = re.search(r'(?s)Glow\s*\{.*?\n\}', text)
+            if m:
+                open(p, 'wb').write(('NumGlows\t1 \n' + m.group(0) + '\n').replace('\n', '\r\n').encode('latin-1'))
+    return ['blank slate: an empty level bundle and collision file; only the spawns kept (%d box / line file(s) '
+            'emptied, one nav path stub at the first spawn, one light glow)' % emptied]
 
 
 def strip_geometry(folder, stem, blank=False):

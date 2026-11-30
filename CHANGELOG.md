@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.3.0 -- 2026-11-29
+
+### PS2 and Xbox side by side
+- **Edit one console at a time**: with Game: Xbox picked, your edits go into the mod only -- the PS2 disc is not touched, so PCSX2 can stay open. The header shows **Sync to PS2** (or **Sync to Xbox**) to bring the other console up to date.
+- PS2 changes are allowed while PCSX2 is running **another game**; only a PCSX2 running Red Dead Revolver's working disc blocks them.
+- **Data Editor per console**: each console's own files and base rows; **Match to the other console** for any file; an edit to an Xbox file remakes its PS2 copy.
+- **+PS2** on Coliseum in the Data Editor: the Xbox-only Showdown map (both halves) is converted for the PS2 and shown in the PS2 Showdown menu -- checked in game.
+- **Xbox levels made to fit the PS2**: back-to-back triangle copies (the Xbox's two-sided walls) are left out and collision is trimmed to the PS2's budget (floors first) -- a full-detail Xbox level that hung the PS2 now loads. A placeholder PS2 bundle with no models is replaced by the converted level.
+- **Levels too big for the PS2** get a yellow warning sign (PS2 picked), and Sync to PS2 asks: make the textures half size, keep full size, or keep all full size and don't ask again (Data Editor > Settings asks again).
+- **Copy button icons to the other console**: the PS2's face-button icons on the Xbox, or the Xbox's on the PS2, in every archive.
+
+### Flash screens (.pck / .xck)
+- **Xbox screens** shown and edited: their pictures (DXT and font atlases) decoded, timelines and colours read right (pages were black); text edits made to one console's copy are made to the other's.
+- **Match all screens to the other console**: texts, pictures or both, every screen at once.
+- **Fill fonts** on Xbox screens too (and in "Fill fonts in all screens").
+- **Import image** on Xbox screens.
+- **+ Add a line** to a text (Pages view and Text view): in its font, size and colour, one line spacing down, lined up as the text is.
+- **Opacity** for a selected picture or text.
+- A text picked in the tree shows its lines to edit.
+
+### Characters
+- **Add Character** from a loose model: a .mod or .xmod with its textures (the Workbench's Xbox copies) is built into a bundle; a model already in the target's space is left as it is.
+- **Hats and faces**: **⇄ change** to another character's (its textures with it; a face brings its expressions), and **✥ move** in 3D -- drag arrows on the part in the preview or type centimetres; a moved face's expressions move with it -- checked in game.
+- Edit the model: body parts download as OBJ (the body comes in whole as an .rsc); hats and faces can also be imported back.
+- **Alternate looks for players 2-4**: working on the Xbox (alternates named as the recomp looks them up) and on the PS2 again (a code mod's memory clash fixed; alternates too big for the PS2's video memory made 128 x 128 for the PS2 only).
+
+### Showdown
+- Lineup 2's own background shows on the Xbox.
+- Showdown 2 and 4 edits are made to both halves; Blank template keeps only the spawns.
+- The Showdown editor's select screen drew an error ("dict has no lower") -- fixed.
+
+### Level editor
+- **Auto nav**: avoid cliffs steeper than an angle you set (the angle now does what it says).
+- A new level with an Xbox bundle dropped in shows its models in the viewer.
+
+### Fixes
+- The Load dialog always saves your current files first.
+- Sync to PS2 no longer stops on a folder holding only Xbox files ("an archive with no entries has no valid TOC").
+- Code mods are checked address by address for overlaps.
+
 ## 2.2.0 -- 2026-11-24
 
 ### Level editor
