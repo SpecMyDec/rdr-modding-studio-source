@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Xbox sounds on the PS2 (Media > Audio)
+- **The Xbox game's own sound banks** are read: its sounds are a different set from the Sony banks it also ships (which the Xbox never plays), decoded from Xbox ADPCM and named from the game's own lists.
+- **"xbox" on any PS2 sound**: hear the Xbox bank's sounds (stereo pairs as one) and put one in that sound's place, made mono and fitted -- the Xbox Scorpion revolver plays on the PS2 (checked in game).
+- **Xbox weapon sounds…** (and **Xbox versions of this bank…** on any bank): every PS2 sound paired with its Xbox one by the game's own sound table (each snd_<n>.csv lists the PS2's and the Xbox's keys), ▶ PS2 / ▶ Xbox to compare, the ones the Xbox recorded anew ticked.
+- **Fit the game's own bank size** (the default): the PS2 keeps a level's sound banks together in its 2 MB of sound memory and the game's own banks fill it (Ranch to the last byte), so the picked sounds share the bytes the bank already has and the bank is never bigger than the game's own -- all 60 Xbox weapon sounds in, the Sheriff's Office loads (checked in game; with them at full rate it did not). Growing a bank is still offered, with a warning naming the fullest level.
+- **Sync to PS2** beside **Xbox sounds → PS2**.
+
+### Fixes
+- banks.dat and streams.dat are rebuilt with plain names, as the game ships them: rebuilt with packed names the PS2 game hung loading into the main menu.
+- Undo of a file put there by Sync (or an edit from before this session) goes back to your mod's copy, not to the game's original -- it no longer takes your version out of the mod.
+- Media > Audio lists and plays the mod's copy of a bank, so a second change builds on the first.
+
 ## 2.3.0 -- 2026-11-29
 
 ### PS2 and Xbox side by side

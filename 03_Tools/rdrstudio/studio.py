@@ -410,6 +410,120 @@ class _Picks(list):
     body_count = 1
 
 
+def _bank_read(s, arc, name):
+    """A sound bank file as the Studio has it now: the mod's .dat folder copy (with Game: Xbox picked an edit waiting
+    for the PS2's "Sync to PS2"; with PS2 the disc's mirror) before the working disc's -- so Media > Audio lists / plays what was just put in, and a
+    second edit of the bank builds on the first."""
+    try:
+        de = _data_editor_for(s)
+        if de is not None:
+            p = os.path.join(de.mods, *arc.lower().split("/"), *name.replace("\\", "/").lower().split("/"))
+            if os.path.isfile(p):
+                with open(p, "rb") as fh:
+                    return fh.read()
+    except Exception:                                       # noqa: BLE001
+        pass
+    return s.disc.read(arc, name)
+
+
+_ROOM = {}
+
+
+def _bank_room(s, bd_name):
+    """How long a bank may be on the PS2 -> ({stock, limit, room}, tightest level). A level keeps its banks one after
+    another in sound memory (xsound.SPU_SHARED_BANKS: snd_00..03 first, ending at 0x13A5E4 with the game's own; then
+    every bank the level's .dat has a snd_<n>.csv for), and Ranch's end at 0x1FCBB4 with nothing over (measured from
+    savestates 2026-11-30; sher70 did not load with snd_03 378 KB longer). So: the game's own size plus the room the
+    tightest level that loads the bank leaves (for snd_00..03: every level's, and Ranch leaves none)."""
+    from . import xsound
+    v = s.vanilla
+    key = (id(v), bd_name.lower())
+    if key in _ROOM:
+        return _ROOM[key]
+    sizes = _ROOM.get((id(v), "*sizes"))
+    if sizes is None:
+        sizes = {}
+        for e in v.archive("BANKS.DAT"):
+            if e.name.lower().endswith(".bd"):
+                sizes[e.name.lower()] = len(v.read("BANKS.DAT", e.name))
+        _ROOM[(id(v), "*sizes")] = sizes
+    top, shared_end = 0x1FCBB4, 0x13A5E4
+    per = _ROOM.get((id(v), "*levels"))
+    if per is None:
+        per = {}
+        for n, arcs in v.build_index().items():
+            if n.startswith("snd_") and n.endswith(".csv") and not n.startswith("snd_cfg"):
+                for a in arcs:
+                    if a.upper().startswith("LVLS"):
+                        per.setdefault(a, []).append(n[:-4] + ".bd")
+        _ROOM[(id(v), "*levels")] = per
+    best = (None, None)
+    for arc in sorted(per):
+        banks = per[arc]
+        if bd_name.lower() not in banks:
+            continue
+        lvl = sum(sizes.get(b, 0) for b in banks if b not in xsound.SPU_SHARED_BANKS and b != "snd_50.bd")
+        room = max(0, top - shared_end - lvl)
+        if best[0] is None or room < best[0]:
+            best = (room, arc.rsplit("/", 1)[-1].rsplit(".", 1)[0])
+    stock = sizes.get(bd_name.lower())
+    if stock is None:
+        raise ValueError("no %s in the game" % bd_name)
+    room = best[0] or 0
+    out = ({"stock": stock, "limit": stock + room, "room": room}, best[1])
+    _ROOM[key] = out
+    return out
+
+
+def _bank_csv(s, bd_name):
+    """The game's sound definition of a bank (snd_03.bd -> snd_03.csv: its PS2 rows and its Xbox rows), from
+    SWAT.DAT / FRONT.DAT, else wherever the disc has it."""
+    csv_name = bd_name.rsplit(".", 1)[0] + ".csv"
+    where = []
+    try:
+        where = s.disc.locate(csv_name) or []
+    except Exception:                                       # noqa: BLE001
+        pass
+    for arc in sorted(where, key=lambda a: (a.upper() not in ("SWAT.DAT", "FRONT.DAT"), a)):
+        try:
+            return s.disc.read(arc, csv_name).decode("latin-1")
+        except Exception:                                   # noqa: BLE001
+            continue
+    raise ValueError("the game has no sound definition %s" % csv_name)
+
+
+_XBANKS = {}
+
+
+def _xbox_bank(s, ps2_name):
+    """The Xbox game's own bank for a PS2 bank name (snd_03.bd -> snd_03.xhd / .xbd from the Xbox game, its .td from
+    swat.dat), kept decoded for the session (rdrstudio/xsound.py)."""
+    from . import xsound
+    from .dataeditor_more import more as _more
+    stem = ps2_name.lower().rsplit('.', 1)[0]
+    g = _more(_data_editor(s))._xbox_game()
+    if g is None:
+        raise ValueError("The Xbox game files are not set (Data Editor > Settings: the Xbox game)")
+    key = (id(g), stem)
+    if key in _XBANKS:
+        return _XBANKS[key]
+    found = {}
+    for a in g.archives:
+        for n in g.archives[a].get('names', []):
+            low = n.lower().rsplit('/', 1)[-1]
+            for ext in ('.xhd', '.xbd', '.td'):
+                if low == stem + ext and ext not in found:
+                    found[ext] = (a, n)
+        if len(found) == 3:
+            break
+    if '.xhd' not in found or '.xbd' not in found:
+        raise ValueError("The Xbox game has no own bank %s (.xhd / .xbd)" % stem)
+    td = g.get(*found['.td']) if '.td' in found else None
+    bank = xsound.Bank(g.get(*found['.xhd']), g.get(*found['.xbd']), td)
+    _XBANKS[key] = bank
+    return bank
+
+
 def character_parts(bundle, dave, stem, lod=0):
     """Which MOD0 chunks make up this character, at the requested detail.
 
@@ -1103,6 +1217,31 @@ class Studio:
             self.ensure_open(force=True)
             if self.game is None:
                 raise api.DiscLocked(*self.locked_problem())
+            # what undo goes back to: the working disc's bytes as they are now, when they are not the vanilla game's
+            # (a file a Sync to PS2 put there is in no history: 2026-11-30, undoing an edit of the user's synced
+            # Xbox Scorpion bank put the vanilla bank back on the disc and took their copy out of the mod)
+            key = (archive, filename)
+            if not hasattr(self.journal, "bases"):
+                self.journal.bases = {}
+            if key not in self.journal.bases and not any(e.key == key for e in self.journal.entries):
+                now = None
+                try:                                        # the mod's own copy (its .dat folder) first
+                    de = _data_editor_for(self)
+                    if de is not None:
+                        p = os.path.join(de.mods, *archive.lower().split("/"),
+                                         *filename.replace("\\", "/").lower().split("/"))
+                        if os.path.isfile(p):
+                            with open(p, "rb") as fh:
+                                now = fh.read()
+                except Exception:                           # noqa: BLE001
+                    now = None
+                if now is None:
+                    try:
+                        now = self.game.archive(archive).read(filename)
+                    except Exception:                       # noqa: BLE001
+                        now = None
+                if now is not None and now != self.journal.vanilla_state(archive, filename):
+                    self.journal.bases[key] = now
             try:
                 used, slot = self.game.archive(archive).patch(filename, data,
                                                               grow=grow)
@@ -1422,10 +1561,21 @@ class Studio:
             if not hasattr(self.journal, "bases"):
                 self.journal.bases = {}
             if key not in self.journal.bases and not any(e.key == key for e in self.journal.entries):
-                try:
-                    before = self.disc.archive(archive).read(filename)
-                except Exception:                           # noqa: BLE001
-                    before = None
+                # what undo goes back to: the .dat folder's copy when there is one (an edit from before this
+                # session's history -- 2026-11-30: undoing an edit over the user's own Xbox Scorpion put the stock
+                # bank back, taking theirs out), else the working disc's
+                before = None
+                if os.path.isfile(dest):
+                    try:
+                        with open(dest, "rb") as fh:
+                            before = fh.read()
+                    except OSError:
+                        before = None
+                if before is None:
+                    try:
+                        before = self.disc.archive(archive).read(filename)
+                    except Exception:                       # noqa: BLE001
+                        before = None
                 self.journal.bases[key] = before if before is not None else b""
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             tmp = dest + ".tmp"
@@ -3875,7 +4025,7 @@ class Handler(BaseHTTPRequestHandler):
                                if e.name.lower().endswith(".bd"))
                 return self._send(200, dict(archive=arc, banks=banks))
             try:
-                data = s.disc.read(arc, name)
+                data = _bank_read(s, arc, name)
             except Exception as ex:
                 return self._send(404, {"error": str(ex)})
             gate = vag.looks_like_adpcm(data)
@@ -3890,7 +4040,7 @@ class Handler(BaseHTTPRequestHandler):
             # everything at one rate is audibly wrong.
             hd = None
             try:
-                hd = s.disc.read(arc, name[:-3] + ".hd")
+                hd = _bank_read(s, arc, name[:-3] + ".hd")
             except Exception:
                 pass
             snds = vag.sounds_with_rates(data, hd)
@@ -3901,6 +4051,94 @@ class Handler(BaseHTTPRequestHandler):
                              blocks=x["blocks"], rate=x["rate"],
                              samples=x["blocks"] * vag.SAMPLES_PER_BLOCK)
                         for x in snds]))
+
+        if route == "xsound_list":
+            # Media > Audio: the Xbox game's own sounds of a bank (rdrstudio/xsound.py), named from its .td, stereo
+            # pairs as one; with index, the one whose sound has the shape of the PS2's sound #index is marked
+            from . import vag, xsound
+            name = one("name")
+            try:
+                bank = _xbox_bank(s, name)
+                entries = bank.entries()
+            except Exception as ex:                            # noqa: BLE001
+                return self._send(200, {"ok": False, "error": str(ex)})
+            suggest = None
+            idx = one("index")
+            if idx not in (None, ""):
+                try:
+                    data = _bank_read(s, "BANKS.DAT", name)
+                    hd = _bank_read(s, "BANKS.DAT", name[:-3] + ".hd")
+                    snd = vag.sounds_with_rates(data, hd)[int(idx)]
+                    pcm = vag.decode(data, snd["offset"], snd["blocks"] * vag.BLOCK)
+                    e = xsound.envelope(pcm, snd["rate"] or 22050)
+                    best = (0.0, None)
+                    for i, en in enumerate(entries):
+                        a, r = bank.sound(en["keys"], 0)
+                        best = max(best, (xsound.likeness(e, xsound.envelope(a, r)), i))
+                    if best[1] is not None and best[0] > 0.6:
+                        suggest = best[1]
+                except Exception:                              # noqa: BLE001
+                    suggest = None
+            return self._send(200, {"ok": True, "entries": entries, "suggest": suggest})
+
+        if route == "xsound_bank_plan":
+            # Media > Audio, "Xbox weapon sounds" / "Xbox versions...": every PS2 sound of a bank with the Xbox sound
+            # the game's own snd_<n>.csv gives it (its PS2 rows and its Xbox rows, xsound.pair_plan), each marked
+            # whether the Xbox's differs from the PS2's (the Xbox kept most old recordings as they were)
+            import numpy as np
+            from . import vag, xsound
+            name = one("name")
+            try:
+                bank = _xbox_bank(s, name)
+                data = _bank_read(s, "BANKS.DAT", name)
+                hd = _bank_read(s, "BANKS.DAT", name[:-3] + ".hd")
+                text = _bank_csv(s, name)
+                plan = xsound.pair_plan(text, hd, bank)
+            except Exception as ex:                            # noqa: BLE001
+                return self._send(200, {"ok": False, "error": str(ex)})
+            snds = vag.sounds_with_rates(data, hd)
+            # "different" against the GAME's own sounds (after a change the bank's are the Xbox's already)
+            try:
+                vdata = s.vanilla.read("BANKS.DAT", name)
+                vsnds = vag.sounds_with_rates(vdata, s.vanilla.read("BANKS.DAT", name[:-3] + ".hd"))
+                if len(vsnds) != len(snds):
+                    raise ValueError
+            except Exception:                                  # noqa: BLE001
+                vdata, vsnds = data, snds
+            try:
+                room, tight = _bank_room(s, name)
+            except Exception:                                  # noqa: BLE001
+                room, tight = None, None
+            for e in plan:
+                sd = snds[e["index"]]
+                vd = vsnds[e["index"]]
+                try:
+                    a, r = bank.sound(e["xbox_keys"], 0)
+                    pcm = np.array(vag.decode(vdata, vd["offset"], vd["blocks"] * vag.BLOCK), float)
+                    lk = xsound.likeness(xsound.envelope(pcm, vd["rate"] or 22050), xsound.envelope(a, r))
+                    e.update(like=round(lk, 2), differs=lk < 0.9, xbox_secs=round(len(a) / r, 2))
+                except Exception:                              # noqa: BLE001
+                    e.update(like=None, differs=False, xbox_secs=None)
+                e.update(ps2_rate=sd["rate"], ps2_secs=round(sd["blocks"] * 28 / (sd["rate"] or 22050), 2))
+            return self._send(200, {"ok": True, "name": name, "entries": plan, "sounds": len(snds),
+                                    "bank_bytes": len(data), "room": room, "tight": tight})
+
+        if route == "xsound_wav":
+            # one Xbox sound (an entry's keys side by side: a stereo pair plays in stereo) as a WAV
+            from . import xsound
+            try:
+                bank = _xbox_bank(s, one("name"))
+                keys = [int(k) for k in (one("keys") or "").split(",") if k.strip()]
+                frames, rate = bank.sound(keys, int(one("v") or 0))
+            except Exception as ex:                            # noqa: BLE001
+                return self._send(404, {"error": str(ex)})
+            wav = xsound.wav_bytes(frames, rate)
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(wav)))
+            self.end_headers()
+            self.wfile.write(wav)
+            return
 
         if route == "sound_wav":
             # One sound as a playable WAV.
@@ -3930,12 +4168,12 @@ class Handler(BaseHTTPRequestHandler):
             name = one("name")
             snd_idx = int(one("index", "0"))
             try:
-                data = s.disc.read(arc, name)
+                data = _bank_read(s, arc, name)
             except Exception as ex:
                 return self._send(404, {"error": str(ex)})
             hd = None
             try:
-                hd = s.disc.read(arc, name[:-3] + ".hd")
+                hd = _bank_read(s, arc, name[:-3] + ".hd")
             except Exception:
                 pass
             snds = vag.sounds_with_rates(data, hd)
@@ -8560,6 +8798,149 @@ class Handler(BaseHTTPRequestHandler):
                 next="Next: press Boot test in the top bar (or run RDR_MODDED.iso "
                      "in PCSX2) to see it. Ctrl+Z undoes this."))
 
+        if route == "xsound_bank_use":
+            # the picked sounds of a bank's plan (xsound_bank_plan) in, one after another (each as xsound_use):
+            # quality "xbox" (at least 32 kHz, the bank grows), "own" (the PS2 sound's own rate, the bank grows as
+            # much as the Xbox's is longer) or "fit" (each in its own slot, the rate down to fit: the bank keeps its
+            # size). One undo step; dry: the numbers only.
+            from . import xsound
+            arc = "BANKS.DAT"
+            name = body.get("name")
+            want = {int(i) for i in (body.get("indexes") or [])}
+            quality = body.get("quality") or "xbox"
+            try:
+                bank = _xbox_bank(s, name)
+                data = _bank_read(s, arc, name)
+                hd = _bank_read(s, arc, name[:-3] + ".hd")
+                plan = [e for e in xsound.pair_plan(_bank_csv(s, name), hd, bank) if e["index"] in want]
+            except Exception as ex:                            # noqa: BLE001
+                return self._send(200, {"ok": False, "error": str(ex)})
+            if not plan:
+                return self._send(200, {"ok": False, "error": "nothing picked"})
+            from . import vag
+            snds = vag.sounds_with_rates(data, hd)
+            rates = {sd["index"]: sd["rate"] for sd in snds}
+            try:
+                room, tight = _bank_room(s, name)
+            except Exception:                                  # noqa: BLE001
+                room, tight = None, None
+            orig_data, orig_hd = data, hd
+            sounds = {}
+            for e in plan:
+                try:
+                    sounds[e["index"]] = bank.sound(e["xbox_keys"], 0)
+                except Exception as ex:                        # noqa: BLE001
+                    skipped_one = {"name": e["name"], "error": str(ex)}
+                    sounds[e["index"]] = skipped_one
+            forced = {}
+            if quality == "budget" and room is not None:
+                # "Fit the game's own bank size": the picked sounds share what the bank may hold (the game's own size,
+                # and the room its tightest level leaves -- none for snd_00..03) with what the other sounds take
+                slots = {sd["index"]: sd["blocks"] * vag.BLOCK for sd in snds}
+                picked = [e for e in plan if not isinstance(sounds[e["index"]], dict)]
+                others = len(data) - sum(slots[e["index"]] for e in picked)
+                budget = room["limit"] - others
+                items = []
+                for e in picked:
+                    fr, xr = sounds[e["index"]]
+                    items.append((len(xsound.prepare_mono(fr, xr)), xr, xsound.best_rate(rates.get(e["index"]), xr)))
+                if budget < 16 * 2 * len(items):
+                    return self._send(200, {"ok": False, "error": (
+                        "The sounds not ticked already take more than the game's own %s size (%d KB now, the game's "
+                        "%d KB): sounds put in earlier made it bigger. Tick those too (they get shared out with the "
+                        "rest), or undo the earlier change (Ctrl+Z) first." % (name, len(data) // 1024,
+                                                                              room["stock"] // 1024))})
+                for _try in range(8):
+                    rs = xsound.budget_rates(items, budget)
+                    forced = {e["index"]: r for e, r in zip(picked, rs)}
+                    need = sum(xsound.adpcm_bytes(n, xr, r) for (n, xr, w), r in zip(items, rs))
+                    if need <= budget:
+                        break
+                    budget -= max(1024, need - budget)
+            for _pass in range(3):
+                data, hd, done, skipped = orig_data, orig_hd, [], []
+                for e in plan:
+                    snd = sounds[e["index"]]
+                    if isinstance(snd, dict):
+                        skipped.append(snd)
+                        continue
+                    frames, xrate = snd
+                    try:
+                        if quality == "budget":
+                            data, hd, rep = xsound.put_sound(data, hd, e["index"], frames, xrate, grow=True,
+                                                             grow_max=1 << 24, rate=forced.get(e["index"]),
+                                                             shrink=True)
+                        else:
+                            data, hd, rep = xsound.put_sound(data, hd, e["index"], frames, xrate,
+                                                             grow=quality != "fit",
+                                                             rate=None if quality == "xbox" else rates.get(e["index"]))
+                        done.append(dict(rep, name=e["name"], xbox_name=e["xbox_name"]))
+                    except Exception as ex:                    # noqa: BLE001
+                        skipped.append({"name": e["name"], "error": str(ex)})
+                if quality != "budget" or room is None or len(data) <= room["limit"]:
+                    break
+                forced = {k: max(6000, int(r * 0.95)) for k, r in forced.items()}     # a little over: all down 5%
+            rep = {"name": name, "done": done, "skipped": skipped, "bank_before": len(orig_data),
+                   "bank_bytes": len(data), "grows": len(data) - len(orig_data), "quality": quality,
+                   "stock_bytes": room["stock"] if room else None, "limit": room["limit"] if room else None,
+                   "over_limit": (len(data) - room["limit"]) if room else None, "tight": tight}
+            if body.get("dry") or not done:
+                return self._send(200, dict(rep, ok=bool(done), dry=True,
+                                            error=None if done else "none of them could go in"))
+            grp = s.journal.new_group()
+            label = "%s: %d sound(s) from the Xbox" % (name, len(done))
+            s.write(arc, name, data, label, grp)
+            s.write(arc, name[:-3] + ".hd", hd, label, grp)
+            s.note("%s: %d sound(s) from the Xbox (%s), the bank %d -> %d bytes"
+                   % (name, len(done), quality, len(orig_data), len(data)))
+            return self._send(200, dict(rep, ok=True, written=True))
+
+        if route == "xsound_use":
+            # Media > Audio: an Xbox sound in place of one PS2 sound (2026-11-30: the Xbox's Scorpion on the PS2). As
+            # sound_import, in place -- the bank is a flat run of blocks and the .hd holds absolute offsets, so the
+            # new sound fits the old one's slot: made mono (a stereo pair mixed), resampled to the highest rate that
+            # fits (at most the Xbox's own), SPU-ADPCM encoded, ended with the sound's own terminator block; the .hd
+            # given that rate (its Vagi record, in place). One undo step.
+            import struct
+            import numpy as np
+            from . import vag, xsound
+            arc = "BANKS.DAT"
+            name = body.get("name")
+            idx = int(body.get("index", 0))
+            keys = [int(k) for k in (body.get("keys") or [])]
+            variant = int(body.get("variant") or 0)
+            try:
+                bank = _xbox_bank(s, name)
+                frames, xrate = bank.sound(keys, variant)
+                data = _bank_read(s, arc, name)
+                hd = _bank_read(s, arc, name[:-3] + ".hd")
+            except Exception as ex:                            # noqa: BLE001
+                return self._send(200, {"ok": False, "error": str(ex)})
+            # the bank grows only as far as the PS2's fullest level that loads it has room (_bank_room: none for
+            # snd_00..03 -- Ranch fills sound memory to the last byte); past that the rate comes down
+            try:
+                room, tight = _bank_room(s, name)
+                grow_max = max(0, room["limit"] - len(data))
+            except Exception:                                  # noqa: BLE001
+                room, tight, grow_max = None, None, xsound.GROW_MAX
+            try:
+                out, new_hd, rep = xsound.put_sound(data, hd, idx, frames, xrate,
+                                                    grow=body.get("grow", True) is not False, grow_max=grow_max)
+            except xsound.PutError as ex:
+                return self._send(200, {"ok": False, "error": str(ex)})
+            rep = dict(rep, name=name, tight=tight, limit=room["limit"] if room else None,
+                       over_limit=(len(out) - room["limit"]) if room else None)
+            if body.get("dry"):
+                return self._send(200, dict(rep, ok=True, dry=True))
+            grp = s.journal.new_group()
+            label = "%s #%d from the Xbox (%s)" % (name, idx, ", ".join(str(k) for k in keys))
+            s.write(arc, name, out, label, grp)
+            s.write(arc, name[:-3] + ".hd", new_hd, label, grp)
+            s.note("%s: sound %d replaced by the Xbox's keys %s (%d bytes, %d Hz%s)"
+                   % (name, idx, keys, rep["encoded_bytes"], rep["rate"],
+                      ", the bank %d bytes longer" % rep["grows"] if rep["grows"] else ""))
+            return self._send(200, dict(rep, ok=True, written=True))
+
         if route == "sound_import":
             # Replace one sound in a bank with a WAV.
             #
@@ -8577,12 +8958,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as ex:
                 return self._send(400, {"error": "bad wav_b64: %s" % ex})
             try:
-                data = s.disc.read(arc, name)
+                data = _bank_read(s, arc, name)
             except Exception as ex:
                 return self._send(404, dict(error=str(ex)))
             hd = None
             try:
-                hd = s.disc.read(arc, name[:-3] + ".hd")
+                hd = _bank_read(s, arc, name[:-3] + ".hd")
             except Exception:
                 pass
             snds = vag.sounds_with_rates(data, hd)

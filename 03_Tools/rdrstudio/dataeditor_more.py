@@ -3700,6 +3700,159 @@ class More:
                 % (them, me, self.ICON_SHEETS[dst_plat], len(put),
                    '' if len(put) == len(dst_archs) else ' (%d already had them)' % (len(dst_archs) - len(put)), me))
 
+    # ---- the Xbox's sounds on the PS2 (Media > Audio, 2026-11-29). Measured over both games: the 8,361 streams are
+    # the same; banks.dat's Sony banks (.bd/.hd, the PS2's format -- the Xbox game plays its own .xbd/.xhd) are the
+    # same but for 10 level banks (2000, 3300, 4800, 5200-5800) and 3 only the Xbox has (5900, 6000, 6100, with their
+    # snd_*.csv); 24 sound definitions differ (volumes, the level sound setups). Those Xbox files go into the .dat
+    # folders as they are: the PS2 reads them in its own format.
+    def _xsnd_path(self):
+        return os.path.join(self.de.home, 'xbox_sounds.json')
+
+    def _xsnd_record(self):
+        try:
+            return json.load(open(self._xsnd_path(), encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+
+    def xbox_sounds_plan(self):
+        """[(archive, name, Xbox bytes, why)] of the Xbox's sound files the PS2 disc lacks or has otherwise:
+        banks.dat's .bd/.hd and every archive's snd_*.csv, in the archives the PS2 has (an Xbox-only level's own
+        come with it when "+PS2" adds it)."""
+        g = self._xbox_game()
+        if g is None:
+            raise ValueError('The Xbox game files are not set (Settings: the Xbox game)')
+        index, _d, _h = self.de.index()
+        van = getattr(self.de.s, 'vanilla', None) or self.de.s.disc
+        out = []
+        for xa in sorted(g.archives):
+            arch = xa.lower()
+            if arch not in index['archives']:
+                continue
+            pnames = {n.lower().rsplit('/', 1)[-1]: n for n in index['archives'][arch].get('names', [])}
+            try:
+                parc = van.archive(arch.upper())
+            except Exception:                                   # noqa: BLE001
+                parc = None
+            for xn in g.archives[xa].get('names', []):
+                low = xn.lower().rsplit('/', 1)[-1]
+                bank = arch == 'banks.dat' and low.endswith(('.bd', '.hd'))
+                defs = low.startswith('snd_') and low.endswith('.csv')
+                if not (bank or defs):
+                    continue
+                xd = g.get(xa, xn)
+                if xd is None:
+                    continue
+                if low not in pnames:
+                    out.append((arch, low, xd, 'only the Xbox has it'))
+                    continue
+                try:
+                    pd = parc.read(pnames[low]) if parc is not None else None
+                except Exception:                               # noqa: BLE001
+                    pd = None
+                if pd is not None and pd != xd:
+                    out.append((arch, low, xd, "the Xbox's differs"))
+        # the Xbox-only banks and what points at them: a new name, or a level sound setup whose bank the PS2 lacks
+        # (kept apart in the dialog; the PS2 hang loading into the main menu was banks.dat rebuilt with packed names,
+        # fixed in dave.create / build_archive 2026-11-30)
+        ps2_banks = {n.lower().rsplit('/', 1)[-1][:-3] for n in index['archives'].get('banks.dat', {}).get('names', [])
+                     if n.lower().endswith('.bd')}
+        tagged = []
+        for arch, low, xd, why in out:
+            extra = why.startswith('only')
+            if not extra and low.startswith('snd_cfg_'):
+                m_ = re.search(rb'SndBegin\s*,\s*(\d+)', xd)
+                extra = bool(m_) and ('snd_%s' % m_.group(1).decode()) not in ps2_banks
+            tagged.append((arch, low, xd, why, extra))
+        return tagged
+
+    def xbox_sounds_to_ps2(self, extras=False, banks=True, defs=True):
+        """The Xbox's sounds into the PS2 build: each file of xbox_sounds_plan into its archive's .dat folder -- one
+        you changed yourself left as it is. Recorded (xbox_sounds.json) so xbox_sounds_undo takes exactly these out."""
+        import hashlib
+        self._busy_check('mods')
+        rec = self._xsnd_record()
+        wrote, kept, same = [], [], 0
+        plan = self.xbox_sounds_plan()
+        # the mod made to match the choice: without the Xbox-only ambience, its files a run with it put in are taken
+        # out again (each only while still as written) -- unticking it once left them all in (2026-11-30)
+        def wanted(arch, name, extra):
+            if extra and not extras:
+                return False
+            return banks if name.endswith(('.bd', '.hd')) else defs
+        dropped = []
+        for arch, name, _xd, _why, extra in plan:
+            if wanted(arch, name, extra):
+                continue
+            key = '%s/%s' % (arch, name)
+            p = os.path.join(self.de.folder_path(arch), name)
+            if key in rec and os.path.isfile(p) and hashlib.md5(open(p, 'rb').read()).hexdigest() == rec[key]:
+                dropped.append(p)
+                rec.pop(key)
+        if dropped:
+            recycle(dropped)
+        for arch, name, xd, _why, extra in plan:
+            if not wanted(arch, name, extra):
+                continue
+            p = os.path.join(self.de.folder_path(arch), name)
+            key = '%s/%s' % (arch, name)
+            if os.path.isfile(p):
+                cur = open(p, 'rb').read()
+                if cur == xd:
+                    same += 1
+                    rec.setdefault(key, hashlib.md5(xd).hexdigest())
+                    continue
+                if rec.get(key) != hashlib.md5(cur).hexdigest():
+                    kept.append(key)                            # your own edit: left alone
+                    continue
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, 'wb') as fh:
+                fh.write(xd)
+            rec[key] = hashlib.md5(xd).hexdigest()
+            wrote.append(key)
+        with open(self._xsnd_path(), 'w', encoding='utf-8') as fh:
+            json.dump(rec, fh, indent=1)
+        banks = len({k.rsplit('.', 1)[0] for k in wrote if k.startswith('banks.dat/')})
+        defs = len([k for k in wrote if k.endswith('.csv')])
+        note = '%d Xbox sound file(s) put in the PS2 build (%d sound bank(s), %d sound definition(s))' % (
+            len(wrote), banks, defs)
+        if same:
+            note += ', %d there already' % same
+        if kept:
+            note += '; %d you changed yourself left as they are' % len(kept)
+        if dropped:
+            note += '; %d file(s) not chosen taken out' % len(dropped)
+        return {'wrote': wrote, 'kept': kept, 'same': same, 'dropped': len(dropped),
+                'note': note + '. Sync to PS2 puts them on the disc.'}
+
+    def xbox_sounds_undo(self):
+        """The PS2's own sounds back: the files xbox_sounds_to_ps2 wrote taken out of the .dat folders (to the
+        Recycle Bin) -- each only while it is still as it was written."""
+        import hashlib
+        self._busy_check('mods')
+        rec = self._xsnd_record()
+        gone, kept = [], []
+        for key, md5 in list(rec.items()):
+            p = os.path.join(self.de.folder_path(key.rsplit('/', 1)[0]), key.rsplit('/', 1)[1])
+            if not os.path.isfile(p):
+                rec.pop(key)
+                continue
+            if hashlib.md5(open(p, 'rb').read()).hexdigest() != md5:
+                kept.append(key)
+                continue
+            gone.append(p)
+            rec.pop(key)
+        if gone:
+            recycle(gone)
+        with open(self._xsnd_path(), 'w', encoding='utf-8') as fh:
+            json.dump(rec, fh, indent=1)
+        note = "%d Xbox sound file(s) taken out: the PS2's own are used again at the next Sync to PS2" % len(gone)
+        if kept:
+            note += '; %d changed since were left' % len(kept)
+        return {'removed': len(gone), 'kept': kept, 'note': note}
+
+    def xbox_sounds_state(self):
+        return {'in_mod': len(self._xsnd_record())}
+
     def xbox_archive_to_ps2(self, archive):
         """A level only the Xbox game ships (Coliseum: lvls_m2/colseum2.dat, lvls_m4/colseum4.dat) put in the PS2
         build ("+PS2" in the Data Editor, 2026-11-29): the Xbox game's archive imported into its .dat folder as a
@@ -4879,6 +5032,15 @@ def handle_post(h, route, body):
         if (g('platform') or m._platform()) == 'xbox':
             return dict(ok=True, copied=m.from_xbox_game(g('archive', ''), g('names') or [], g('to') or None))
         return dict(ok=True, copied=de.from_game(g('archive', ''), g('names') or [], to=g('to') or None))
+    if route == 'de_x_xbox_sounds':                         # Media > Audio: the Xbox's sounds on the PS2
+        act = g('action', 'state')
+        if act == 'apply':
+            return dict(ok=True, **m.xbox_sounds_to_ps2(bool(g('extras')), g('banks') is not False, g('defs') is not False))
+        if act == 'undo':
+            return dict(ok=True, **m.xbox_sounds_undo())
+        if act == 'plan':
+            return dict(ok=True, files=[{'archive': a, 'name': n, 'why': w, 'extra': x} for a, n, _d, w, x in m.xbox_sounds_plan()])
+        return dict(ok=True, **m.xbox_sounds_state())
     if route == 'de_x_xbox_to_ps2_archive':                 # "+PS2": a level only the Xbox ships, into the PS2 build
         return dict(ok=True, **m.xbox_archive_to_ps2(g('archive', '')))
     if route == 'de_x_button_icons':                         # Flash screens: the other console's button icons

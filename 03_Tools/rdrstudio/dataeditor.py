@@ -228,9 +228,11 @@ class DataEditor:
                 files[os.path.relpath(full, folder).replace(os.sep, '/').lower()] = open(full, 'rb').read()
         return files
 
-    def build_archive(self, files, out, table=None, order=None):
-        """files {name: bytes} as an archive at out, laid out as the game's (table: the original's file_table)."""
-        data = D.create(files)
+    def build_archive(self, files, out, table=None, order=None, like=None):
+        """files {name: bytes} as an archive at out, laid out as the game's (table: the original's file_table).
+        like: the original's head -- an archive shipped with PLAIN names (DAVE: banks.dat, streams.dat) is built so
+        again (2026-11-30: banks.dat rebuilt with packed names hung the PS2 game loading into the main menu)."""
+        data = D.create(files, magic='DAVE' if like is not None and bytes(like[:4]) == b'DAVE' else 'Dave')
         with open(out, 'wb') as f:
             f.write(data)
         PB.game_layout(out, table, order)
@@ -1617,7 +1619,7 @@ class DataEditor:
             if added:
                 order = PB.new_archive_order(p, content, _DiscHeads(base, p, self.s.vanilla_path, index), _Dats(p, index),
                                              index['archives'])
-            data = self.build_archive(content, out, table, order)
+            data = self.build_archive(content, out, table, order, like=base[:4])
             content = by_name = None   # 300 MB, not kept to the next archive
             with open(out + '.key', 'w') as f:
                 f.write(key)
@@ -1805,7 +1807,7 @@ class DataEditor:
                 del files[target]
         head = base[:0x800 + sum(struct.unpack_from('<2I', base, 8))]
         out = os.path.join(self.cache, 'rebuilt_' + _key(p))
-        data = self.build_archive(files, out, PB.file_table(head), None)
+        data = self.build_archive(files, out, PB.file_table(head), None, like=head[:4])
         files = None
         g = self.s.game
         if g is None:  # the Studio has handed the disc over (Play): take it as a build does
@@ -2278,7 +2280,8 @@ class DataEditor:
         arc = D.Dave(_Bytes(data), 'archive')
         keep = {e.name: arc.read(e) for e in arc if e.name not in names}
         tmp = os.path.join(self.cache, 'strip.dat')
-        out = self.build_archive(keep, tmp, PB.file_table(data[:0x800 + sum(struct.unpack_from('<2I', data, 8))]), None)
+        out = self.build_archive(keep, tmp, PB.file_table(data[:0x800 + sum(struct.unpack_from('<2I', data, 8))]), None,
+                                 like=data[:4])
         os.remove(tmp)
         return out
 

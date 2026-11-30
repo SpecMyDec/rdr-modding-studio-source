@@ -269,11 +269,23 @@ def create(files, magic="Dave", align_exts=True):
     DMA rule that produced them is a property of the engine, not of any one
     archive.
     """
-    if magic != "Dave":
-        raise ValueError("only the packed-name 'Dave' variant can be built; "
-                         "DAVE needs an ASCII name encoder (C-002)")
+    if magic not in ("Dave", "DAVE"):
+        raise ValueError("an archive is 'Dave' (packed names) or 'DAVE' (plain names)")
     if not files:
         raise ValueError("an archive with no entries has no valid TOC")
+    if magic == "DAVE":
+        # PLAIN names (2026-11-30): banks.dat and streams.dat ship as DAVE -- 'DAVE', count, info size, name size;
+        # the TOC sorted by lower-case name; the names zero-terminated ASCII. The game's sound side reads banks.dat
+        # by itself: rebuilt with packed names it never found its banks and the game hung loading into the menu.
+        names = sorted(files, key=lambda nm: nm.lower())
+        # the name block in extension, then name order, as banks.dat's (all its .bd names, then its .hd)
+        where = {}
+        name_block = bytearray()
+        for nm in sorted(files, key=lambda nm: (nm.rsplit(".", 1)[-1].lower() if "." in nm else "", nm.lower())):
+            where[nm] = len(name_block)
+            name_block += nm.encode("ascii") + b"\x00"
+        name_offsets = [where[nm] for nm in names]
+        return _emit(files, names, name_block, name_offsets, magic, align_exts)
 
     # Sorted under the ENGINE's collation, not Python's.
     def key(nm):
@@ -300,6 +312,11 @@ def create(files, magic="Dave", align_exts=True):
         name_block += enc
         prev = nm.lower()
 
+    return _emit(files, names, name_block, name_offsets, magic, align_exts)
+
+
+def _emit(files, names, name_block, name_offsets, magic, align_exts):
+    """The archive's bytes from its sorted names and name block (either variant)."""
     info_size = _align(len(names) * 16, SECTOR)
     name_size = _align(len(name_block), SECTOR)
     data_start = SECTOR + info_size + name_size
