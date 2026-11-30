@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.4.1 -- 2026-11-30
 
 ### Level editor
 - **Collision as .obj**: export a level's collision by itself (one object per collision node, in game space, lined up with the whole-level .obj export) and import an .obj back as the level's collision -- replacing it, or added to it. An exported file keeps each node's flags (bullet-only walls, single-flag nodes) and the collision file it lives in, so editing the shapes in Blender changes nothing else; any other .obj comes in as solid collision. Warns when the PS2 may not have room. Checked: perfnew exported, edited and imported back.
