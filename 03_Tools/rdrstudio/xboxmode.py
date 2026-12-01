@@ -36,7 +36,10 @@ import time
 
 OUT_NAME = 'RDR Modding Studio'           # the Studio's folder in the recomp's mods folder
 XBOX_FILES = ('.xrsc', '.xrnt', '.xznes', '.xtex', '.xmod', '.xck', '.xfilm', '.xhud', '.xlsh', '.xshadows', '.xmmb',
-              '.xflares', '.xrain', '.xalpha', '.xbd', '.xhd')
+              '.xflares', '.xrain', '.xalpha', '.xbd', '.xhd', '.xstm')
+# .xstm: a stream (voice / music) replaced with Game: Xbox picked, kept as mods/streams.dat/<name>.xstm -- the PS2 build
+# leaves it out; the Xbox build writes it into its slot in stream0..4.dat (_patch_streams), as the PS2 one is written
+# into STREAMS.DAT (2026-11-30)
 
 
 def default_exe():
@@ -534,6 +537,20 @@ class Xbox:
         # the Studio's other editors write the working disc itself: its files that differ from the stock disc are
         # the mod too (where the mods folder has no file of theirs -- that is the Data Editor's, built onto it)
         disc_rows = self._disc_edits(targeted, master, loose, log)
+        # the streams (voices, music): not rebuilt as an archive -- the Xbox's are 2 GB over stream0..4.dat -- but each
+        # written into its slot there (_patch_streams). A stream replaced on the PS2 (the working disc's STREAMS.DAT
+        # or the mods folder's streams.dat/) goes to the Xbox too: the format is the same; the Xbox's own (.xstm) wins
+        streams = {}
+        for arch, inner, data in [r for r in disc_rows if r[0].lower() == 'streams.dat']:
+            streams[inner.rsplit('/', 1)[-1].lower()] = data
+        disc_rows = [r for r in disc_rows if r[0].lower() != 'streams.dat']
+        for c in [c for c in convert if c[0].lower() == 'streams.dat']:
+            streams[c[1].rsplit('/', 1)[-1].lower()] = open(c[2], 'rb').read()
+        convert = [c for c in convert if c[0].lower() != 'streams.dat']
+        for a in [a for a in out if a.lower() == 'streams.dat']:
+            for inner, b in out.pop(a).items():
+                n = inner.rsplit('/', 1)[-1].lower()
+                streams[n[:-5] + '.stm' if n.endswith('.xstm') else n] = b
         log('%d Xbox file(s) of the mod as they are; %d file(s) to convert for the Xbox (%d of them edited on the '
             'working disc)' % (kept_x, len(convert) + len(disc_rows), len(disc_rows)))
         # each file made the Xbox's, in this order:
@@ -697,6 +714,10 @@ class Xbox:
             except Exception as ex:                             # noqa: BLE001
                 log('  %s: AI rooms not checked against its view data (%s)' % (arch, ex))
         built = self._write_assets(per, tgt, st, log)
+        try:
+            self._patch_streams(streams, st, log)
+        except Exception as ex:                                 # noqa: BLE001
+            log('  The streams could not be written into the Xbox game files: %s' % ex)
         # the mods folder keeps only the Script Hooks switches and files no archive has (the game's files are in
         # assets now: an old loose copy there would hide them)
         dest = self.out_dir(st['exe'])
@@ -852,7 +873,21 @@ class Xbox:
             lvl_b = next((v for k, v in files.items() if k.lower() == stem + '.lvl'), b'')
             listed = {ln.strip().lower() for ln in lvl_b.decode('latin-1').splitlines() if ln.strip()}
             added = 0
+            # a level with a sound set of its own (the Music tab gives a New .dat level one: studio._own_sound_set) does
+            # not get the base map's: its lists and Xbox bank would load beside its own (two banks in sound memory)
+            def _begin(blob):
+                m_ = re.search(rb'SndBegin\s*,\s*(\d+)', blob or b'')
+                return int(m_.group(1)) if m_ else None
+            mine_b = _begin(next((v for k, v in files.items() if k.lower() == 'snd_cfg_%s.csv' % stem), None))
+            base_cfg = by_low.get('snd_cfg_%s.csv' % bstem)
+            base_b = _begin(PB.read_entry(data, base_cfg)[1]) if base_cfg else None
+            skip_snd = set()
+            if mine_b is not None and base_b is not None and mine_b != base_b:
+                skip_snd = {'snd_%d.csv' % base_b, 'snd_%d.csv' % (base_b + 98), 'snd_%d.csv' % (base_b + 99),
+                            'snd_%d.xbd' % base_b, 'snd_%d.xhd' % base_b}
             for low in sorted(take):
+                if low in skip_snd:
+                    continue
                 own = bool(pat.search(low))
                 if own and low.startswith(bstem) and (low == bstem + '.xrsc' or
                                                       low.endswith(('.znes', '.xznes', '.bnds'))):
@@ -900,6 +935,95 @@ class Xbox:
 
     def _assets_record(self):
         return os.path.join(self.de.cache, 'xbox_assets_built.json')
+
+    def _patch_streams(self, streams, st, log):
+        """The mod's streams ({name.stm: bytes}) written into their slots in the Xbox game files' stream0..4.dat
+        (in place, as the PS2's STREAMS.DAT is written: a stream longer than its slot is left out, said so). One the
+        last build wrote and this one does not gets the unedited one back (the reference copy, else the backup)."""
+        import hashlib
+        from .dave import Dave, FileBacking, SlotOverflow
+        rec_path = os.path.join(self.de.cache, 'xbox_streams_built.json')
+        try:
+            rec = json.load(open(rec_path, encoding='utf-8'))
+        except (OSError, ValueError):
+            rec = {}
+        if not streams and not rec:
+            return
+
+        def parts(root):
+            out = {}
+            if root and os.path.isdir(root):
+                for f in os.listdir(root):
+                    m = re.fullmatch(r'stream(\d+)\.dat', f.lower())
+                    if m and os.path.isfile(os.path.join(root, f)):
+                        out['stream%s.dat' % m.group(1)] = os.path.join(root, f)
+            return out
+        here = parts(st['assets'])
+        if not here:
+            log('  The Xbox game files have no stream0..4.dat: %d stream(s) of the mod not written' % len(streams))
+            return
+        daves = {k: Dave(FileBacking(p, writable=True), label=k) for k, p in sorted(here.items())}
+        where = {}
+        for k, d in daves.items():
+            for e in d:
+                where.setdefault(e.name.lower(), k)
+        unedited = [parts(st.get('reference')), parts(st['backup'] if st.get('backup_exists') else '')]
+        new_rec, wrote, same, back, left = {}, [], 0, [], []
+        try:
+            for name, data in sorted(streams.items()):
+                k = where.get(name)
+                if k is None:
+                    left.append('%s (the Xbox game has no stream of that name)' % name)
+                    continue
+                d = daves[k]
+                sig = hashlib.sha1(data).hexdigest()
+                if rec.get(name, {}).get('sig') == sig and d.read(name) == data:
+                    new_rec[name] = rec[name]
+                    same += 1
+                    continue
+                try:
+                    d.patch(name, data, keep_raw=True, flush=False)
+                except SlotOverflow as ex:
+                    left.append('%s (%s)' % (name, ex))
+                    continue
+                new_rec[name] = {'sig': sig, 'file': k}
+                wrote.append(name)
+            for name, old in rec.items():                      # written before, not now: the unedited one back
+                if name in new_rec:
+                    continue
+                k = old.get('file') or where.get(name)
+                orig = None
+                for u in unedited:
+                    if k in u:
+                        ud = Dave(FileBacking(u[k]), label=k)
+                        try:
+                            orig = ud.read(name)
+                        except Exception:                       # noqa: BLE001
+                            orig = None
+                        finally:
+                            ud.backing.close()
+                        if orig is not None:
+                            break
+                if orig is None or k not in daves:
+                    log('  %s: the unedited stream could not be found to put back' % name)
+                    new_rec[name] = old
+                    continue
+                daves[k].patch(name, orig, keep_raw=True, flush=False)
+                back.append(name)
+        finally:
+            for d in daves.values():
+                try:
+                    d.backing.flush()
+                    d.backing.close()
+                except Exception:                               # noqa: BLE001
+                    pass
+            with open(rec_path, 'w', encoding='utf-8') as f:
+                json.dump(new_rec, f, indent=1)
+        if wrote or back or left:
+            log('Streams: %d written into the Xbox game\'s stream files%s%s%s' % (
+                len(wrote), ', %d unchanged' % same if same else '',
+                ', %d put back as unedited' % len(back) if back else '',
+                '; left out: ' + '; '.join(left[:6]) if left else ''))
 
     def _write_assets(self, per, tgt, st, log):
         """The Xbox game's archives with the mod's files in them, written into the recomp's assets folder: each built

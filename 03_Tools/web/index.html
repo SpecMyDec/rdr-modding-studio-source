@@ -1102,6 +1102,8 @@ try {
               title="This level's lighting, fog and weather">Lighting</button>
       <button data-tab="textures" data-ws="LEVEL"
               title="The pictures painted on this level's surfaces">Textures</button>
+      <button data-tab="music" data-ws="LEVEL"
+              title="The songs this level plays">Music</button>
     </span>
     <!-- Its own top-level tab (11/5, the developer could not find it inside Media). -->
     <span class="ws" data-ws="ANIMATION">
@@ -1761,6 +1763,20 @@ try {
         <h2>Used by</h2>
         <div class="scroll" id="texUsers">
           <div class="empty" style="font-size:12px">Click a texture</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- The level's songs (snd_<SndBegin+99>.csv, the level's own copy): a music stream per cue. -->
+    <section class="tab" id="tab-music">
+      <div style="flex:1; display:flex; flex-direction:column; min-width:0">
+        <div class="bar">
+          <select id="musLevel" style="width:260px"></select>
+          <span id="lvlMusicNote" class="muted"></span>
+        </div>
+        <div class="scroll pad" id="lvlMusicRow">
+          <div id="lvlMusicList" style="max-width:720px"></div>
+          <button id="lvlMusicSave" style="margin-top:6px" title="Changes this level's own copy of its music list only: other levels that share it keep their songs">Save music</button>
         </div>
       </div>
     </section>

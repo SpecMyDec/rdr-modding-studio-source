@@ -12,6 +12,9 @@
 
 export async function openStmCreator(ctx) {
   const { post, toast, el, onSaved } = ctx;
+  // replace mode (a stream's "replace", 2026-11-30): ctx.replace = the stream's row {name, rate, channels, looping};
+  // saving puts it in that stream's place (route stream_import with the made .stm)
+  const R = ctx.replace || null;
   const back = el('div');
   back.style.cssText = 'position:fixed;inset:0;z-index:140;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center';
   const box = el('div');
@@ -22,7 +25,7 @@ export async function openStmCreator(ctx) {
   // ---- the bar
   const bar = el('div');
   bar.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--line)';
-  const title = el('b', null, 'Create a stream (.stm)');
+  const title = el('b', null, R ? 'Replace ' + R.name : 'Create a stream (.stm)');
   const openB = el('button', '', 'Open audio…');
   openB.title = '.wav, .mp3, .flac, .ogg, or a .stm to edit its loop';
   const gameB = el('button', '', 'Open a game stream…');
@@ -35,7 +38,16 @@ export async function openStmCreator(ctx) {
   const loopLab = el('label'); loopLab.style.cssText = 'display:flex;gap:4px;align-items:center';
   loopLab.append(loopCb, el('span', null, 'Loop'));
   const info = el('span', 'muted'); info.style.fontSize = '11px';
-  bar.append(title, openB, gameB, rateSel, chSel, loopLab, info);
+  // volume (the added audio was much quieter than the game's: 2026-11-30): previewed and put into the stream
+  const volLab = el('label'); volLab.style.cssText = 'display:flex;gap:4px;align-items:center';
+  const vol = el('input'); vol.type = 'range'; vol.min = '-24'; vol.max = '24'; vol.step = '0.5'; vol.value = '0';
+  vol.style.width = '110px';
+  const volTxt = el('span', 'muted'); volTxt.style.cssText = 'font-size:11px;min-width:52px';
+  const normB = el('button', '', 'Normalize');
+  normB.title = 'Louder (or quieter) until the loudest point is just under full scale (-1 dB)';
+  volLab.append(el('span', null, 'Volume'), vol, volTxt);
+  bar.append(title, openB, gameB, rateSel, chSel, loopLab, volLab, normB, info);
+  const gainOf = () => Math.pow(10, (+vol.value) / 20);
 
   // ---- the waveform
   const wrap = el('div');
@@ -53,7 +65,7 @@ export async function openStmCreator(ctx) {
   foot.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 12px;border-top:1px solid var(--line)';
   const nameIn = el('input'); nameIn.placeholder = 'stream name (letters, digits, _)'; nameIn.style.width = '260px';
   nameIn.title = 'The name the game asks for. A name the disc has already replaces that stream (e.g. RailroadedA_Music_CD7T4); a new name plays only where something asks for it.';
-  const saveB = el('button', 'primary', 'Save to streams.dat');
+  const saveB = el('button', 'primary', R ? 'Replace the stream' : 'Save to streams.dat');
   saveB.title = 'Into streams.dat\'s Data Editor folder: the next Build puts it on the disc';
   const dlB = el('button', '', 'Download .stm');
   const status = el('span', 'muted'); status.style.cssText = 'font-size:11px;flex:1';
@@ -71,7 +83,7 @@ export async function openStmCreator(ctx) {
   let ph = 0;                   // playhead, samples
   let v0 = 0, spp = 1;          // view: first sample, samples per pixel
   let peaks = null;             // [mins, maxs] per block of 64
-  let audio = null, srcNode = null, playing = false, t0 = 0, off0 = 0, raf = 0;
+  let audio = null, srcNode = null, gainNode = null, playing = false, t0 = 0, off0 = 0, raf = 0;
   const unit = () => 128 * Math.max(1, Math.floor(rate / 24000));
   const snap = (v) => Math.max(0, Math.round(v / unit()) * unit());
   const fmt = (s) => { const t = s / rate; const m = Math.floor(t / 60); return `${m}:${(t - m * 60).toFixed(3).padStart(6, '0')}`; };
@@ -131,7 +143,7 @@ export async function openStmCreator(ctx) {
       const a = Math.max(0, x(ls)), b = Math.min(W, x(le));
       if (b > a) g.fillRect(a, 0, b - a, H);
     }
-    const mid = H / 2, amp = H * 0.46;
+    const mid = H / 2, amp = H * 0.46 * gainOf();
     for (let px = 0; px < W; px++) {
       const s0 = v0 + px * pxS, s1 = s0 + pxS;
       if (s1 < 0 || s0 >= n) continue;
@@ -146,7 +158,7 @@ export async function openStmCreator(ctx) {
       if (hi < lo) continue;
       const inLoop = loopOn && s0 >= ls && s0 < le;
       g.fillStyle = inLoop ? '#9ed69e' : '#e6e6e6';
-      const y0 = mid - hi * amp, y1 = mid - lo * amp;
+      const y0 = Math.max(0, mid - hi * amp), y1 = Math.min(H, mid - lo * amp);
       g.fillRect(px, y0, 1, Math.max(1, y1 - y0));
     }
     const line = (s, col, w) => { const xx = x(s); if (xx < -2 || xx > W + 2) return; g.fillStyle = col; g.fillRect(xx - w / 2, 0, w, H); };
@@ -165,11 +177,16 @@ export async function openStmCreator(ctx) {
       t('The stream', `ends at the loop end (${fmt(le)}) and restarts at ${fmt(ls)}`);
     }
     info.textContent = `${rate} Hz · ${data.length === 2 ? 'stereo' : 'mono'} source · loop points on ${unit()}-sample steps`;
+    volTxt.textContent = (+vol.value > 0 ? '+' : '') + (+vol.value).toFixed(1) + ' dB';
   }
 
   // ---- playing (Web Audio; loops exactly as the game will, since the points are on its grid)
   function stop() {
-    if (srcNode) { try { srcNode.stop(); } catch (e) { /* done */ } srcNode.disconnect(); srcNode = null; }
+    if (srcNode) {
+      srcNode.onended = null;            // its "ended" comes later -- it must not stop the next one (2026-11-30)
+      try { srcNode.stop(); } catch (e) { /* done */ }
+      srcNode.disconnect(); srcNode = null;
+    }
     playing = false;
   }
   function play() {
@@ -179,10 +196,15 @@ export async function openStmCreator(ctx) {
     srcNode = audio.createBufferSource();
     srcNode.buffer = buf;
     if (loopCb.checked && le > ls) { srcNode.loop = true; srcNode.loopStart = ls / rate; srcNode.loopEnd = le / rate; if (ph >= le) ph = ls; }
-    srcNode.connect(audio.destination);
+    gainNode = gainNode || audio.createGain();
+    gainNode.gain.value = gainOf();
+    gainNode.connect(audio.destination);
+    srcNode.connect(gainNode);
+    if (audio.state === 'suspended') audio.resume();
     off0 = ph / rate; t0 = audio.currentTime;
     srcNode.start(0, off0);
-    srcNode.onended = () => { if (srcNode) { playing = false; } };
+    const node = srcNode;
+    node.onended = () => { if (srcNode === node) { srcNode = null; playing = false; } };
     playing = true;
     tick();
   }
@@ -217,7 +239,7 @@ export async function openStmCreator(ctx) {
       drag = { loop: which };
       return;
     }
-    if (e.button === 0) { ph = Math.floor(sampleAt(e)); if (playing) play(); else draw(); drag = { head: true }; }
+    if (e.button === 0) { ph = Math.floor(sampleAt(e)); drag = { head: true, was: playing }; if (playing) stop(); draw(); }
   });
   function setLoop(which, s) {
     const lim = Math.floor(n / unit()) * unit();
@@ -231,7 +253,7 @@ export async function openStmCreator(ctx) {
     else if (drag.loop) setLoop(drag.loop, sampleAt(e));
     else if (drag.head) { ph = Math.floor(sampleAt(e)); draw(); }
   });
-  window.addEventListener('mouseup', () => { if (drag && drag.head && playing) play(); drag = null; });
+  window.addEventListener('mouseup', () => { if (drag && drag.head && drag.was) play(); drag = null; });
   cv.addEventListener('wheel', (e) => {
     if (!n) return;
     e.preventDefault();
@@ -251,6 +273,15 @@ export async function openStmCreator(ctx) {
   document.addEventListener('keydown', onKey);
   new ResizeObserver(() => draw()).observe(wrap);
   loopCb.onchange = () => { if (playing) play(); else draw(); };
+  vol.oninput = () => { if (gainNode) gainNode.gain.value = gainOf(); draw(); };
+  normB.onclick = () => {
+    if (!n) return;
+    let pk = 0;
+    for (const ch of data) for (let i = 0; i < n; i++) { const v = Math.abs(ch[i]); if (v > pk) pk = v; }
+    if (!pk) return;
+    vol.value = String(Math.max(-24, Math.min(24, Math.round(2 * 20 * Math.log10(0.891 / pk)) / 2)));
+    vol.oninput();
+  };
   rateSel.onchange = async () => { const was = playing; stop(); await decodeAt(+rateSel.value); if (was) play(); };
 
   // ---- opening
@@ -304,10 +335,11 @@ export async function openStmCreator(ctx) {
     if (!/^[A-Za-z0-9_]+(\.stm)?$/.test(name)) { nameIn.focus(); return toast('Name it with letters, digits and _', 'bad'); }
     const nch = +chSel.value === 1 || data.length < 2 ? 1 : 2;
     const chans = [];
+    const gain = gainOf();
     for (let c = 0; c < nch; c++) {
       const out = new Int16Array(n);
       for (let i = 0; i < n; i++) {
-        const v = nch === 1 && data.length > 1 ? (data[0][i] + data[1][i]) / 2 : data[c][i];
+        const v = (nch === 1 && data.length > 1 ? (data[0][i] + data[1][i]) / 2 : data[c][i]) * gain;
         out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
       }
       chans.push(b64of(new Uint8Array(out.buffer)));
@@ -315,7 +347,27 @@ export async function openStmCreator(ctx) {
     status.textContent = 'Encoding…';
     saveB.disabled = dlB.disabled = true;
     try {
-      const r = await post('de_x_stm_make', { name, rate, chans, loop: loopCb.checked ? { start: ls, end: le } : null, save });
+      const r = await post('de_x_stm_make', { name, rate, chans, loop: loopCb.checked ? { start: ls, end: le } : null, save: save && !R });
+      if (r.ok === false) throw new Error(r.error_text || 'refused');
+      if (save && R) {
+        const body = { archive: 'STREAMS.DAT', name: R.name, stm_b64: r.stm_b64 };
+        const dry = await post('stream_import', { ...body, dry: true });
+        const pl = dry.plan || {};
+        if (dry.ok === false) throw new Error((dry.problem && (dry.problem.message + ' ' + dry.problem.fix)) || 'it does not fit');
+        const xbox = !!(window.rdrPlatform && window.rdrPlatform() === 'xbox');
+        const games = !xbox ? 'the PS2 game' : pl.games === 'both' ? 'the Xbox game and the PS2 game'
+          : 'the Xbox game' + (pl.ps2_slot == null ? ' (the PS2 has no stream of that name)' : ' (no room for it in the PS2\'s)');
+        if (!confirm(`Replace ${R.name}?\n\n${r.seconds} s, ${r.rate} Hz ${r.channels === 2 ? 'stereo' : 'mono'}${r.loop ? `, loops ${r.loop.start_s}s → ${r.loop.end_s}s` : ''}: `
+          + `${Math.round(pl.bytes_after / 1024)} KB of its ${Math.round(pl.slot / 1024)} KB place.\nFor ${games}.`
+          + (xbox ? ' The next Sync to Xbox puts it in.' : '') + '\n\nCtrl+Z undoes it.')) { status.textContent = ''; saveB.disabled = dlB.disabled = false; return; }
+        const w = await post('stream_import', body);
+        if (w.ok === false) throw new Error((w.problem && w.problem.message) || 'not written');
+        status.textContent = `${R.name} replaced for ${games}. Ctrl+Z undoes it.`;
+        toast(`${R.name} replaced (${r.seconds} s, ${r.rate} Hz) for ${games}. Ctrl+Z undoes it.`, 'good');
+        if (onSaved) onSaved();
+        saveB.disabled = dlB.disabled = false;
+        return;
+      }
       if (r.ok === false) throw new Error(r.error_text || 'refused');
       const lp = r.loop ? ` · loops ${r.loop.start_s}s → ${r.loop.end_s}s (the stream ends there)` : ' · no loop';
       if (save) {
@@ -333,5 +385,17 @@ export async function openStmCreator(ctx) {
   }
   saveB.onclick = () => make(true);
   dlB.onclick = () => make(false);
+  if (R) {
+    if ([48000, 24000, 12000].includes(R.rate)) rateSel.value = String(R.rate);
+    chSel.value = R.channels === 2 ? '2' : '1';
+    loopCb.checked = !!R.looping;
+    nameIn.value = R.name.replace(/\.stm$/i, '');
+    nameIn.disabled = true;
+    gameB.style.display = 'none';
+    status.textContent = 'Open the audio to put in its place (Open audio…). Set the loop and the volume, then Replace the stream. '
+      + 'Lower the rate if it does not fit.';
+    if (ctx.file) await openBytes(await ctx.file.arrayBuffer(), ctx.file.name, /\.stm$/i.test(ctx.file.name));
+    else openB.click();
+  }
   draw();
 }

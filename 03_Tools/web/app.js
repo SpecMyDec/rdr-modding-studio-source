@@ -6374,18 +6374,33 @@ function renderCollCreator() {
   box.append(agb);
 
   // the level's collision by itself as an .obj, out and back in (routes coll_obj_export / coll_obj_import,
-  // collcreate.export_obj / import_obj): one object per collision node, in game space, its flags kept (2026-11-30)
+  // collcreate.export_obj / import_obj): one object per collision node, its flags kept (2026-11-30). Laid out as the
+  // Blender add-on's level by default (a game-space file came into the user's add-on project turned half round)
   const ob = el('div', null, 'Collision as .obj');
   ob.style.cssText = 'font-size:11px;color:var(--gold);margin-top:6px';
   box.append(ob);
+  const spr = row();
+  const spSel = el('select');
+  spSel.append(new Option('Lined up with the Blender add-on’s level', 'blender'),
+               new Option('Game space (the Studio’s level .obj export)', 'game'));
+  spSel.value = s.objSpace || 'blender';
+  spSel.onchange = () => { s.objSpace = spSel.value; };
+  spSel.style.cssText = 'flex:1;min-width:0;font-size:11px';
+  spSel.title = 'Where the exported collision sits. Blender add-on: File > Import > Wavefront (.obj) with its default axes puts '
+    + 'it right on the level the add-on imported. Game space: on the Studio’s own whole-level .obj export. An import reads '
+    + 'the layout the file says, or (a file saved from Blender) the one that lines up with the level’s collision.';
+  spr.append(spSel);
+  box.append(spr);
   const obr = row();
   obr.append(btn('Export collision .obj', async () => {
     const stem = (level.archive || 'level').split('/').pop().replace(/\.dat$/i, '').toLowerCase();
+    const sp = s.objSpace || 'blender';
     const q = `archive=${encodeURIComponent(level.archive)}` + (level.manifest ? `&manifest=${encodeURIComponent(level.manifest)}` : '')
-      + (level.area ? `&area=${encodeURIComponent(level.area)}` : '');
+      + (level.area ? `&area=${encodeURIComponent(level.area)}` : '') + `&space=${sp}`;
     if (await saveFile('/api/coll_obj_export?' + q, `lvl_${stem}_collision.obj`))
-      toast(`Saved lvl_${stem}_collision.obj: this level's collision by itself, one object per collision node (game space, as the level .obj export).`, 'good');
-  }, 'This level’s collision only, as an .obj: one object per collision node, lined up with the whole-level .obj export'),
+      toast(`Saved lvl_${stem}_collision.obj: this level's collision by itself, one object per collision node (`
+        + (sp === 'blender' ? 'lined up with the Blender add-on’s level' : 'game space, as the level .obj export') + ').', 'good');
+  }, 'This level’s collision only, as an .obj: one object per collision node, laid out as the setting above'),
   btn('Import collision .obj…', () => {
     const inp = el('input'); inp.type = 'file'; inp.accept = '.obj';
     inp.onchange = async () => {
@@ -6398,14 +6413,23 @@ function renderCollCreator() {
         const dry = await post('coll_obj_import', { ...body, dry: true });
         if (dry.ok === false) throw new Error(dry.error_text);
         if (!confirm(`Collision from ${f.name}?\n\n${dry.objects} object(s) → collision node(s), ${dry.triangles} triangles`
-          + (dry.flags ? ` (${dry.flags} with their flags from the export)` : '') + '.'
+          + (dry.flags ? ` (${dry.flags} with their flags from the export)` : '')
+          + (dry.flags_by_name ? ` (${dry.flags_by_name} take the flags of the level’s node of their name)` : '') + '.'
+          + `\nRead as ${dry.space === 'game' ? 'game space' : 'the Blender add-on’s layout'}: ${dry.space_why}.`
           + (body.replace ? '\nThe level’s own collision is taken out first.' : '\nAdded to the level’s collision.')
           + (dry.over_ps2 ? `\n\n⚠ More than ${dry.ps2_budget} triangles: the PS2 may not load the level (the Xbox has room).` : '')
           + '\n\nCtrl+Z undoes it.')) return;
+        // new floor faces looking down (turned over in Blender): walked on, the player slides or falls through
+        if (dry.down_new)
+          body.turn_up = confirm(`${dry.down_new} new floor face(s) in ${f.name} face DOWN.\n\nThe game stands on a face only `
+            + 'from its front: walking on these, the player slides or falls (their normals are flipped in Blender).\n\n'
+            + 'OK: make them face both ways -- up too -- so they stand from either side (recommended).\n'
+            + 'Cancel: keep them as they are (a ceiling you made on purpose).');
         const r = await post('coll_obj_import', body);
         if (r.ok === false) throw new Error(r.error_text);
         s.lastWhere = r.where;
-        toast(`Collision from ${f.name}: ${r.nodes} node(s), ${r.triangles} triangles` + (r.removed ? `, ${r.removed} old taken out` : '') + '. Ctrl+Z undoes it.', 'good');
+        toast(`Collision from ${f.name}: ${r.nodes} node(s), ${r.triangles} triangles` + (r.removed ? `, ${r.removed} old taken out` : '')
+          + (r.turned_up ? `, ${r.turned_up} downward floor face(s) made two-sided` : '') + '. Ctrl+Z undoes it.', 'good');
         if (worldMode === 'off') setWorldMode('solid');
         await reloadLevel(true, true);
         refreshHistory();
@@ -12005,6 +12029,125 @@ if ($('#lvlNameSave')) $('#lvlNameSave').onclick = async () => {
   } catch (e) { toast('Could not save the name: ' + e.message, 'bad'); }
 };
 
+// The level's songs (rdrstudio/studio.py _level_music): each music cue of the level's own music list with a music
+// stream picked for it, ▶ to hear it, and its volume. A Showdown map shows its Showdown cues (codes 50 / 51).
+var musicAudio = null;      // var: showTab can run before this line
+function stopLevelMusic() {
+  if (musicAudio) { musicAudio.pause(); musicAudio = null; }
+  document.querySelectorAll('#lvlMusicList .mplay').forEach((b) => { b.textContent = '▶'; });
+}
+// The Music tab (Level > Music): its own level picker, on the open level when the tab is shown.
+function musicArea(arc) { return level && level.archive === arc ? level.area : null; }
+async function refreshLevelMusic() {
+  const row = $('#lvlMusicRow');
+  if (!row) return;
+  stopLevelMusic();
+  const arc = $('#musLevel')?.value || level?.archive || '';
+  const list = $('#lvlMusicList');
+  list.innerHTML = '';
+  $('#lvlMusicNote').textContent = arc ? 'Reading its music…' : 'Pick a level.';
+  $('#lvlMusicSave').style.display = 'none';
+  if (!arc) return;
+  let r;
+  try {
+    const ar = musicArea(arc);
+    r = await api('level_music?archive=' + encodeURIComponent(arc) + (ar ? '&area=' + encodeURIComponent(ar) : ''));
+  } catch (e) { $('#lvlMusicNote').textContent = 'Could not read its music: ' + e.message; return; }
+  if (($('#musLevel')?.value || level?.archive || '') !== arc) return;
+  if (r.error || !r.rows?.length) {
+    $('#lvlMusicNote').textContent = r.note || r.error || 'This level has no music list.';
+    return;
+  }
+  $('#lvlMusicSave').style.display = '';
+  let rows = r.rows;
+  if (r.showdown && rows.some((x) => x.code >= 50)) rows = rows.filter((x) => x.code >= 50);
+  // every row: a cue listed more than once is a random pick among them (Coliseum's Showdown song is one of three),
+  // so each of its songs is shown and changed by itself (2026-11-30: showing only the first listed the wrong song)
+  const per = {};
+  for (const x of rows) per[x.code] = (per[x.code] || 0) + 1;
+  const nth = {};
+  const music = r.music || [];
+  for (const x of rows) {
+    const box = el('div');
+    box.style.cssText = 'margin-bottom:5px';
+    const name = (r.front ? 'Main menu song' + (x.platform ? ` (${x.platform === 'XBOX' ? 'Xbox' : x.platform})` : '')
+      : x.comment || ({ 50: 'Showdown song', 51: 'Showdown song end' }[x.code]) || ('cue ' + x.code));
+    nth[x.code] = (nth[x.code] || 0) + 1;
+    const lab = el('div', 'dim', per[x.code] > 1
+      ? `${name} -- ${nth[x.code]} of ${per[x.code]} (the game picks one of them at random)` : name);
+    lab.style.fontSize = '11px';
+    const line = el('div');
+    line.style.cssText = 'display:flex;gap:3px;align-items:center';
+    const sel = el('select');
+    sel.style.cssText = 'flex:1;min-width:0';
+    sel.dataset.code = x.code;
+    sel.dataset.line = x.line;
+    const cur = x.stream.toLowerCase() + '.stm';
+    const names = music.map((m) => m.name);
+    if (!names.includes(cur)) names.unshift(cur);
+    for (const n of names) {
+      const m = music.find((q) => q.name === n);
+      const o = el('option', '', n.replace(/\.stm$/, '') + (m?.seconds ? `  (${Math.round(m.seconds)} s${m.looping ? ', loops' : ''})` : ''));
+      o.value = n;
+      if (m?.caption) o.title = m.caption;
+      sel.append(o);
+    }
+    sel.value = cur;
+    sel.dataset.was = cur;
+    const play = el('button', 'mplay', '▶');
+    play.title = 'Hear the picked stream';
+    play.style.cssText = 'padding:2px 7px';
+    play.onclick = () => {
+      const playing = musicAudio && musicAudio._btn === play;
+      stopLevelMusic();
+      if (playing) return;
+      musicAudio = new Audio('/api/streams_wav?name=' + encodeURIComponent(sel.value) + '&t=' + Date.now());
+      musicAudio._btn = play;
+      musicAudio.onended = () => stopLevelMusic();
+      musicAudio.play().catch((e) => { toast('Could not play it: ' + e.message, 'bad'); stopLevelMusic(); });
+      play.textContent = '■';
+    };
+    const vol = el('input');
+    vol.type = 'number'; vol.min = 0; vol.max = 127; vol.value = x.vol || '';
+    vol.title = 'Volume (0-127; the game\'s songs use 50, their ends 60)';
+    vol.style.cssText = 'width:46px';
+    vol.dataset.code = x.code;
+    vol.dataset.line = x.line;
+    vol.dataset.was = x.vol || '';
+    sel.onchange = () => stopLevelMusic();
+    line.append(sel, play, vol);
+    box.append(lab, line);
+    list.append(box);
+  }
+  $('#lvlMusicNote').textContent = r.front
+    ? 'snd_99.csv: the main menu plays one of these at random (its PS2 rows on the PS2, its Xbox rows on the Xbox).'
+    : r.reads === 'level' ? `${r.file}, this level's own (sound setup ${r.begin}).`
+      : r.own ? `${r.file} (sound setup ${r.begin}) is SWAT.DAT's, shared with the levels it came from: saving gives this level a sound set of its own, so only its songs change.`
+        : `${r.file} (sound setup ${r.begin}) is SWAT.DAT's: every level of sound setup ${r.begin} plays these songs.`;
+  $('#lvlMusicSave').style.display = '';
+}
+if ($('#lvlMusicSave')) $('#lvlMusicSave').onclick = async () => {
+  const arc = $('#musLevel')?.value || level?.archive;
+  if (!arc) return;
+  const rows = [];
+  for (const sel of document.querySelectorAll('#lvlMusicList select')) {
+    const vol = document.querySelector(`#lvlMusicList input[data-line="${sel.dataset.line}"]`);
+    const ch = { code: Number(sel.dataset.code), line: Number(sel.dataset.line) };
+    if (sel.value !== sel.dataset.was) ch.stream = sel.value;
+    if (vol && vol.value !== vol.dataset.was) ch.vol = vol.value;
+    if (ch.stream || ch.vol) rows.push(ch);
+  }
+  if (!rows.length) { toast('No song changed.', 'warn'); return; }
+  stopLevelMusic();
+  try {
+    const r = await post('level_music_set', { archive: arc, area: musicArea(arc), rows });
+    const said = (r.changed.length ? `Music: ${r.changed.join('; ')}.` : '') + (r.notes?.length ? ' ' + r.notes.join('. ') + '.' : '');
+    toast(said ? said.trim() + ' Sync / Build puts it in the game.' : 'No song changed.', 'good');
+    refreshDiscState();
+    refreshLevelMusic();
+  } catch (e) { toast('Could not save the music: ' + e.message, 'bad'); }
+};
+
 // Sibling areas of the loaded archive, as a switcher.
 function renderAreas() {
   const head = $('#areaHead');
@@ -12659,6 +12802,12 @@ function showTab(name) {
   if (name === 'creatures') loadCreatures();
   if ((name === 'campaign' || name === 'unlocks') && !campaign) loadCampaign();
   if (name === 'assets') loadAssets();
+  if (name !== 'music') stopLevelMusic();
+  if (name === 'music') {
+    const sel = $('#musLevel');
+    if (level && sel && [...sel.options].some((o) => o.value === level.archive)) sel.value = level.archive;
+    refreshLevelMusic();
+  }
   if (name === 'textures') {
     const sel = $('#texLevel');
     if (level && [...sel.options].some((o) => o.value === level.archive)
@@ -13154,7 +13303,8 @@ function ps2BigText(b) {
   return 'Too big for the PS2: its level bundle is ' + (b.estimated ? 'about ' : '') + mb(b.size) + ' MB'
     + (b.estimated ? ' (once made from its Xbox level at the next PS2 build)' : '')
     + '; the largest the PS2 game ships is ' + mb(b.limit) + ' MB. On the PS2 it may show artifacts over the screen, or not load at all. '
-    + (b.choice === 'downscale' ? 'Sync to PS2 makes its textures half size for the PS2 (your files stay full size).'
+    + (b.forced ? 'Over ' + mb(b.heap_limit) + ' MB the PS2 game runs out of memory loading it (an endless loading screen), so Sync to PS2 always makes its textures smaller for the PS2 (your files stay full size).'
+      : b.choice === 'downscale' ? 'Sync to PS2 makes its textures half size for the PS2 (your files stay full size).'
       : b.choice === 'keep' ? 'Kept full size, as you chose (Sync to PS2 asks again when its files change).'
         : 'Sync to PS2 asks whether to make its textures smaller for the PS2.');
 }
@@ -13193,7 +13343,45 @@ function ps2BigDialog(head, lines, note, one) {
   });
 }
 
+// Before a PS2 build: levels whose sound banks no longer fit their sound memory (route sound_memory_check) --
+// such a level does not load (sher70 with every Xbox weapon sound at 32 kHz, 2026-11-30). -> false: not built
+async function askPs2Sound() {
+  let r;
+  try { r = await api('sound_memory_check'); } catch (e) { return true; }
+  const over = (r && r.levels) || [];
+  if (!over.length) return true;
+  const kb = (x) => Math.round(x / 1024) + ' KB';
+  const NL = String.fromCharCode(10);
+  const lines = over.slice(0, 12).map((l) => '- ' + l.level + ': ' + kb(l.over) + ' over  ('
+    + l.banks.filter((b) => b[1]).map((b) => b[0].replace(/\.bd$/, '') + ' ' + (b[1] > 0 ? '+' : '') + kb(b[1])).join(', ') + ')');
+  if (over.length > 12) lines.push('… and ' + (over.length - 12) + ' more');
+  return new Promise((res) => {
+    const back = document.createElement('div');
+    back.style.cssText = 'position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+    const box = document.createElement('div');
+    box.style.cssText = 'width:min(660px,94vw);background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:14px 16px;'
+      + 'box-shadow:0 18px 60px rgba(0,0,0,.6);display:flex;flex-direction:column;gap:8px';
+    const h = document.createElement('div'); h.style.cssText = 'font:var(--t-head);color:var(--title)';
+    h.textContent = '\u26A0 ' + (over.length === 1 ? 'This level\'s sounds no longer fit' : 'These levels\' sounds no longer fit') + ' the PS2\'s sound memory:';
+    const ul = document.createElement('div'); ul.style.cssText = 'font:var(--t-mono);font-size:12px;white-space:pre-wrap'; ul.textContent = lines.join(NL);
+    const p = document.createElement('div'); p.className = 'muted';
+    p.textContent = 'The banks a level loads share its sound memory; a level over it may not load (a black screen). Make the grown '
+      + 'banks smaller first: Media > Audio, the bank\'s Xbox sounds with "Fit the game\'s own bank size", or a lower rate.';
+    const bar = document.createElement('div'); bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px';
+    const done = (v) => { back.remove(); document.removeEventListener('keydown', esc); res(v); };
+    const esc = (e) => { if (e.key === 'Escape') done(false); };
+    document.addEventListener('keydown', esc);
+    const btn = (label, v, cls, tip) => { const b = document.createElement('button'); b.textContent = label; if (cls) b.className = cls; b.title = tip || ''; b.onclick = () => done(v); bar.append(b); };
+    btn('Build anyway', true, 'ghost', 'Put it on the disc as it is (the levels above may not load)');
+    btn('Don\'t build', false, 'primary', 'Nothing is built: make the banks smaller first');
+    box.append(h, ul, p, bar);
+    back.append(box);
+    document.body.append(back);
+  });
+}
+
 async function askPs2Downscale() {
+  if (!(await askPs2Sound())) return false;
   let r;
   try { r = await post('de_x_ps2_size_check', {}); } catch (e) { return confirm('The level sizes could not be checked (' + e.message + '). Build anyway?'); }
   const ask = (r.levels || []).filter((l) => l.ask);
@@ -13245,6 +13433,7 @@ async function syncTo(target) {
     refreshSideState();
   }
 }
+window.rdrAskPs2Build = askPs2Downscale;                 // the Data Editor's Build asks the same before a PS2 build
 if ($('#btnSyncPs2')) $('#btnSyncPs2').onclick = () => syncTo('ps2');
 if ($('#btnSyncXbox')) $('#btnSyncXbox').onclick = () => syncTo('xbox');
 if ($('#audSyncPs2')) $('#audSyncPs2').onclick = () => syncTo('ps2');
@@ -16127,8 +16316,22 @@ function streamRow(st) {
   save.download = st.name.replace(/\.stm$/i, '') + '.wav';
   save.style.cssText = 'font-size:11px;cursor:pointer;flex:none';
   save.title = 'Decode this stream and save it as a WAV file.';
-  d.append(play, say, save, el('span', 'dur', (st.seconds || 0).toFixed(2) + 's'));
+  const rep = el('a', 'nm', 'replace');
+  rep.style.cssText = 'font-size:11px;cursor:pointer;flex:none;margin-left:6px';
+  rep.title = 'Replace this stream with an audio file (WAV, MP3, OGG …) in the loop editor: its volume and loop, made the '
+    + 'stream\'s own rate, and it has to fit the stream\'s place. With Game: Xbox picked it is the Xbox game\'s stream (the '
+    + 'PS2 gets it too when it has room).';
+  rep.onclick = () => replaceStream(st);
+  d.append(play, say, save, rep, el('span', 'dur', (st.seconds || 0).toFixed(2) + 's'));
   return d;
+}
+
+// Replace a voice / music stream: the loop editor (stmcreator.js) in replace mode -- the stream's rate, channels and
+// loop to start from, a volume, and the loop start / end -- then route stream_import with the made .stm (2026-11-30)
+async function replaceStream(st) {
+  const m = await import('./stmcreator.js');
+  m.openStmCreator({ post, toast, el, replace: st,
+                     onSaved: () => { refreshHistory(); if ($('#strPlayer')) $('#strPlayer').removeAttribute('src'); } });
 }
 
 function showStreamGroup(g) {
@@ -16190,7 +16393,7 @@ function playStream(name) {
   const p = $('#strPlayer');
   const info = $('#strInfo');
   info.textContent = 'decoding ' + name + '…';
-  p.src = '/api/streams_wav?name=' + encodeURIComponent(name);
+  p.src = '/api/streams_wav?name=' + encodeURIComponent(name) + '&t=' + Date.now();   // a replaced one plays as it is now
   p.oncanplay = () => { info.textContent = name; };
   p.onerror = () => { info.textContent = 'could not decode ' + name; };
   p.play().catch(() => {});
@@ -16396,7 +16599,13 @@ for (const [sel, contSel, rowSel] of FILTERS) {
   try {
     const levels = await api('levels');
     const mans = levels.find((l) => l.name === 'MANS');
-    for (const id of ['#capLevel', '#texLevel']) {
+    if ($('#musLevel')) {
+      const o = el('option', null, 'Main menu (FRONT)');
+      o.value = 'FRONT.DAT';
+      $('#musLevel').append(o);
+    }
+    for (const id of ['#capLevel', '#texLevel', '#musLevel']) {
+      if (!$(id)) continue;
       const sel = $(id);
       for (const l of levels) {
         const o = el('option', null, `${l.group.replace('LVLS_', '')} / ${l.name}`);
@@ -16406,6 +16615,7 @@ for (const [sel, contSel, rowSel] of FILTERS) {
       if (mans) sel.value = mans.archive;
     }
     $('#texLevel').onchange = (e) => loadTextures(e.target.value, null);
+    if ($('#musLevel')) $('#musLevel').onchange = () => refreshLevelMusic();
     $('#btnTexReplace').onclick = () => {
       if (texPicked) importTexture(texPicked.archive, texPicked.t, texPicked.img);
     };

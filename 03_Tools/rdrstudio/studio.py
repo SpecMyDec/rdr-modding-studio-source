@@ -475,6 +475,48 @@ def _bank_room(s, bd_name):
     return out
 
 
+def _sound_memory_check(s):
+    """Before a PS2 build (Sync to PS2): every level whose sound banks, as the build will put them on (the mod's copy,
+    else the working disc's: _bank_read), no longer fit its sound memory -- whatever changed them (Xbox sounds, a
+    replaced sound, a bank copied in). The banks a level loads share its room (_bank_room's model: snd_00..03 first,
+    then the level's own, up to 0x1FCBB4), so two banks that each fit can be too much together. A level the model
+    puts over already with the game's own banks keeps that as its limit. -> [{level, archive, over, banks: [[bank,
+    grown]]}], fullest first."""
+    from . import xsound
+    v = s.vanilla
+    _bank_room(s, "snd_03.bd")                              # the game's bank sizes and each level's banks, cached
+    sizes = _ROOM[(id(v), "*sizes")]
+    per = _ROOM[(id(v), "*levels")]
+    names = {e.name.lower(): e.name for e in v.archive("BANKS.DAT")}
+    now = {}
+    for b, stock in sizes.items():
+        try:
+            n = len(_bank_read(s, "BANKS.DAT", names.get(b, b)))
+        except Exception:                                   # noqa: BLE001
+            continue
+        if n != stock:
+            now[b] = n
+    if not now:
+        return []
+    top, shared_end = 0x1FCBB4, 0x13A5E4
+    shared = [b for b in xsound.SPU_SHARED_BANKS if b in now]
+    shared_grow = sum(now[b] - sizes[b] for b in shared)
+    out = []
+    for arc, banks in sorted(per.items()):
+        own = [b for b in banks if b not in xsound.SPU_SHARED_BANKS and b != "snd_50.bd"]
+        if not shared and not any(b in now for b in own):
+            continue
+        stock_used = shared_end + sum(sizes.get(b, 0) for b in own)
+        used = shared_end + shared_grow + sum(now.get(b, sizes.get(b, 0)) for b in own)
+        limit = max(top, stock_used)
+        if used > limit:
+            grown = [[b, now[b] - sizes[b]] for b in list(xsound.SPU_SHARED_BANKS) + own if b in now]
+            out.append(dict(level=arc.rsplit("/", 1)[-1].rsplit(".", 1)[0].lower(), archive=arc, over=used - limit,
+                            banks=grown))
+    out.sort(key=lambda r: -r["over"])
+    return out
+
+
 def _bank_csv(s, bd_name):
     """The game's sound definition of a bank (snd_03.bd -> snd_03.csv: its PS2 rows and its Xbox rows), from
     SWAT.DAT / FRONT.DAT, else wherever the disc has it."""
@@ -490,6 +532,402 @@ def _bank_csv(s, bd_name):
         except Exception:                                   # noqa: BLE001
             continue
     raise ValueError("the game has no sound definition %s" % csv_name)
+
+
+def _level_file_any(s, archive, name):
+    """A level's file for the song select: as the editor reads it, else its .dat folder's own copy (with Game: Xbox a
+    mods folder level is shown from a converted cache copy without its sound files -- 2026-11-30: Coliseum and a New
+    .dat level showed no music there), else the disc of the game picked. None: none of them has it."""
+    # the .dat folder's own copy FIRST: the editor's view of a mods-folder level can be a converted cache copy of it,
+    # older than the folder (2026-11-30: it still said SndBegin 5600 after the folder had been given its own set, and
+    # the edit went to SWAT.DAT's shared list)
+    de = _data_editor_for(s)
+    if de is not None and archive.upper() not in ("SWAT.DAT", "FRONT.DAT"):
+        folder = os.path.join(de.mods, *archive.lower().split("/"))
+        if os.path.isdir(folder):
+            for f in os.listdir(folder):
+                if f.lower() == name.lower():
+                    with open(os.path.join(folder, f), "rb") as fh:
+                        return fh.read()
+    data = s._read_level_file(archive, name)
+    if data is not None:
+        return data
+    try:
+        return _side_disc(s).archive(archive).read(name)
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+# The song select's facts (2026-11-30, the user's Xbox test and PCSX2):
+#   * The game opens a sound list by name through every archive, SWAT.DAT first: a level's own copy of a list SWAT.DAT
+#     also has is never read (changing the mansion's copy of snd_5699.csv changed nothing; Ranch's list played).
+#   * A list SWAT.DAT does not have is read from the level's archive: snd_cfg_lvl_<level>.csv is only there for a New
+#     .dat level, and a level given sound setup 600 (snd_600 / 698 / 699 only in its archive, bank snd_600 a copy of
+#     Ranch's 5600 in banks.dat) loaded in PCSX2 with its own Showdown song in the game's parsed music table.
+#   * The main menu's songs are snd_99.csv code 0 ("Front end mood music", PS2 and XBOX rows), in SWAT.DAT and
+#     FRONT.DAT alike.
+# So a mods-folder level gets its own sound set (a free number, a copy of the old one) the first time its songs change;
+# a stock level's list is SWAT.DAT's, shared by every level of its number; the menu's is snd_99.csv.
+
+_MUSIC_FREE = [600, 1000, 1300] + [n for n in range(6200, 9900, 100) if n != 8000]   # gaps in the game's numbers
+
+
+def _xbox_ref_disc(s):
+    """The Xbox game's files (the unedited reference copy when there is one), whichever game is picked; None."""
+    try:
+        from .xboxdisc import XboxDisc
+        from .xboxmode import xbox as _xbox
+        st = _xbox(_data_editor(s)).state()
+        root = st.get('reference') or (st.get('backup') if st.get('backup_exists') else '') or st.get('assets')
+        if not root or not os.path.isdir(root):
+            return None
+        cur = getattr(s, '_xref_disc', None)
+        if cur is None or cur.root != root:
+            cur = XboxDisc(root)
+            s._xref_disc = cur
+        return cur
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def _disc_names(d):
+    try:
+        return set(n.rsplit("/", 1)[-1].lower() for n in d.build_index())
+    except Exception:                                       # noqa: BLE001
+        out = set()
+        try:
+            for a in d.archives():
+                try:
+                    out |= {e.name.rsplit("/", 1)[-1].lower() for e in d.archive(a)}
+                except Exception:                           # noqa: BLE001
+                    pass
+        except Exception:                                   # noqa: BLE001
+            pass
+        return out
+
+
+def _snd_numbers_used(s):
+    """Every sound number the games and the mod use: snd_<n>.csv / .bd / .hd / .xbd / .xhd anywhere, and every
+    SndBegin of the mods folder's sound setups."""
+    import re as _re
+    pat = _re.compile(r"snd_(\d+)\.(csv|bd|hd|xbd|xhd)$")
+    used = set()
+    for d in (s.vanilla, _xbox_ref_disc(s)):
+        if d is not None:
+            for n in _disc_names(d):
+                m = pat.match(n)
+                if m:
+                    used.add(int(m.group(1)))
+    de = _data_editor_for(s)
+    if de is not None and os.path.isdir(de.mods):
+        for root, _dirs, files in os.walk(de.mods):
+            for f in files:
+                low = f.lower()
+                m = pat.match(low)
+                if m:
+                    used.add(int(m.group(1)))
+                if low.startswith("snd_cfg") and low.endswith(".csv"):
+                    try:
+                        mm = _re.search(r"SndBegin\s*,\s*(\d+)", open(os.path.join(root, f), "rb").read().decode("latin-1"))
+                        if mm:
+                            used.add(int(mm.group(1)))
+                    except OSError:
+                        pass
+    return used
+
+
+def _on_a_disc(s, archive):
+    """Whether either game ships `archive` (a stock level, or Coliseum on the Xbox): its own lists stay on the disc,
+    so it is never given a sound set of its own."""
+    for d in (s.vanilla, _xbox_ref_disc(s)):
+        try:
+            if d is not None and archive.upper() in {a.upper() for a in d.archives()}:
+                return True
+        except Exception:                                   # noqa: BLE001
+            pass
+    return False
+
+
+def _swat_has(s, name):
+    """Whether the game finds `name` in SWAT.DAT (the mod's swat.dat folder or the disc of the game picked)."""
+    de = _data_editor_for(s)
+    if de is not None and os.path.isfile(os.path.join(de.mods, "swat.dat", name.lower())):
+        return True
+    try:
+        _side_disc(s).archive("SWAT.DAT").read(name)
+        return True
+    except Exception:                                       # noqa: BLE001
+        return False
+
+
+def _music_rows(text):
+    cols, rows = None, []
+    for i, line in enumerate(text.split("\r\n" if "\r\n" in text else "\n")):    # as _level_music_set splits it
+        cells = line.split(",")
+        if cells and cells[0].strip().upper() == "SAMPLES":
+            cols = [c.strip().lower() for c in cells]
+            continue
+        if cols is None or not cells[0].strip() or cells[0].lstrip().startswith(("#", '"#')) or \
+                len(cells) < len(cols) - 1:
+            continue
+
+        def cell(k, cells=cells):
+            j = cols.index(k) if k in cols else -1
+            return cells[j].strip() if 0 <= j < len(cells) else ""
+        try:
+            code = int(cell("code"))
+        except ValueError:
+            continue
+        rows.append(dict(line=i, code=code, stream=cells[0].strip(), vol=cell("vol"), loop=cell("loop") == "1",
+                         comment=cell("comment"), platform=cell("platform")))
+    return rows
+
+
+def _level_music(s, archive, area=None):
+    """A level's music list, as the Music tab shows it: snd_cfg_<lvl>.csv says SndBegin B, and snd_<B+99>.csv lists
+    the music streams by code (1-9 the story waves, 50 / 51 Showdown's song and its end) -- the copy the game reads
+    (SWAT.DAT's when it has one, else the level's own). FRONT.DAT: the main menu's songs (snd_99.csv, code 0).
+    -> dict (rows: line, code, stream, vol, loop, comment, platform; reads 'swat' / 'level'; own: a mods-folder level,
+    which gets its own sound set when its songs change)."""
+    import re as _re
+    if archive.upper() == "FRONT.DAT":
+        data = _level_file_any(s, "SWAT.DAT", "snd_99.csv")
+        if data is None:
+            raise ValueError("the game has no snd_99.csv (the main menu's songs)")
+        return dict(archive=archive, level="front", config="", begin=None, file="snd_99.csv", front=True,
+                    reads="swat", own=False, rows=[r for r in _music_rows(data.decode("latin-1")) if r["code"] == 0])
+    lv = s.level(archive, area=area or None)
+    stem = (getattr(lv, "lvl_file", "") or "").rsplit("/", 1)[-1]
+    stem = stem[:-4] if stem.lower().endswith(".lvl") else stem
+    if not stem:
+        raise ValueError("%s has no .lvl, so it has no sound setup" % archive)
+    cfg = "snd_cfg_%s.csv" % stem.lower()
+    raw = _level_file_any(s, archive, cfg)
+    if raw is None:
+        raise ValueError("%s has no %s of its own (its sound setup)" % (archive, cfg))
+    m = _re.search(r"SndBegin\s*,\s*(\d+)", raw.decode("latin-1"))
+    if not m:
+        raise ValueError("%s names no SndBegin" % cfg)
+    begin = int(m.group(1))
+    name = "snd_%d.csv" % (begin + 99)
+    de = _data_editor_for(s)
+    own = de is not None and os.path.isdir(os.path.join(de.mods, *archive.lower().split("/"))) and \
+        not _on_a_disc(s, archive)
+    reads = "swat" if _swat_has(s, name) else "level"
+    data = _level_file_any(s, "SWAT.DAT", name) if reads == "swat" else _level_file_any(s, archive, name)
+    if data is None:
+        return dict(archive=archive, level=stem, config=cfg, begin=begin, file=name, rows=[], reads=reads, own=own,
+                    note="this level has no music list (%s)" % name)
+    return dict(archive=archive, level=stem, config=cfg, begin=begin, file=name, reads=reads, own=own,
+                rows=_music_rows(data.decode("latin-1")), showdown=bool(_re.match(r"LVLS_M[24]/", archive.upper())))
+
+
+def _own_sound_set(s, archive, info):
+    """A mods-folder level (and its other Showdown half) given a sound set of its own: a free number N, its sound
+    setup saying SndBegin N, its lists snd_<N> / <N+98> / <N+99>.csv copies of the old ones, its bank a copy of the
+    old one (PS2: banks.dat snd_<N>.bd / .hd in the mod; Xbox: snd_<N>.xbd / .xhd in the level's folder). Sound memory
+    stays as it was (the same bank). -> (N, notes)."""
+    import re as _re
+    de = _data_editor_for(s)
+    old = info["begin"]
+    arcs = [archive]
+    pm = s._mp_partner(archive, info["config"])
+    if pm is not None:
+        arcs.append(pm[0])
+    folders = [(a, os.path.join(de.mods, *a.lower().split("/"))) for a in arcs]
+    folders = [(a, f) for a, f in folders if os.path.isdir(f)]
+    used = _snd_numbers_used(s)
+    new = next((n for n in _MUSIC_FREE if not ({n, n + 98, n + 99} & used)), None)
+    if new is None:
+        raise ValueError("no free sound number left for a level's own songs")
+    # the bank, both games' copies
+    ps2 = {}
+    banks = os.path.join(de.mods, "banks.dat")
+    for ext in ("bd", "hd"):
+        nm = "snd_%d.%s" % (old, ext)
+        p = os.path.join(banks, nm)
+        if os.path.isfile(p):
+            ps2[ext] = open(p, "rb").read()
+            continue
+        for g in (s.game, s.vanilla):
+            if g is None:
+                continue
+            try:
+                ps2[ext] = g.archive("BANKS.DAT").read(nm)
+                break
+            except Exception:                               # noqa: BLE001
+                continue
+    if len(ps2) != 2:
+        raise ValueError("the PS2's bank snd_%d is not in banks.dat: its songs can not be made its own" % old)
+    xb = {}
+    group = archive.lower().split("/")[0]
+    for a, f in folders:
+        for ext in ("xbd", "xhd"):
+            p = os.path.join(f, "snd_%d.%s" % (old, ext))
+            if ext not in xb and os.path.isfile(p):
+                xb[ext] = open(p, "rb").read()
+    xd = _xbox_ref_disc(s)
+    if len(xb) != 2 and xd is not None:
+        try:
+            cands = [a for a in xd.archives() if a.lower().startswith(group + "/")] + list(xd.archives())
+        except Exception:                                   # noqa: BLE001
+            cands = []
+        for a in cands:
+            try:
+                got = {ext: xd.archive(a).read("snd_%d.%s" % (old, ext)) for ext in ("xbd", "xhd")}
+            except Exception:                               # noqa: BLE001
+                continue
+            xb = got
+            break
+    notes = []
+    os.makedirs(banks, exist_ok=True)
+    for ext, d in ps2.items():
+        with open(os.path.join(banks, "snd_%d.%s" % (new, ext)), "wb") as fh:
+            fh.write(d)
+    for a, f in folders:
+        names = {x.lower(): x for x in os.listdir(f)}
+        cfgs = [x for x in names if x.startswith("snd_cfg") and x.endswith(".csv")]
+        for k in (0, 98, 99):
+            on, nn = "snd_%d.csv" % (old + k), "snd_%d.csv" % (new + k)
+            d = _level_file_any(s, a, on)
+            if d is None and _swat_has(s, on):
+                d = _level_file_any(s, "SWAT.DAT", on)
+            if d is None:
+                continue
+            with open(os.path.join(f, nn), "wb") as fh:
+                fh.write(d)
+            if on in names:
+                os.remove(os.path.join(f, names[on]))
+        for c in cfgs:
+            t = open(os.path.join(f, names[c]), "rb").read().decode("latin-1")
+            t = _re.sub(r"SndBegin\s*,\s*\d+", "SndBegin,%d" % new, t, count=1)
+            with open(os.path.join(f, names[c]), "wb") as fh:
+                fh.write(t.encode("latin-1"))
+        for ext, d in xb.items():
+            with open(os.path.join(f, "snd_%d.%s" % (new, ext)), "wb") as fh:
+                fh.write(d)
+            on = "snd_%d.%s" % (old, ext)
+            if on in names:
+                os.remove(os.path.join(f, names[on]))
+        try:
+            s._drop_level(a)
+        except Exception:                                   # noqa: BLE001
+            pass
+    if len(xb) != 2:
+        notes.append("the Xbox bank snd_%d was not found: on the Xbox this level has no sound effects of its own" % old)
+    try:
+        s._side_cache_clear()
+    except Exception:                                       # noqa: BLE001
+        pass
+    notes.append("gave %s its own sound set %d (a copy of %d, so its songs are its own; Ranch and the others keep "
+                 "theirs)" % (" and ".join(a.split("/")[-1].lower() for a, _f in folders), new, old))
+    return new, notes
+
+
+def _music_edit(info, data, changes, known):
+    nl = "\r\n" if b"\r\n" in data else "\n"
+    lines = data.decode("latin-1").split(nl)
+    head = next((ln for ln in lines if ln.split(",")[0].strip().upper() == "SAMPLES"), "")
+    cols = [c.strip().lower() for c in head.split(",")]
+    vol_at = cols.index("vol") if "vol" in cols else -1
+    by_code = {}
+    for r in info["rows"]:
+        by_code.setdefault(r["code"], []).append(r)
+    done = []
+    for ch in changes or []:
+        try:
+            code = int(ch.get("code"))
+        except (TypeError, ValueError):
+            continue
+        targets = by_code.get(code, [])
+        if ch.get("line") not in (None, ""):
+            targets = [r for r in targets if r["line"] == int(ch["line"])]
+        for r in targets:
+            cells = lines[r["line"]].split(",")
+            label = r["comment"] or "code %d" % code
+            new = (ch.get("stream") or "").strip()
+            if new:
+                new = new[:-4] if new.lower().endswith(".stm") else new
+                if not all(c.isalnum() or c in "_-" for c in new):
+                    raise ValueError("%r is not a stream name" % new)
+                if known is not None and (new.lower() + ".stm") not in known:
+                    raise ValueError("the game has no stream %s" % new)
+                if new.lower() != cells[0].strip().lower():
+                    done.append("%s: %s -> %s" % (label, cells[0].strip(), new))
+                    cells[0] = new
+            if ch.get("vol") not in (None, "") and vol_at >= 0:
+                v = max(0, min(127, int(ch["vol"])))
+                if vol_at < len(cells) and cells[vol_at].strip() != str(v):
+                    done.append("%s: volume %s -> %d" % (label, cells[vol_at].strip(), v))
+                    cells[vol_at] = str(v)
+            lines[r["line"]] = ",".join(cells)
+    return nl.join(lines).encode("latin-1"), done
+
+
+def _level_music_set(s, archive, changes, area=None, known=None):
+    """A level's music list with rows changed: changes [{line, code, stream, vol}] -- line: that row only (a cue can
+    list several streams, one picked at random: Coliseum's Showdown song is one of three); no line: every row of the
+    code. stream: a streams.dat name, .stm or not; vol 0-127. Written where the game reads it: a mods-folder level's
+    own list (given its own sound set first when SWAT.DAT's was the one played), a stock level's SWAT.DAT list (every
+    level of that number), the main menu's snd_99.csv in SWAT.DAT and FRONT.DAT. known: the stream names the game
+    has (lower case, .stm), to refuse a typo. -> (file, [what changed], [notes])."""
+    info = _level_music(s, archive, area)
+    name = info["file"]
+    notes = []
+    if info.get("front"):
+        data = _level_file_any(s, "SWAT.DAT", name)
+        full = dict(info, rows=_music_rows(data.decode("latin-1")))
+        out, done = _music_edit(full, data, changes, known)
+        if done:
+            for arc in ("SWAT.DAT", "FRONT.DAT"):
+                s.write(arc, name, out, "Music: main menu")
+        return name, done, notes
+    if info["reads"] == "swat" and info["own"]:
+        data = _level_file_any(s, "SWAT.DAT", name)
+        _out, done = _music_edit(info, data, changes, known)        # nothing written: is there a change at all?
+        if not done:
+            return name, [], notes
+        _new, notes = _own_sound_set(s, archive, info)
+        info = _level_music(s, archive, area)
+        name = info["file"]
+        if info["reads"] != "level":                # never fall through to SWAT.DAT's shared list for a level
+            raise ValueError("%s was given its own sound set, but its music list still reads as SWAT.DAT's (%s): "
+                             "nothing more was changed" % (archive, name))
+    if info["reads"] == "swat":
+        data = _level_file_any(s, "SWAT.DAT", name)
+        out, done = _music_edit(info, data, changes, known)
+        if done:
+            s.write("SWAT.DAT", name, out, "Music: %s" % info["level"])
+            notes.append("%s is SWAT.DAT's list: every level of sound setup %d plays these songs"
+                         % (name, info["begin"]))
+        return name, done, notes
+    data = _level_file_any(s, archive, name)
+    if data is None:
+        raise ValueError(info.get("note") or "no music list")
+    out, done = _music_edit(info, data, changes, known)
+    if done:
+        s.write(archive, name, out, "Music: %s" % info["level"])
+    return name, done, notes
+
+
+def _stream_bytes(s, name):
+    """A stream as the mod has it now: with Game: Xbox picked the mod's Xbox copy (streams.dat/<name>.xstm), else its
+    shared one (<name>.stm), else the Xbox game's own; with PS2 the working disc's (a replace writes it there) --
+    so a replaced stream plays replaced (2026-11-30: the Xbox side played the game's own after a replace)."""
+    if not name.lower().endswith(".stm"):
+        name += ".stm"
+    if s._xbox_side():
+        try:
+            de = _data_editor_for(s)
+            folder = os.path.join(de.mods, "streams.dat")
+            for f in (name[:-4] + ".xstm", name):
+                p = os.path.join(folder, f.lower())
+                if os.path.isfile(p):
+                    with open(p, "rb") as fh:
+                        return fh.read()
+        except Exception:                                   # noqa: BLE001
+            pass
+    return _side_disc(s).read("STREAMS.DAT", name)
 
 
 def _side_disc(s):
@@ -4146,6 +4584,14 @@ class Handler(BaseHTTPRequestHandler):
                              samples=x["blocks"] * vag.SAMPLES_PER_BLOCK)
                         for x in snds]))
 
+        if route == "sound_memory_check":
+            # Before a PS2 build: the levels whose sound banks no longer fit (_sound_memory_check) -- a level over
+            # its sound memory does not load (sher70 with snd_03 378 KB longer, 2026-11-30)
+            try:
+                return self._send(200, dict(ok=True, levels=_sound_memory_check(s)))
+            except Exception as ex:                             # noqa: BLE001
+                return self._send(200, dict(ok=False, error_text=str(ex), levels=[]))
+
         if route == "xsound_banks":
             # Media > Audio with Game: Xbox picked: the Xbox game's own banks (an .xhd / .xbd pair each), named as the
             # PS2's (snd_03.bd) so the bank catalogue's titles fit; xbox_only: the ones the PS2 has not
@@ -4392,6 +4838,18 @@ class Handler(BaseHTTPRequestHandler):
         # ~16 minutes. The listing reads 1.35% of the archive and takes under
         # a second; audio is fetched one file at a time, on click.
 
+        if route == "level_music":
+            # the level editor's song select (_level_music): the level's music list and the music streams to pick from
+            try:
+                info = _level_music(s, one("archive") or "", one("area") or None)
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, {"error": str(ex), "rows": []})
+            rows = self._stream_rows()
+            info["music"] = sorted((dict(name=r["name"], seconds=round(r.get("seconds") or 0, 1),
+                                         caption=r.get("caption") or "", looping=bool(r.get("looping")))
+                                    for r in rows if r.get("kind") == "music"), key=lambda d: d["name"])
+            return self._send(200, info)
+
         if route == "streams":
             return self._send(200, dict(
                 summary=self._streams_summary(), streams=self._stream_rows()))
@@ -4439,11 +4897,12 @@ class Handler(BaseHTTPRequestHandler):
             from . import streams as _st
             want = one("name") or ""
             try:
-                wav = _st.wav_for(_side_disc(s), want)
+                wav = _st.to_wav(_stream_bytes(s, want))
             except Exception as ex:
                 return self._send(404, {"error": str(ex)})
             self.send_response(200)
             self.send_header("Content-Type", "audio/wav")
+            self.send_header("Cache-Control", "no-store")     # a replaced stream plays as it is now
             self.send_header("Content-Length", str(len(wav)))
             self.send_header("Content-Disposition",
                              'inline; filename="%s.wav"'
@@ -5133,7 +5592,7 @@ class Handler(BaseHTTPRequestHandler):
                 store, where = _coll_store(s, arc, one("manifest") or None, one("area") or None)
                 if store is None:
                     return self._send(400, {"error": where})
-                text, st = CC.export_obj(store, arc.rsplit("/", 1)[-1][:-4].lower())
+                text, st = CC.export_obj(store, arc.rsplit("/", 1)[-1][:-4].lower(), one("space") or "blender")
             except CC.CollError as ex:
                 return self._send(400, {"error": str(ex)})
             data = text.encode("utf-8")
@@ -5142,6 +5601,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Collision-Objects", str(st["objects"]))
             self.send_header("X-Collision-Triangles", str(st["triangles"]))
+            self.send_header("X-Collision-Space", st["space"])
             self.end_headers()
             self.wfile.write(data)
             return
@@ -7941,26 +8401,40 @@ class Handler(BaseHTTPRequestHandler):
             text = body.get("obj") or ""
             replace = body.get("replace", True) is not False
             solid = body.get("solid", True) is not False
+            space = body.get("space") if body.get("space") in CC.SPACES else None      # None: the file's, else guessed
             try:
                 shapes = CC.parse_obj(text)
             except (CC.CollError, ValueError) as ex:
                 return self._send(200, dict(ok=False, error_text="The .obj could not be read: %s" % ex))
             tris = sum(max(1, len(f) - 2) for sh in shapes for f in sh[2])
             if body.get("dry"):
+                sp, why, by_name, down_new = space, "as asked", 0, 0
                 try:                                           # the level's own collision, for the PS2 warning
                     st0, _w = _coll_store(s, arc, body.get("manifest"), body.get("area"))
                     before = CC.collision_triangles(st0) if st0 is not None else 0
+                    if st0 is not None:
+                        if sp is None:
+                            said = CC.obj_space(text)
+                            sp, why = (said, "the file says so") if said else CC.guess_space(st0, shapes)
+                        known = {CC._base_name(n) for n, *_r in CC._nodes(st0)}
+                        sh0 = shapes if (sp or "blender") == "game" else [
+                            (nm, [CC._to_space(v, "blender") for v in vs], fs, fl, fi) for nm, vs, fs, fl, fi in shapes]
+                        down_new = len(CC.new_down_faces(st0, sh0))
+                        by_name = sum(1 for sh in shapes if sh[3] is None and sh[4] is None
+                                      and CC._base_name(sh[0]) in known)
                 except Exception:                              # noqa: BLE001
                     before = 0
                 budget = max(CC.PS2_COLLISION_BUDGET, before)
                 return self._send(200, dict(ok=True, dry=True, objects=len(shapes), triangles=tris, before=before,
                                             over_ps2=tris > budget, ps2_budget=budget,
-                                            flags=sum(1 for sh in shapes if sh[3] is not None)))
+                                            flags=sum(1 for sh in shapes if sh[3] is not None), flags_by_name=by_name,
+                                            space=sp or "blender", space_why=why, down_new=down_new))
             try:
                 store, where = _coll_store(s, arc, body.get("manifest"), body.get("area"), "collision from .obj")
                 if store is None:
                     return self._send(200, dict(ok=False, error_text=where))
-                r = CC.import_obj(store, text, replace=replace, solid=solid)
+                r = CC.import_obj(store, text, replace=replace, solid=solid, space=space,
+                                  turn_up=bool(body.get("turn_up")))
             except CC.CollError as ex:
                 return self._send(200, dict(ok=False, error_text=str(ex)))
             except (KeyError, TypeError, ValueError) as ex:
@@ -8744,6 +9218,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, dict(ok=True, name=info["name"],
                                         width=w, height=h, used=used, slot=slot))
 
+        if route == "level_music_set":
+            # the level editor's song select: the level's own music list with the picked streams (_level_music_set)
+            known = {r["name"].lower() for r in self._stream_rows()}
+            try:
+                fn, done, notes = _level_music_set(s, body.get("archive") or "", body.get("rows") or [],
+                                                   body.get("area") or None, known=known)
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(400, {"error": str(ex)})
+            return self._send(200, dict(ok=True, file=fn, changed=done, notes=notes))
+
         if route == "stream_import":
             # Replace one song/ambience stream with a WAV. M13.
             #
@@ -8764,16 +9248,40 @@ class Handler(BaseHTTPRequestHandler):
                 wav = base64.b64decode(body.get("wav_b64") or "")
             except Exception as ex:
                 return self._send(400, {"error": "bad wav_b64: %s" % ex})
+            # Game: Xbox picked: the Xbox game's stream (stream0..4.dat) is the one replaced -- its slot is the
+            # limit. Into the mod's streams.dat/ as <name>.stm when the PS2 has the stream with room for it too (both
+            # games get it: the Xbox build writes it into its slot, the PS2 build into STREAMS.DAT), else as
+            # <name>.xstm, the Xbox's alone (2026-11-30)
+            xside = s._xbox_side()
+            ps2_entry = None
             try:
-                dave = s.disc.archive(arc)
-                entry = dave.find(name)
+                if xside:
+                    entry = _side_disc(s).archive("STREAMS.DAT").find(name)
+                    try:
+                        ps2_entry = s.disc.archive(arc).find(name)
+                    except Exception:                       # noqa: BLE001
+                        ps2_entry = None
+                else:
+                    dave = s.disc.archive(arc)
+                    entry = dave.find(name)
             except Exception as ex:
                 return self._send(404, dict(error=str(ex)))
 
-            try:
-                rate, chans = stm.from_wav(wav)
-            except Exception as ex:
-                return self._send(400, {"error": "%s" % ex})
+            given_stm = None
+            if body.get("stm_b64"):
+                # a finished .stm (the loop editor's: its loop start AND end, made by de_x_stm_make) -- as it is
+                try:
+                    given_stm = base64.b64decode(body["stm_b64"])
+                    h = stm.parse_header(given_stm)
+                except Exception as ex:                     # noqa: BLE001
+                    return self._send(400, {"error": "not a stream: %s" % ex})
+                rate = h["rate"]
+                chans = [range(h["data_size"] * 2 // max(1, h["channels"]))] * max(1, h["channels"])
+            else:
+                try:
+                    rate, chans = stm.from_wav(wav)
+                except Exception as ex:
+                    return self._send(400, {"error": "%s" % ex})
             if rate not in (48000, 24000, 12000):
                 # Said plainly rather than resampled silently. The driver
                 # compares this field against exactly these three and rejects
@@ -8788,12 +9296,16 @@ class Handler(BaseHTTPRequestHandler):
                            "choice that changes how the music sounds."})
 
             loop_at = body.get("loop_at")
-            try:
-                out = stm.encode(chans, rate,
-                                 loop_at=None if loop_at is None
-                                 else int(loop_at))
-            except ValueError as ex:
-                return self._send(400, {"error": "%s" % ex})
+            if given_stm is not None:
+                out = given_stm
+                loop_at = h["loop_point"] or None
+            else:
+                try:
+                    out = stm.encode(chans, rate,
+                                     loop_at=None if loop_at is None
+                                     else int(loop_at))
+                except ValueError as ex:
+                    return self._send(400, {"error": "%s" % ex})
 
             fits = len(out) <= entry.slot
             plan = dict(
@@ -8804,6 +9316,10 @@ class Handler(BaseHTTPRequestHandler):
                 seconds=round(len(chans[0]) / float(rate), 2),
                 looped=loop_at is not None,
                 undo=dict(steps=1))
+            both = bool(xside and ps2_entry is not None and len(out) <= ps2_entry.slot)
+            if xside:
+                plan["games"] = "both" if both else "xbox"
+                plan["ps2_slot"] = ps2_entry.slot if ps2_entry is not None else None
             if not fits:
                 return self._send(200, dict(
                     ok=False, plan=plan,
@@ -8823,8 +9339,22 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("dry"):
                 return self._send(200, dict(ok=True, dry=True, plan=plan))
 
-            used, slot = s.write(arc, name, out,
-                                 "replace stream %s" % name)
+            if xside:
+                # the Xbox's copy always (<name>.xstm: the Xbox build takes it over a .stm), the PS2's too when it
+                # fits there -- one undo step
+                grp = s.journal.new_group()
+                xname = name[:-4] + ".xstm" if name.lower().endswith(".stm") else name + ".xstm"
+                used, _sl = s._xbox_write(arc, xname, out, "replace Xbox stream %s" % name, grp)
+                slot = entry.slot
+                try:
+                    _data_editor_for(s).ps2_waiting_set(arc, xname, on=False)    # the PS2 build leaves it out
+                except Exception:                           # noqa: BLE001
+                    pass
+                if both:
+                    s.write(arc, name, out, "replace stream %s" % name, grp)
+            else:
+                used, slot = s.write(arc, name, out,
+                                     "replace stream %s" % name)
             s.note("%s :: replaced %s (%d/%d bytes, %.2fs %dHz %s%s)"
                    % (arc, name, used, slot, plan["seconds"], rate,
                       "stereo" if len(chans) == 2 else "mono",
@@ -9586,6 +10116,14 @@ class _SideEntry:
     def ext(self):
         base = self.name.rsplit("/", 1)[-1]
         return base.rsplit(".", 1)[-1].lower() if "." in base else ""
+
+    # Read by the `toc` route like a Dave entry's (2026-11-30: SWAT.DAT with added files failed the
+    # animation viewer with "'_SideEntry' object has no attribute 'headroom'").
+    @property
+    def headroom(self):
+        return self.slot - self.size_comp
+
+    aligned = True
 
 
 class _OverlayDave:

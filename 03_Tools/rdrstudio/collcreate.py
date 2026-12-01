@@ -163,6 +163,19 @@ def _bump(text, by):
 
 # ---------------------------------------------------------------------------------------------------- stores
 
+def _is_placeholder(ps2_path, xbox_path):
+    """A PS2 level bundle with no models beside an Xbox one with them (New .dat's blank stub)."""
+    try:
+        if os.path.getsize(ps2_path) >= 65536 or os.path.getsize(xbox_path) < 65536:
+            return False
+        _bw, _rw, R, _B = _lib()
+        with open(ps2_path, "rb") as f:
+            tags = {c.tag for c in R.read_chunks(f.read())}
+        return "MOD0" not in tags
+    except Exception:                                   # noqa: BLE001
+        return False
+
+
 class FolderStore:
     """A level's files in its mods folder."""
     kind = "folder"
@@ -172,6 +185,12 @@ class FolderStore:
         have = {f.lower(): f for f in os.listdir(folder)}
         self.ps2 = have.get(stem + ".rsc")
         self.xbox = have.get(stem + ".xrsc")
+        self.ps2_placeholder = None
+        if self.ps2 and self.xbox and _is_placeholder(os.path.join(folder, self.ps2), os.path.join(folder, self.xbox)):
+            # New .dat's 4 KB PS2 stub beside the add-on's Xbox level: its chunks are not the level's (the nodes
+            # carry the .xrsc's numbers for both games) -- left alone; the PS2 build converts the .xrsc (2026-11-30:
+            # with it read first, collision export found none and an import put PS2 numbers into the stub)
+            self.ps2_placeholder, self.ps2 = self.ps2, None
         self.bnds = sorted(f for lf, f in have.items() if lf.startswith(stem + "_") and lf.endswith(".bnds"))
         self.before = {}
 
@@ -456,6 +475,15 @@ PS2_COLLISION_BUDGET = 9000      # triangles: an Xbox level fitted for the PS2 i
                                  # game's own levels go a little over it (Ranch: 9,688), so the warning is "more than
                                  # this AND more than the level had"
 FLAG_RE = re.compile(r"(BOOL|INT|FLOAT)\s+(\w+)\s+(\S+)")
+# The .obj's coordinates. "blender": as the Blender add-on lays a level out (game (x, y, z) is Blender (-x, z, y)),
+# written so Blender's own OBJ import (Y up, -Z forward) puts it there: (-x, y, -z), a half turn about Y. "game": the
+# game's own numbers, as the Studio's whole-level .obj export. (2026-11-30: a game-space collision .obj came into the
+# user's add-on project turned half round.)
+SPACES = ("blender", "game")
+
+
+def _to_space(v, space):
+    return (-v[0], v[1], -v[2]) if space == "blender" else tuple(v)
 
 
 def _nodes(store):
@@ -495,9 +523,9 @@ def collision_triangles(store):
     return n
 
 
-def export_obj(store, name="level"):
-    """The level's collision by itself as OBJ text: one object per collision node (named as the node), game-space
-    coordinates (as the whole-level OBJ export, so the two line up). Each object's '# rdr-flags' and '# rdr-file'
+def export_obj(store, name="level", space="blender"):
+    """The level's collision by itself as OBJ text: one object per collision node (named as the node), in `space`
+    (SPACES: on the Blender add-on's level, or game space as the whole-level OBJ export). Each object's '# rdr-flags' and '# rdr-file'
     lines keep its flags and the .bnds it is in, so an import puts the level back as it was (bullet-only walls,
     water, a barn's own file the game switches). -> (text, stats)."""
     _bw, _rw, R, B = _lib()
@@ -505,9 +533,13 @@ def export_obj(store, name="level"):
     if not use:
         raise CollError("this level has no model bundle")
     chunks = R.read_chunks(store.read(use))
+    space = space if space in SPACES else "blender"
     lines = ["# %s collision, RDR Modding Studio" % name,
-             "# game space (metres; Y up). One object per collision node; its '# rdr-flags' / '# rdr-file' lines",
-             "# keep its flags and .bnds file. Back in: Level editor > Collision > Import collision .obj."]
+             "# rdr-space %s" % space,
+             ("# laid out as the Blender add-on's level (File > Import > Wavefront, default axes)" if space == "blender"
+              else "# game space (metres; Y up), as the Studio's whole-level .obj export"),
+             "# One object per collision node; its '# rdr-flags' / '# rdr-file' lines keep its flags and .bnds file.",
+             "# Back in: Level editor > Collision > Import collision .obj."]
     base, n_obj, n_tri = 1, 0, 0
     for node, p, x, flags, f in _nodes(store):
         num = p if use == store.ps2 else x
@@ -522,7 +554,7 @@ def export_obj(store, name="level"):
         lines.append("o %s" % node)
         lines.append("# rdr-flags " + " ".join("%s=%d" % (k, 1 if v else 0) for k, v in flags.items()))
         lines.append("# rdr-file %s" % f)
-        lines += ["v %.5f %.5f %.5f" % tuple(v) for v in b.vertices]
+        lines += ["v %.5f %.5f %.5f" % _to_space(v, space) for v in b.vertices]
         for corners, _mat in b.faces:
             lines.append("f " + " ".join(str(base + c) for c in corners))
             n_tri += max(1, len(corners) - 2)
@@ -530,7 +562,13 @@ def export_obj(store, name="level"):
         n_obj += 1
     if not n_obj:
         raise CollError("this level has no collision nodes to export")
-    return "\n".join(lines) + "\n", dict(objects=n_obj, triangles=n_tri)
+    return "\n".join(lines) + "\n", dict(objects=n_obj, triangles=n_tri, space=space)
+
+
+def obj_space(text):
+    """The '# rdr-space' an exported .obj says it is in, or None (a file Blender wrote: its comments are gone)."""
+    m = re.search(r"^#\s*rdr-space\s+(\w+)", text[:4000], re.M)
+    return m.group(1).lower() if m and m.group(1).lower() in SPACES else None
 
 
 def parse_obj(text):
@@ -615,12 +653,170 @@ def _node_name(nm, taken):
     return "%s_%02d" % (stem, k)
 
 
-def import_obj(store, text, replace=True, solid=True):
+def _collision_points(store):
+    """Every corner of the level's collision now (game space)."""
+    _bw, _rw, R, B = _lib()
+    use = store.ps2 or store.xbox
+    if not use:
+        return []
+    chunks = R.read_chunks(store.read(use))
+    pts = []
+    for _node, p, x, _fl, _f in _nodes(store):
+        num = p if use == store.ps2 else x
+        if 0 < num <= len(chunks) and chunks[num - 1].tag == "BND0":
+            try:
+                vs = B.read(chunks[num - 1].data).vertices
+            except (ValueError, IndexError):
+                continue
+            pts += [v for v in vs if abs(v[1] + 1000.0) >= 0.01]
+    return pts
+
+
+def _box(pts):
+    return [min(p[k] for p in pts) for k in range(3)], [max(p[k] for p in pts) for k in range(3)]
+
+
+def _overlap(a, b):
+    """How much two boxes are one (0..1: shared volume over the joined one, each side at least 1 cm)."""
+    inter = union = 1.0
+    for k in range(3):
+        lo, hi = max(a[0][k], b[0][k]), min(a[1][k], b[1][k])
+        inter *= max(0.0, hi - lo) + 0.01 if hi >= lo else 0.0
+        union *= max(a[1][k], b[1][k]) - min(a[0][k], b[0][k]) + 0.01
+    return inter / union if union > 0 else 0.0
+
+
+def guess_space(store, shapes):
+    """The space an .obj with no '# rdr-space' line is in (one that went through Blender): the reading whose box is
+    most the level's collision now; "blender" when the level has none or both read alike (the add-on's layout is
+    where a level is built). -> (space, why)."""
+    have = _collision_points(store)
+    pts = [v for _n, verts, _f, _fl, _fi in shapes for v in verts]
+    if not have or not pts:
+        return "blender", "the level has no collision to line it up with: read as the Blender add-on's layout"
+    now = _box(have)
+    g = _overlap(_box(pts), now)
+    b = _overlap(_box([_to_space(v, "blender") for v in pts]), now)
+    if g > b * 1.5 and g > 0.05:
+        return "game", "it lines up with the level's collision in game space (the Studio's level .obj layout)"
+    return "blender", "it lines up with the level's collision as the Blender add-on lays it out"
+
+
+def _base_name(nm):
+    """A node name as Blender may give it back: '.001' copies and a doubled 'bound_' taken off."""
+    nm = re.sub(r"\.\d{3}$", "", nm.strip())
+    nm = re.sub(r"[^A-Za-z0-9_]+", "_", nm).strip("_")
+    while nm.lower().startswith("bound_bound_"):
+        nm = nm[6:]
+    return nm.lower()
+
+
+class _Buffered:
+    """A store whose writes wait in memory until commit() (then go to the real store in the order made, once each)."""
+
+    def __init__(self, store):
+        self._s, self._w, self._order = store, {}, []
+
+    def __getattr__(self, k):
+        return getattr(self._s, k)
+
+    def read(self, name):
+        return self._w[name] if name in self._w else self._s.read(name)
+
+    def write(self, name, data):
+        if name not in self._w:
+            self._order.append(name)
+        self._w[name] = data
+
+    def commit(self):
+        for n in self._order:
+            self._s.write(n, self._w[n])
+
+
+def _poly_ny(verts, face):
+    """The up part of a polygon's facing (Newell's normal, unit): > 0.7 a floor, < -0.7 a face looking down."""
+    nx = ny = nz = 0.0
+    for i in range(len(face)):
+        a, b = verts[face[i]], verts[face[(i + 1) % len(face)]]
+        nx += (a[1] - b[1]) * (a[2] + b[2])
+        ny += (a[2] - b[2]) * (a[0] + b[0])
+        nz += (a[0] - b[0]) * (a[1] + b[1])
+    ln = (nx * nx + ny * ny + nz * nz) ** 0.5
+    return ny / ln if ln > 1e-9 else 0.0
+
+
+def _faces_now(store):
+    """Every collision face the level has now, as a set of its rounded corners (game space)."""
+    _bw, _rw, R, B = _lib()
+    use = store.ps2 or store.xbox
+    if not use:
+        return set()
+    chunks = R.read_chunks(store.read(use))
+    out = set()
+    for _node, p, x, _fl, _f in _nodes(store):
+        num = p if use == store.ps2 else x
+        if 0 < num <= len(chunks) and chunks[num - 1].tag == "BND0":
+            try:
+                b = B.read(chunks[num - 1].data)
+            except (ValueError, IndexError):
+                continue
+            for corners, _m in b.faces:
+                out.add(frozenset(tuple(round(c, 2) for c in b.vertices[i]) for i in corners))
+    return out
+
+
+def new_down_faces(store, shapes):
+    """[(shape index, face index)] of the .obj's NEW faces (the level has no face with those corners) that are floors
+    looking down. The game stands on a face only from its front: one turned over is walked through -- the player
+    slides or falls (2026-11-30: 8 such faces from the user's Blender edit of the mansion). The level's own faces
+    looking down (ceilings, undersides: Ranch has 247) are left as they are."""
+    have = _faces_now(store)
+    out = []
+    for si, (_nm, verts, faces, _fl, _fi) in enumerate(shapes):
+        for fi, f in enumerate(faces):
+            if _poly_ny(verts, f) < -0.7 and \
+                    frozenset(tuple(round(c, 2) for c in verts[i]) for i in f) not in have:
+                out.append((si, fi))
+    return out
+
+
+def import_obj(store, text, replace=True, solid=True, space=None, turn_up=False, reference=None):
     """Collision from an OBJ: each object a collision node, named after it (an exported file's names come back as
     they were), with its '# rdr-flags' and into its '# rdr-file' .bnds when the file has them (else solid /
     walk-through, in the level's own collision file); an object over MAX_FACES faces cut into several. replace: the
-    level's own collision nodes taken out first (their chunks emptied: nothing else moves). -> report."""
+    level's own collision nodes taken out first (their chunks emptied: nothing else moves). space: SPACES, or None
+    for the file's own '# rdr-space' line, else guess_space. An object without '# rdr-flags' (Blender drops comments)
+    takes the flags and .bnds of the level's node of its name. turn_up: new floor faces looking down made two-sided
+    -- the face as it is plus a copy facing up -- so it stands from either side (new_down_faces; the user's choice
+    2026-11-30). reference: the store "new" is judged against (default: the level as it is). -> report."""
     shapes = parse_obj(text)
+    real, store = store, _Buffered(store)                # all of it in memory first: nothing written unless it all goes
+    said = obj_space(text)
+    if space in SPACES:
+        why = "as asked"
+    elif said:
+        space, why = said, "the file says so"
+    else:
+        space, why = guess_space(store, shapes)
+    if space == "blender":                              # back to game space (the half turn is its own inverse)
+        shapes = [(nm, [_to_space(v, "blender") for v in verts], faces, fl, fi) for nm, verts, faces, fl, fi in shapes]
+    known = {}
+    for n, _p, _x, fl, f in _nodes(store):
+        known.setdefault(_base_name(n), (fl, f))
+    kept = 0
+    fixed = []
+    for nm, verts, faces, fl, fi in shapes:
+        if fl is None and fi is None:
+            hit = known.get(_base_name(nm))
+            if hit:
+                fl, fi = dict(hit[0]), hit[1]
+                kept += 1
+        fixed.append((nm, verts, faces, fl, fi))
+    shapes = fixed
+    down = new_down_faces(reference or store, shapes)
+    if turn_up and down:
+        for si, fi in down:
+            shapes[si][2].append(list(reversed(shapes[si][2][fi])))
     pieces = []
     for nm, verts, faces, flags, f in shapes:
         for k in range(0, len(faces), MAX_FACES):
@@ -643,9 +839,15 @@ def import_obj(store, text, replace=True, solid=True):
         fl = [it[3] for it in items]
         names += add_many(store, [(it[1], it[2]) for it in items], names=[it[0] for it in items], solid=solid,
                           flag_sets=fl if any(x is not None for x in fl) else None, target=f)
+    if not names:
+        raise CollError("no collision nodes came out of the .obj: nothing was changed")
+    store.commit()
+    store = real
     budget = max(PS2_COLLISION_BUDGET, before)
     return dict(nodes=len(names), triangles=tris, removed=removed, names=names[:50], before=before,
-                over_ps2=tris > budget, ps2_budget=budget, files=len(groups))
+                over_ps2=tris > budget, ps2_budget=budget, files=len(groups), space=space, space_why=why,
+                down_new=len(down), turned_up=len(down) if turn_up else 0,
+                flags_by_name=kept)
 
 
 def selftest(folder_copy, archive="LVLS_M2/MANTOMB2.DAT"):

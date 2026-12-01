@@ -1079,7 +1079,80 @@ async function newDatDialog() {
   }, [{ label: 'Cancel' }, { label: 'Make', cls: 'primary', run: (b) => {
     const v = b._get();
     if (!/^[a-z0-9_]{1,8}$/i.test(v.name)) { toast('Give a name: letters, digits and _ only', 'bad'); return true; }
-    startJob('de_newdat', v, 'New .dat');
+    // a blank level: its own files asked for as soon as it is made (2026-11-30, the user's: no dropping the
+    // add-on's export into the .dat folders by hand)
+    startJob('de_newdat', v, 'New .dat').then((ok) => { if (ok && v.blank) levelFilesDialog(v.kind, v.name.toLowerCase(), v.template); });
+  } }]);
+}
+
+// The level's own files (the Blender add-on's export) into a level New .dat just made: a Showdown map's 2- and
+// 4-player halves each get their own (or the 2-player files for both), a story level one set. Picked files or a picked
+// folder; an export named for another level is renamed to this one by the server (de_x_level_files).
+function levelFilesDialog(kind, name, template) {
+  const parts = kind === 'sng'
+    ? [{ key: `lvls_sng/${name}.dat`, label: 'Level files' }]
+    : [{ key: `lvls_m2/${name}2.dat`, label: '2 players' }, { key: `lvls_m4/${name}4.dat`, label: '4 players' }];
+  for (const p of parts) p.files = [];
+  let same = null;
+  dialog('Level files for ' + name, (b) => {
+    b.append(el('p', 'muted', 'Pick the level files the Blender add-on exported (its .rsc / .xrsc, .bnds, .znes, .spwn ... '
+      + 'or the folder holding them). They go into the level\'s .dat folder' + (parts.length > 1 ? 's' : '')
+      + '; files exported under another level\'s name are renamed to this one. Skip to add them later.'));
+    const grid = el('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:90px auto auto 1fr;gap:8px;align-items:center';
+    for (const p of parts) {
+      const pick = (dir) => {
+        const inp = el('input'); inp.type = 'file'; inp.multiple = true;
+        if (dir) inp.webkitdirectory = true;
+        inp.onchange = () => {
+          p.files = [...inp.files];
+          p.info.textContent = p.files.length ? p.files.length + ' file(s): ' + p.files.slice(0, 4).map((f) => f.name).join(', ')
+            + (p.files.length > 4 ? ' …' : '') : 'none picked';
+          p.info.title = p.files.map((f) => f.webkitRelativePath || f.name).join('\n');
+        };
+        inp.click();
+      };
+      const fb = el('button', '', 'Files…'); fb.onclick = () => pick(false);
+      const db = el('button', '', 'Folder…'); db.onclick = () => pick(true);
+      p.info = el('span', 'muted', 'none picked');
+      p.info.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      p.btns = [fb, db];
+      grid.append(el('span', null, p.label), fb, db, p.info);
+    }
+    b.append(grid);
+    if (parts.length > 1) {
+      const lab = el('label', 'muted');
+      lab.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:8px';
+      same = el('input'); same.type = 'checkbox';
+      same.onchange = () => { for (const x of parts[1].btns) x.disabled = same.checked; parts[1].info.style.opacity = same.checked ? '.4' : ''; };
+      lab.append(same, 'The 4-player map uses the 2-player files too (renamed for it)');
+      b.append(lab);
+    }
+    b.append(el('p', 'muted', 'Each .dat folder is listed in ' + parts.map((p) => p.key).join(' and ') + '. Build puts them on the disc.'));
+  }, [{ label: 'Skip' }, { label: 'Add files', cls: 'primary', run: async (b, btn) => {
+    if (same && same.checked) parts[1].files = parts[0].files;
+    const todo = parts.filter((p) => p.files.length);
+    if (!todo.length) { toast('Pick the level files first (or Skip)', 'bad'); return true; }
+    btn.disabled = true; btn.textContent = 'Adding…';
+    let n = 0;
+    for (const p of todo) {
+      try {
+        const payload = [];
+        for (const f of p.files) {
+          // a picked folder: its own top folder dropped (the files land at the .dat's top; deeper ones keep their place)
+          const rel = (f.webkitRelativePath || f.name).split('/');
+          payload.push({ name: rel.length > 1 ? rel.slice(1).join('/') : rel[0], data: await readAsB64(f) });
+        }
+        const r = await post('de_x_level_files', { folder: p.key, files: payload, template });
+        showNotes(r.notes);
+        n += r.added.length;
+        if (!r.bundle) toast(`${p.key}: no lvl_….rsc or .xrsc among the files — the level keeps the blank template's geometry`, 'bad');
+      } catch (e) { toast(p.key + ': ' + e.message, 'bad'); }
+    }
+    toast(`${n} file(s) added to ${todo.map((p) => p.key).join(' and ')}`, 'good');
+    folder = todo[0].key;
+    await refresh();
+    if (A && A.refreshLists) A.refreshLists();
   } }]);
 }
 
@@ -2429,9 +2502,11 @@ function wire() {
   $('#dePgManual').onclick = () => setPage('manual');
   $('#dePgSettings').onclick = () => setPage('settings');
   // the PS2 / Xbox switch (xboxmode.js) picks where Build puts the mod
-  $('#deBuild').onclick = () => (window.rdrPlatform && window.rdrPlatform() === 'xbox'
-    ? startJob('de_x_xbox_build', {}, 'Build into the Xbox game')
-    : startJob('de_build', {}, 'Build into the working disc'));
+  $('#deBuild').onclick = async () => {
+    if (window.rdrPlatform && window.rdrPlatform() === 'xbox') return startJob('de_x_xbox_build', {}, 'Build into the Xbox game');
+    if (window.rdrAskPs2Build && !(await window.rdrAskPs2Build())) { status('Build: not started'); return; }   // sounds, sizes
+    return startJob('de_build', {}, 'Build into the working disc');
+  };
   $('#deRestore').onclick = restoreDialog;
   $('#deNewDat').onclick = newDatDialog;
   if ($('#deDeleteDat')) $('#deDeleteDat').onclick = deleteDatDialog;

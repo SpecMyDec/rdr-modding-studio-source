@@ -80,7 +80,7 @@ class _Bytes:
 
 
 XBOX_ONLY = ('.xrsc', '.xrnt', '.xznes', '.xtex', '.xmod', '.xck', '.xshadows', '.xlsh', '.xfilm', '.xhud', '.xmmb', '.xrain',
-             '.xflares', '.xalpha', '.xbd', '.xhd')
+             '.xflares', '.xalpha', '.xbd', '.xhd', '.xstm')    # .xstm: a stream replaced for the Xbox (streams.dat/)
 
 
 def is_xbox_only(name):

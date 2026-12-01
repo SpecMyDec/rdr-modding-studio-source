@@ -264,6 +264,94 @@ class More:
         notes = self.adopt_level_exports() or self.complete_new_level(key)
         return {'folder': key, 'why': why, 'added': added, 'notes': notes}
 
+    _PLACE_KEEP = ('.bxes', '.lnes', '.aisp', '.spwn', '.glows', '.sneak', '.duel', '.lgt', '.fog', '.fade',
+                   '.shadows', '.flags', '.enm')
+
+    def _template_place(self, group, template, stem):
+        """{file name (renamed for stem), lower: normalised text} of the template level's own place files (boxes,
+        lines, spawns ...): how an export that only carried its base's copies is told apart from its own."""
+        import ps2build as PB
+        tpl = (template or ('saloon' if group == 'lvls_sng' else 'ranch')).lower()
+        pc = '' if group == 'lvls_sng' else group[-1]
+        index, dats, _h = self.de.index()
+        archives = {a.lower() for a in index['archives']}
+        cands = [('%s/%s%s.dat' % (group, tpl, pc), 'lvl_%s%s' % (tpl, pc)), ('lvls_sng/%s.dat' % tpl, 'lvl_' + tpl)]
+        arc, tstem = next(((a, t) for a, t in cands if a in archives), (None, None))
+        if not arc:
+            return {}
+        iso = PB.Iso(self.de.s.vanilla_path)
+        try:
+            clean = self.de._clean_for_pb(None, iso, dats, arc)
+        finally:
+            iso.close()
+        pat = re.compile(r'(?<![a-z0-9])' + re.escape(tstem) + r'(?=[_.]|$)', re.I)
+        out = {}
+        for f in os.listdir(clean):
+            if f.lower().endswith(self._PLACE_KEEP) and pat.search(f):
+                txt = open(os.path.join(clean, f), 'rb').read().decode('latin-1')
+                out[pat.sub(stem, f).lower()] = pat.sub(stem, txt).replace('\r', '').strip().lower()
+        return out
+
+    def level_files(self, key, files, template=None):
+        """A new level's own files (the Blender add-on's export: picked files or a picked folder) put into its .dat
+        folder by the level editor's New level, straight after the level is made -- no dropping them in by hand. An
+        export under another level's name is renamed to this one (adopt_level_exports); a PS2 bundle given without
+        its Xbox one gets its .xrsc remade from it (the blank template's would be left behind otherwise). -> report."""
+        key = (key or '').replace('\\', '/').lower()
+        group, _, arch = key.rpartition('/')
+        if group not in self._BASES or not arch.endswith('.dat'):
+            raise ValueError('%s is not a level .dat folder' % key)
+        folder = self.de.folder_path(key)
+        if not os.path.isdir(folder):
+            raise ValueError('%s is not in the mods folder: make the level first' % key)
+        if not files:
+            raise ValueError('no files given')
+        stem = 'lvl_' + arch[:-4]
+        side = ('_nav.rsc', '_view.rsc', '_nav.xrsc', '_view.xrsc')
+        given = [os.path.basename((f.get('name') or '').replace('\\', '/')).lower() for f in files]
+        bundles = [n for n in given if n.startswith('lvl_') and n.endswith(('.rsc', '.xrsc')) and not n.endswith(side)]
+        # the blank template's place files (its spawns; boxes and lines emptied), to keep over an export's copies
+        # of its base level's own (2026-11-30: the add-on's export carried Ranch's 21 boxes / lines / AI files,
+        # which put Ranch's back into the blank level)
+        before = {f.lower(): open(os.path.join(folder, f), 'rb').read() for f in os.listdir(folder)
+                  if f.lower().startswith(stem) and f.lower().endswith(self._PLACE_KEEP)}
+        added = self.upload('mods', key, files)
+        notes = self.adopt_level_exports() or self.complete_new_level(key)
+        kept = []
+        try:
+            tpl = self._template_place(group, template, stem)
+            for f in os.listdir(folder):
+                low = f.lower()
+                if low not in before or low not in tpl:
+                    continue
+                now = open(os.path.join(folder, f), 'rb').read()
+                if now != before[low] and now.decode('latin-1').replace('\r', '').strip().lower() == tpl[low]:
+                    with open(os.path.join(folder, f), 'wb') as fh:
+                        fh.write(before[low])
+                    kept.append(f)
+        except Exception as ex:                                 # noqa: BLE001
+            notes.append('%s: the template level files could not be compared (%s)' % (key, ex))
+        if kept:
+            wb = os.path.join(self.de.workbench, 'Levels', arch)          # its shared copy (complete_new_level's) too
+            if os.path.isdir(wb):
+                for f in kept:
+                    try:
+                        shutil.copyfile(os.path.join(folder, f), os.path.join(wb, f))
+                    except OSError:
+                        pass
+            notes.append('%s: %d file(s) of the export were only the template level own files (%s ...) -- the blank '
+                         'template version kept' % (key, len(kept), ', '.join(sorted(kept)[:4])))
+        has_ps2 = any(n.endswith('.rsc') for n in bundles)
+        has_xbox = any(n.endswith('.xrsc') for n in bundles)
+        if has_ps2 and not has_xbox and os.path.isfile(os.path.join(folder, stem + '.rsc')):
+            try:
+                from .xboxmode import xbox as _xbox
+                _xbox(self.de).make_level_xrsc(folder, stem, group, notes.append)
+            except Exception as ex:                             # noqa: BLE001
+                notes.append('%s: no Xbox level bundle made (%s) -- the Xbox build converts the PS2 one' % (stem, ex))
+        return {'folder': key, 'added': added, 'notes': notes, 'level': stem,
+                'bundle': 'both' if has_ps2 and has_xbox else 'ps2' if has_ps2 else 'xbox' if has_xbox else None}
+
     def import_zip(self, fname, data):
         """A .dat folder exported as a .zip (Export .dat folder) into the mods folder where its marker says."""
         self._busy_check('mods')
@@ -2677,8 +2765,12 @@ class More:
                 choice = c.get('choice') if c.get('sig') == self._level_sig(folder, stem) else None
                 if choice is None and choices.get('_never_ask'):
                     choice = 'keep'                     # every level full size, not asked (the user's choice)
+                forced = size > self.PS2_HEAP_MAX
+                if forced:
+                    choice = 'downscale'                # full size it does not load (PS2_HEAP_MAX): not asked
                 out[arch] = {'archive': arch, 'size': size, 'estimated': est, 'limit': self.PS2_LEVEL_MAX,
-                             'choice': choice, 'never_ask': bool(choices.get('_never_ask'))}
+                             'choice': choice, 'never_ask': bool(choices.get('_never_ask')), 'forced': forced,
+                             'heap_limit': self.PS2_HEAP_MAX}
         return out
 
     def ps2_size_check(self):
@@ -2728,10 +2820,14 @@ class More:
         built copy (`files`, {name: bytes}, changed in place)."""
         arch = archive.lower()
         c = self.ps2_downscale_choices().get(arch) or {}
+        stem = 'lvl_' + arch.split('/')[-1][:-4]
+        big = next((k for k in files if k.lower().rsplit('/', 1)[-1] == stem + '.rsc'), None)
+        if big is not None and len(files[big]) > self.PS2_HEAP_MAX:
+            self._ps2_fit_heap(archive, files, big, log)        # whatever was chosen: full size does not load
+            return
         if c.get('choice') != 'downscale':
             return
         folder = os.path.join(self.de.mods, *arch.split('/'))
-        stem = 'lvl_' + arch.split('/')[-1][:-4]
         if c.get('sig') != self._level_sig(folder, stem):
             log('  %s: its files changed since you chose to downscale it -- built full size (Sync to PS2 asks again)'
                 % archive)
@@ -2748,6 +2844,33 @@ class More:
         log('  %s: %d texture(s) made half size for the PS2 (textures %.1f -> %.1f MB; the level %.1f -> %.1f MB)'
             % (archive, n, before / 1e6, after / 1e6, len(files[key]) / 1e6, len(new) / 1e6))
         files[key] = new
+
+    # The PS2 game loads a level bundle into its 19.6 MB main heap (the heap at *0x0079DD80: size 19,613,280), and the
+    # characters, sounds and the rest of the level go there too. Measured in PCSX2 2026-11-30 on the mansion (Red vs
+    # Nate Harlow): its 8.96 MB bundle ran the heap out while the characters loaded -- "FATAL: Heap overrun (5728
+    # bytes requested)", an endless loading screen; with half-size textures (6.42 MB) it loaded and played with 2.5 MB
+    # of heap left. Stock Ranch (2.41 MB) leaves 8.4 MB. A bundle over this is made smaller whatever was chosen.
+    PS2_HEAP_MAX = 8_000_000
+
+    def _ps2_fit_heap(self, archive, files, key, log=print):
+        import modconvert as MC
+        old = len(files[key])
+        new, n, factor = None, 0, 2
+        for factor in (2, 4):
+            try:
+                new, n, _before, _after = MC.downscale_level_textures(files[key], factor)
+            except Exception as ex:                             # noqa: BLE001
+                log('  %s: WARNING its level bundle is %.1f MB, too big for the PS2 game\'s memory (it hangs loading),'
+                    ' and its textures could not be made smaller (%s)' % (archive, old / 1e6, ex))
+                return
+            if len(new) <= self.PS2_HEAP_MAX:
+                break
+        files[key] = new
+        log('  %s: its level bundle (%.1f MB) is too big for the PS2 game\'s memory -- full size it hangs loading '
+            '("Heap overrun") -- so its %d texture(s) were made %s for the PS2 (the level %.1f -> %.1f MB)%s'
+            % (archive, old / 1e6, n, 'half size' if factor == 2 else 'a quarter size', old / 1e6, len(new) / 1e6,
+               '' if len(new) <= self.PS2_HEAP_MAX else '. STILL TOO BIG: it may not load -- leave models or '
+               'collision out of its PS2 export'))
 
     def xbox_sweep(self):
         """Every Xbox file in the mods folder, however it got there (Explorer, a Blender export folder, an old
@@ -5164,6 +5287,8 @@ def handle_post(h, route, body):
         return dict(ok=True, **m.level_name_set(g('archive', ''), g('title', ''), g('subtitle', '')))
     if route == 'de_x_import_dir':
         return dict(ok=True, **m.import_dir(g('name', ''), g('marker') or None, g('files') or []))
+    if route == 'de_x_level_files':
+        return dict(ok=True, **m.level_files(g('folder', ''), g('files') or [], g('template') or None))
     if route == 'de_x_import_zip':
         return dict(ok=True, **m.import_zip(g('name', ''), base64.b64decode(g('data') or '')))
     if route == 'de_x_export_zip':

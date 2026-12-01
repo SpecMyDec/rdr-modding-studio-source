@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.4.2 -- 2026-11-30
+
+### Level editor
+- **Music tab** (Level > Music, beside Textures): a level's songs. Pick a music stream for each cue (a Showdown map's song and its end; a story level's waves), ▶ to hear it, and set its volume. A cue the game picks at random from several songs (Coliseum's Showdown song is one of three) shows each of them. The game reads a sound list from SWAT.DAT when SWAT.DAT has it (a level's own copy is then never read), so a New .dat level gets a sound set of its own the first time its songs change: a free sound number, copies of its sound lists and its bank on both consoles (sound memory stays the same), its own songs (checked in PCSX2: the mansion loaded with its own Showdown song in the game's music table). A stock level's list is SWAT.DAT's, shared by every level of its number, and the tab says so. **Main menu (FRONT)** lists the menu's songs (snd_99.csv, its PS2 and Xbox rows), changed in SWAT.DAT and FRONT.DAT alike. Works with Game: PS2 or Xbox.
+- **New level asks for the level's files**: after "+ New level…" makes a blank level, pick the files the Blender add-on exported (files or their folder) and they go into the level's .dat folder -- for a Showdown map one set for 2 players and one for 4 (or the 2-player files for both). An export made under another level's name is renamed to the new one (inside its text files too); a PS2-only export gets its Xbox level bundle made from it. No more dropping files into the .dat folders in the Data Editor.
+- **Collision .obj lines up with the Blender add-on's level**: the export is laid out as the add-on lays a level out, so File > Import > Wavefront puts it right on the level (it came in turned half round). "Game space" is still there, to line up with the Studio's own level .obj. An import reads the layout the file says; a file saved from Blender (comments gone) is read in the layout that lines up with the level's collision, and each object takes the flags and collision file of the level's node of its name.
+- **Floors facing down made two-sided on import**: the game stands on a collision face only from its front, so a new floor whose face looks down is walked through (the player slides or falls). The import names such faces and offers to make them face both ways -- the face kept, plus a copy facing up. The level's own ceilings and undersides are left alone. Checked in game on the mansion.
+
+### Fixes
+- **A level too big for the PS2's memory is always made smaller**: the PS2 game loads a level bundle into its 19.6 MB main heap with the characters and the rest; the mansion's 8.96 MB bundle ran it out while the characters loaded ("FATAL: Heap overrun", found in PCSX2) -- the endless loading screen. Sync to PS2 now makes the textures of a bundle over 8 MB half size (a quarter if that is not enough) even when "keep full size" was chosen. With half-size textures the mansion loads and plays on the PS2 (checked in PCSX2, 2.5 MB of memory to spare).
+- Animation viewer (and the archive list) on an archive a .dat folder adds files to -- SWAT.DAT with a new character -- failed with "'_SideEntry' object has no attribute 'headroom'", on both consoles.
+- New level's files: an export's copies of its base level's boxes, lines and AI files (the add-on writes Ranch's) no longer replace the blank template's -- the level starts with only its spawns.
+- Collision of a level whose PS2 bundle is New .dat's placeholder beside the add-on's Xbox one: export finds it, an import keeps the Xbox numbers for both games, and an import that fails changes nothing (it had left the level with no collision).
+
+### Audio (Media > Audio)
+- **Replace a voice or music stream** ("replace" beside each stream): opens the loop editor on the stream -- its rate, channels and loop to start from, a **Volume** slider with **Normalize**, the loop start and end -- and puts the result in the stream's place (it has to fit; lower the rate if not). With Game: Xbox picked it replaces the Xbox game's stream -- Sync to Xbox writes it into stream0-4.dat -- and the PS2 gets it too when it has room. A stream replaced on the PS2 now reaches the Xbox as well, and a replaced stream plays replaced in the Studio.
+- **Loop editor (Create a stream)**: the playhead follows the music while it plays (it stopped after a restart); a click moves the music there; Volume / Normalize.
+- **Sound memory check before a PS2 build**: Sync to PS2 / Build warns when a level's sound banks no longer fit its sound memory (whatever changed them) -- the banks a level loads share it, so two that each fit can be too much together. Such a level may not load.
+
 ## 2.4.1 -- 2026-11-30
 
 ### Level editor
