@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.4 -- 2026-12-02
+
+### Level editor
+- **Load screen tab** (Level > Load screen, beside Music): how long a single player level's load screen (its 3D load show: the character, the camera shots) plays at least, so its animation is seen through -- the game ends it the moment the level has loaded, or skips it on a quick load. "One round of its shots" sets the time its camera shots take; 0 = as the game does it. The level always waits for its own loading too, and the character's end animation and the level's cutscene follow as before. Single player levels only (Showdown maps keep theirs). The PS2 reads it with a new Script Hook, Load screen time (MinLoadTime in the level's .lsh; checked in PCSX2: Bear Mountain's Shadow Wolf screen held 40 s, then his end animation and the cutscene); the Xbox recomp gets the seconds in rdrstudio_hooks.cfg.
+
+### Fixes
+- Level > Music: opening the tab hid the Level row of tabs (only clicking "Level" brought it back).
+
 ## 2.4.3 -- 2026-12-01
 
 ### Fixes

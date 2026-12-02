@@ -1104,6 +1104,8 @@ try {
               title="The pictures painted on this level's surfaces">Textures</button>
       <button data-tab="music" data-ws="LEVEL"
               title="The songs this level plays">Music</button>
+      <button data-tab="loadshow" data-ws="LEVEL"
+              title="How long a single player level's load screen plays at least">Load screen</button>
     </span>
     <!-- Its own top-level tab (11/5, the developer could not find it inside Media). -->
     <span class="ws" data-ws="ANIMATION">
@@ -1777,6 +1779,35 @@ try {
         <div class="scroll pad" id="lvlMusicRow">
           <div id="lvlMusicList" style="max-width:720px"></div>
           <button id="lvlMusicSave" style="margin-top:6px" title="Changes this level's own copy of its music list only: other levels that share it keep their songs">Save music</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- A single player level's load screen time (MinLoadTime in its .lsh; loadhold.py). -->
+    <section class="tab" id="tab-loadshow">
+      <div style="flex:1; display:flex; flex-direction:column; min-width:0">
+        <div class="bar">
+          <select id="lshLevel" style="width:260px"></select>
+          <span id="lshNote" class="muted"></span>
+        </div>
+        <div class="scroll pad" id="lshBody" style="display:none">
+          <div style="max-width:720px">
+            <p class="muted" style="margin-top:0">The game ends a level's load screen the moment the level has loaded,
+              so a quick load cuts its animation short (or skips it). Set how long it plays at least: the level
+              still waits for its own loading too, so the screen never ends before the game is ready.
+              0 = as the game does it.</p>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <label for="lshSeconds">Load screen plays at least</label>
+              <input id="lshSeconds" type="number" min="0" max="120" step="0.5" style="width:80px">
+              <span>seconds</span>
+              <button id="lshRound" title="One round of its camera shots (the HoldTime of each, which the show loops)">One round of its shots</button>
+              <button id="lshOwn" title="No minimum: the load screen ends as soon as the level has loaded">Game's own (0)</button>
+            </div>
+            <div id="lshInfo" class="dim" style="font-size:11px;margin-top:6px"></div>
+            <button id="lshSave" style="margin-top:8px">Save load screen time</button>
+            <p class="dim" style="font-size:11px">PS2: the working disc's executable gets the code that reads the time
+              (Script Hooks: Load screen time). Xbox: Sync to Xbox gives the recomp the time.</p>
+          </div>
         </div>
       </div>
     </section>

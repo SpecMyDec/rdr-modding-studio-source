@@ -689,6 +689,13 @@ class DataEditor:
         top = self.folder_path('swat.dat')
         if os.path.isdir(top) and any(f.lower().endswith('_lods.rsc') for _r, _d, fs in os.walk(top) for f in fs):
             want.add('alttex')
+        # a single player level with a load screen time (Level > Load screen): the code that reads it (codemods_loadhold)
+        try:
+            from . import loadhold as _lh
+            if _lh.holds(self.s):
+                want.add('loadhold')
+        except Exception:                                       # noqa: BLE001
+            pass
         if raw:
             return want
         from . import hookmods as _hooks                       # Script Hooks: the ones switched off stay out

@@ -36,6 +36,9 @@ HOOKS = [
     ('colseum', 'Coliseum on the PS2',
      'The Xbox-only Showdown stage The Coliseum is offered on the PS2 (the game turns it down by name). The Xbox game '
      'has it already.', True, False),
+    ('loadhold', 'Load screen time',
+     'A single player level\'s load screen plays for at least the time set in Level > Load screen, so its animation '
+     'can be seen through (the level still waits for its own loading).', True, True),
     ('unlocknew', 'Unlock added maps and characters',
      'Showdown maps and characters mods add are unlocked on every profile (a save made before them has no unlock '
      'for them, so they would stay hidden).', True, True),
@@ -196,3 +199,9 @@ def write_xbox(de, folder=None):
         for a, _l, _p, xb, _d in CONTROLS:
             if xb:
                 f.write('control %s %s\n' % (a, ctl[a]))
+        try:                                                    # Level > Load screen: seconds per level archive
+            from . import loadhold as _lh
+            for arc, sec in sorted(_lh.holds(de.s).items()):
+                f.write('loadhold %s %g\n' % (arc, sec))
+        except Exception:                                       # noqa: BLE001
+            pass

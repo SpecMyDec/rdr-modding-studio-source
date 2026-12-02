@@ -12038,6 +12038,46 @@ function stopLevelMusic() {
 }
 // The Music tab (Level > Music): its own level picker, on the open level when the tab is shown.
 function musicArea(arc) { return level && level.archive === arc ? level.area : null; }
+// Level > Load screen: a single player level's load screen time (MinLoadTime in its .lsh, rdrstudio/loadhold.py)
+let lshInfo = null;
+async function refreshLoadShow() {
+  const arc = $('#lshLevel')?.value || '';
+  const body = $('#lshBody');
+  if (!body) return;
+  body.style.display = 'none';
+  lshInfo = null;
+  $('#lshNote').textContent = arc ? 'Reading its load screen…' : 'Pick a single player level.';
+  if (!arc) return;
+  let r;
+  try { r = await api('load_hold?archive=' + encodeURIComponent(arc)); }
+  catch (e) { $('#lshNote').textContent = 'Could not read its load screen: ' + e.message; return; }
+  if (($('#lshLevel')?.value || '') !== arc) return;
+  if (r.error || r.note || r.seconds == null) { $('#lshNote').textContent = r.error || r.note || 'No load screen.'; return; }
+  lshInfo = r;
+  $('#lshNote').textContent = r.file + (r.character ? ' -- ' + r.character : '');
+  $('#lshSeconds').value = r.seconds || 0;
+  $('#lshSeconds').max = r.max || 120;
+  $('#lshRound').textContent = `One round of its shots (${r.show_length} s)`;
+  $('#lshInfo').textContent = r.seconds > 0
+    ? `Now: at least ${r.seconds} s (or longer, while the level is still loading).`
+    : "Now: the game's own -- the load screen ends as soon as the level has loaded.";
+  body.style.display = '';
+}
+if ($('#lshRound')) $('#lshRound').onclick = () => { if (lshInfo) $('#lshSeconds').value = lshInfo.show_length; };
+if ($('#lshOwn')) $('#lshOwn').onclick = () => { $('#lshSeconds').value = 0; };
+if ($('#lshSave')) $('#lshSave').onclick = async () => {
+  const arc = $('#lshLevel')?.value || '';
+  if (!arc || !lshInfo) return;
+  const sec = parseFloat($('#lshSeconds').value || '0');
+  if (!(sec >= 0 && sec <= (lshInfo.max || 120))) return toast(`The time is 0 to ${lshInfo.max || 120} seconds.`, 'warn');
+  try {
+    const r = await post('load_hold_set', { archive: arc, seconds: sec });
+    toast((sec > 0 ? `Load screen: at least ${r.seconds} s` : "Load screen: the game's own")
+      + (r.notes && r.notes.length ? '\n' + r.notes.join('\n') : ''), 'good');
+  } catch (e) { return toast(e.message, 'bad'); }
+  refreshLoadShow();
+};
+
 async function refreshLevelMusic() {
   const row = $('#lvlMusicRow');
   if (!row) return;
@@ -12802,6 +12842,11 @@ function showTab(name) {
   if (name === 'creatures') loadCreatures();
   if ((name === 'campaign' || name === 'unlocks') && !campaign) loadCampaign();
   if (name === 'assets') loadAssets();
+  if (name === 'loadshow') {
+    const sel = $('#lshLevel');
+    if (level && sel && [...sel.options].some((o) => o.value === level.archive)) sel.value = level.archive;
+    refreshLoadShow();
+  }
   if (name !== 'music') stopLevelMusic();
   if (name === 'music') {
     const sel = $('#musLevel');
@@ -16613,6 +16658,15 @@ for (const [sel, contSel, rowSel] of FILTERS) {
         sel.append(o);
       }
       if (mans) sel.value = mans.archive;
+    }
+    if ($('#lshLevel')) {
+      for (const l of levels) {
+        if (!/^LVLS_SNG\//i.test(l.archive || '')) continue;
+        const o = el('option', null, l.name);
+        o.value = l.archive;
+        $('#lshLevel').append(o);
+      }
+      $('#lshLevel').onchange = () => refreshLoadShow();
     }
     $('#texLevel').onchange = (e) => loadTextures(e.target.value, null);
     if ($('#musLevel')) $('#musLevel').onchange = () => refreshLevelMusic();

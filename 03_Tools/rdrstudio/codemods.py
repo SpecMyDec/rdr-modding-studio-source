@@ -85,10 +85,13 @@ FEATURES = [
     # 2026-11-17: Script Hooks > Unlock added maps and characters, on the PS2 (codemods_unlocknew.py); again at the END
     ("unlocknew", "Unlock Added Maps And Characters", "Showdown maps and characters mods add count as unlocked on any save (a save made before them has no unlock for them).",
      "Nothing to press. Added by the Data Editor's build when the mod adds maps or characters."),
+    # 2026-12-01: Level > Load screen: a level's load show plays at least its MinLoadTime (codemods_loadhold.py); END
+    ("loadhold", "Load Screen Time", "A level's load screen plays for at least the time set in Level > Load screen (MinLoadTime in its .lsh), so its animation can be seen through; the level still waits for its own loading.",
+     "Nothing to press. Added by the Data Editor's build when a level has a load screen time."),
 ]
 KEYS = [f[0] for f in FEATURES]
 # set by the Data Editor's build, not ticked in the Code Mods tab
-AUTO_KEYS = ("lineup2", "lineup2bg", "alttex", "colseum", "unlocknew")
+AUTO_KEYS = ("lineup2", "lineup2bg", "alttex", "colseum", "unlocknew", "loadhold")
 # the rows "unlocknew" unlocks (unlockables.csv names the mod added), set for a build by `controls`
 UNLOCKNEW_NAMES = []
 RESEARCH_KEYS = ["hitlog", "memwatch"]
@@ -1053,6 +1056,9 @@ def build(img, feats):
     if "unlocknew" in feats and "unlockall" not in feats and UNLOCKNEW_NAMES:   # Unlock Everything covers them
         from . import codemods_unlocknew as CU
         parts.append(("unlock added maps and characters", *CU.build(img, UNLOCKNEW_NAMES)))
+    if "loadhold" in feats:
+        from . import codemods_loadhold as CH
+        parts.append(("load screen time", *CH.build(img)))
     if any(k in ROW_LABEL for k in feats):
         mw, mh = build_menu(img, feats)
         parts.append(("cheat menu", mw, mh))

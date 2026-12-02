@@ -677,6 +677,18 @@ class Xbox:
                 'converted now' % (own_n, cache.hits, converted_n))
         self.de._stop_point('before writing the Xbox game files')
         self._name_alternates(out, log)
+        # Level > Load screen's MinLoadTime is the PS2 code mod's key: the recomp gets the seconds from
+        # rdrstudio_hooks.cfg, so the Xbox's .xlsh is left as its own game reads it
+        from .loadhold import _KEY_RE
+        for arch in out:
+            for inner in list(out[arch]):
+                if inner.lower().endswith('.xlsh'):
+                    try:
+                        txt = out[arch][inner].decode('latin-1')
+                    except Exception:                           # noqa: BLE001
+                        continue
+                    if _KEY_RE.search(txt):
+                        out[arch][inner] = _KEY_RE.sub('', txt).encode('latin-1')
         # the Xbox game's own already: left out
         dropped = 0
         for arch in list(out):

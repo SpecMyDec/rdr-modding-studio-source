@@ -4850,6 +4850,14 @@ class Handler(BaseHTTPRequestHandler):
                                     for r in rows if r.get("kind") == "music"), key=lambda d: d["name"])
             return self._send(200, info)
 
+        if route == "load_hold":
+            # Level > Load screen: a single player level's load screen time (loadhold.py)
+            from . import loadhold as _lh
+            try:
+                return self._send(200, _lh.info(s, one("archive") or ""))
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, {"error": str(ex)})
+
         if route == "streams":
             return self._send(200, dict(
                 summary=self._streams_summary(), streams=self._stream_rows()))
@@ -9227,6 +9235,34 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as ex:                         # noqa: BLE001
                 return self._send(400, {"error": str(ex)})
             return self._send(200, dict(ok=True, file=fn, changed=done, notes=notes))
+
+        if route == "load_hold_set":
+            # Level > Load screen: the level's .lsh gets MinLoadTime; the PS2's executable the code mod that reads it
+            # (PS2 side), the Xbox recomp the seconds in rdrstudio_hooks.cfg
+            from . import loadhold as _lh, hookmods as _hk
+            arc = body.get("archive") or ""
+            try:
+                out = _lh.set_time(s, arc, body.get("seconds") or 0)
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(400, {"error": str(ex)})
+            notes = []
+            de = _data_editor_for(s)
+            if de is not None:
+                try:
+                    _hk.write_xbox(de)
+                except Exception as ex:                     # noqa: BLE001
+                    notes.append("The Xbox recomp's copy of the time was not written: %s" % ex)
+                if not s._xbox_side():
+                    try:
+                        log = []
+                        if de._apply_lineup_mod(log.append):
+                            notes.append("The PS2 game's executable was given the load screen code.")
+                        notes += [l.strip() for l in log if l.strip()]
+                    except Exception as ex:                 # noqa: BLE001
+                        notes.append("The PS2 game's executable gets the load screen code at the next Sync to PS2 "
+                                     "(not now: %s)" % ex)
+            s.note("load screen time of %s: %g s" % (arc, out.get("seconds") or 0))
+            return self._send(200, dict(out, ok=True, notes=notes))
 
         if route == "stream_import":
             # Replace one song/ambience stream with a WAV. M13.

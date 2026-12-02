@@ -58,7 +58,7 @@ const COMPOSITES = {
 // Every destination in the product, by workspace, for Ctrl+K and for the
 // active-workspace highlight.
 const WHERE = {
-  editor: 'LEVEL', env: 'LEVEL', textures: 'LEVEL',
+  editor: 'LEVEL', env: 'LEVEL', textures: 'LEVEL', music: 'LEVEL', loadshow: 'LEVEL',
   cast: 'LOGIC', states: 'LOGIC', campaign: 'LOGIC', rules: 'LOGIC', unlocks: 'LOGIC',
   behaviour: 'LOGIC', links: 'LOGIC', scripting: 'LOGIC',
   weapons: 'BALANCE', creatures: 'BALANCE', fields: 'BALANCE', strings: 'TEXT',
