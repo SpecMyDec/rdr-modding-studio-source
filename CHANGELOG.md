@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.3 -- 2026-12-01
+
+### Fixes
+- App setup: **Choose folder…** for the Xbox recomp (and the Xbox game files) said "Choosing a folder needs the Studio app" in the session that began with first-time setup (restarting the app made it work).
+
 ## 2.4.2 -- 2026-11-30
 
 ### Level editor

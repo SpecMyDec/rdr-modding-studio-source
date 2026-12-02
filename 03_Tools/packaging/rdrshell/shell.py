@@ -669,6 +669,14 @@ class FirstRunThenApp(FirstRunApi):
     def open_app_folder(self, key):
         return self._app.open_app_folder(key)
 
+    # App setup's folder list and the Xbox recomp's folders (2026-12-01: a
+    # first-run session showed "Choosing a folder needs the Studio app")
+    def app_folders(self):
+        return self._app.app_folders()
+
+    def pick_any_folder(self, start=""):
+        return self._app.pick_any_folder(start)
+
 
 def _js_str(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') \

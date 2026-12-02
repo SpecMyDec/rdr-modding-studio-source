@@ -51,7 +51,7 @@ PY = VENV_PY if os.path.isfile(VENV_PY) else sys.executable
 WEB = os.path.join(TOOLS, "web")
 MANIFEST = os.path.join(TOOLS, "features.json")
 
-VERSION = "2.4.2"
+VERSION = "2.4.3"
 APPNAME = "RDR Modding Studio"
 
 EDITIONS = {
