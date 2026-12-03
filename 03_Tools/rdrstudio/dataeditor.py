@@ -692,7 +692,7 @@ class DataEditor:
         # a single player level with a load screen time (Level > Load screen): the code that reads it (codemods_loadhold)
         try:
             from . import loadhold as _lh
-            if _lh.holds(self.s):
+            if _lh.holds(self.s) or _lh.changed_characters(self.s):    # (its face guard: another character)
                 want.add('loadhold')
         except Exception:                                       # noqa: BLE001
             pass

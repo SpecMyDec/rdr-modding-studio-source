@@ -203,5 +203,7 @@ def write_xbox(de, folder=None):
             from . import loadhold as _lh
             for arc, sec in sorted(_lh.holds(de.s).items()):
                 f.write('loadhold %s %g\n' % (arc, sec))
+            # "loadorig <archive> <code>" (the level's own character's model loaded as well) is not written: it did not
+            # give the Xbox's player its face morphs (2026-12-02)
         except Exception:                                       # noqa: BLE001
             pass

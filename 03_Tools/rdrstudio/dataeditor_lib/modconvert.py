@@ -358,8 +358,68 @@ def convert_bundle(data, names_data, stem, to_xbox, mods_files, games, notes):
     for name, m in meshes:
         out.append((name, rebase(m, pos, to_xbox, version='2.12')))
     if to_xbox:
-        return rscwrite.build(textures, out)  # both games' readers and writers keep rows the same way round
-    return ps2rsc.build([(n, fit_ps2(img)) for n, img in textures], out)
+        built = rscwrite.build(textures, out)  # both games' readers and writers keep rows the same way round
+    else:
+        built = ps2rsc.build([(n, fit_ps2(img)) for n, img in textures], out)
+    return carry_morphs(built, data, names_data, stem, to_xbox, games, notes)
+
+
+def carry_morphs(built, data, names_data, stem, to_xbox, games, notes):
+    """A converted character bundle given its face morphs (MPH0) back: the rebuild above keeps textures and meshes
+    only, and a face (Face 1 in its .cr) with no morph set crashed the level at its first talking scene (2026-12-02,
+    perfnew's young Red on the Xbox: the game closed; and pgj before, 2026-11-17). The morphs differ per game (their
+    vertex data), so they come from the target game's own bundle of the name; the face mesh they move is the target
+    game's own too while the mod's face is the source game's own unchanged (its vertices are what the morphs index)."""
+    from rdrformats import rsc, rscwrite
+    if not games or len(games) < 2:
+        return built
+    src, tgt = games[0], games[1]
+    bext, next_ = ('.xrsc', '.xrnt') if to_xbox else ('.rsc', '.rnt')
+    sbext, snext = ('.rsc', '.rnt') if to_xbox else ('.xrsc', '.xrnt')
+    try:
+        _a, own_b = tgt.find(stem + bext)
+        _a, own_n = tgt.find(stem + next_)
+    except Exception:                                           # noqa: BLE001
+        own_b = own_n = None
+    if not own_b or not own_n:
+        return built
+    own_chunks = rsc.read_chunks(own_b)
+    own_names = rsc.read_names(own_n)
+    morphs = [(tag, num, name) for tag, num, name in own_names if tag == 'MPH0' and 0 < num <= len(own_chunks)]
+    if not morphs:
+        return built
+    bundle, names = built
+    chunks = [(c.tag, c.data) for c in rsc.read_chunks(bundle)]
+    entries = list(rsc.read_names(names))
+    # the face meshes the morphs move: the target game's own while the mod's is the source game's own as it is
+    try:
+        _a, src_own_b = src.find(stem + sbext)
+        _a, src_own_n = src.find(stem + snext)
+    except Exception:                                           # noqa: BLE001
+        src_own_b = src_own_n = None
+    mod_chunks = rsc.read_chunks(data)
+    mod_names = {n.lower(): k for t, k, n in (rsc.read_names(names_data) if names_data else []) if t == 'MOD0'}
+    src_own = {}
+    if src_own_b and src_own_n:
+        sc = rsc.read_chunks(src_own_b)
+        src_own = {n.lower(): sc[k - 1].data for t, k, n in rsc.read_names(src_own_n) if t == 'MOD0' and 0 < k <= len(sc)}
+    tgt_own = {n.lower(): own_chunks[k - 1].data for t, k, n in own_names if t == 'MOD0' and 0 < k <= len(own_chunks)}
+    for tag, num, name in entries:
+        low = name.lower()
+        if tag != 'MOD0' or not low.endswith('_face') or low not in tgt_own:
+            continue
+        k = mod_names.get(low)
+        same = k is not None and 0 < k <= len(mod_chunks) and src_own.get(low) == mod_chunks[k - 1].data
+        if same:
+            chunks[num - 1] = ('MOD0', tgt_own[low])
+        else:
+            notes.append(f'{stem}: its face mesh {name} was changed: the face morphs are the game\'s own and may not '
+                         'line up with it')
+    for tag, num, name in morphs:
+        chunks.append(('MPH0', own_chunks[num - 1].data))
+        entries.append(('MPH0', len(chunks), name))
+    notes.append(f'{stem}: the face morphs ({", ".join(n for _t, _k, n in morphs)}) kept, from the game\'s own')
+    return rscwrite.write_bundle(chunks, align=rscwrite.ALIGN if to_xbox else 16), rscwrite.write_names(entries)
 
 
 # ---------------------------------------------------------------------------------------------------------------

@@ -4850,6 +4850,15 @@ class Handler(BaseHTTPRequestHandler):
                                     for r in rows if r.get("kind") == "music"), key=lambda d: d["name"])
             return self._send(200, info)
 
+        if route == "load_show_options":
+            # Level > Load screen: every human character and body animation the load screen can use (loadhold)
+            from . import loadhold as _lh
+            try:
+                return self._send(200, {"characters": _lh.characters(s), "anims": _lh.anim_list(s),
+                                       "weapon_anims": _lh.weapon_anim_list(s)})
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, {"error": str(ex), "characters": [], "anims": []})
+
         if route == "load_hold":
             # Level > Load screen: a single player level's load screen time (loadhold.py)
             from . import loadhold as _lh
@@ -9263,6 +9272,57 @@ class Handler(BaseHTTPRequestHandler):
                                      "(not now: %s)" % ex)
             s.note("load screen time of %s: %g s" % (arc, out.get("seconds") or 0))
             return self._send(200, dict(out, ok=True, notes=notes))
+
+        if route == "load_show_set":
+            # Level > Load screen: character (any; own_pose for the game's seven), loop / end animation, name
+            from . import loadhold as _lh
+            arc = body.get("archive") or ""
+            try:
+                out = _lh.apply(s, arc, code=body.get("code") or None, loop=body.get("loop") or None,
+                                end=body.get("end") or None, name=body.get("name"),
+                                own_pose=bool(body.get("own_pose")), weapon=body.get("weapon") or None,
+                                wanims=body.get("wanims") or None,
+                                pose_weapon=body.get("pose_weapon", True) is not False,
+                                scene=body.get("scene") or None)
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(400, {"error": str(ex)})
+            de = _data_editor_for(s)
+            if de is not None:                               # the recomp: the level's own character, loaded as well
+                try:
+                    from . import hookmods as _hk
+                    _hk.write_xbox(de)
+                except Exception:                           # noqa: BLE001
+                    pass
+            if de is not None and not s._xbox_side():        # the face guard (codemods_loadhold) onto the PS2 disc
+                try:
+                    de._apply_lineup_mod(lambda *_a: None)
+                except Exception:                           # noqa: BLE001
+                    pass
+            s.note("load screen of %s: %s, %s / %s" % (arc, out.get("char_code"), out.get("anim_loop"),
+                                                       out.get("anim_end")))
+            return self._send(200, dict(out, ok=True))
+
+        if route == "load_anims_set":
+            # Level > Load screen: the level's load show loop and end animations (loadhold.poses)
+            from . import loadhold as _lh
+            arc = body.get("archive") or ""
+            try:
+                out = _lh.set_anims(s, arc, body.get("loop") or "", body.get("end") or "")
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(400, {"error": str(ex)})
+            s.note("load screen animations of %s: %s / %s" % (arc, out.get("anim_loop"), out.get("anim_end")))
+            return self._send(200, dict(out, ok=True))
+
+        if route == "load_character_set":
+            # Level > Load screen: the level's load show character (one the game ships, loadhold.presets)
+            from . import loadhold as _lh
+            arc = body.get("archive") or ""
+            try:
+                out = _lh.set_character(s, arc, body.get("code") or "")
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(400, {"error": str(ex)})
+            s.note("load screen character of %s: %s" % (arc, out.get("character")))
+            return self._send(200, dict(out, ok=True))
 
         if route == "stream_import":
             # Replace one song/ambience stream with a WAV. M13.

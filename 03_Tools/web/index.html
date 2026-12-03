@@ -1807,6 +1807,62 @@ try {
             <button id="lshSave" style="margin-top:8px">Save load screen time</button>
             <p class="dim" style="font-size:11px">PS2: the working disc's executable gets the code that reads the time
               (Script Hooks: Load screen time). Xbox: Sync to Xbox gives the recomp the time.</p>
+            <h3 style="margin:18px 0 4px">Character</h3>
+            <p class="muted" style="margin-top:0">Who stands on the load screen: any character in the game (and any
+              your mod adds, listed first). ★ marks the game's own load screen characters: tick "own pose" to give one
+              of them their own animations and weapon too. The level's camera shots, sky and colours stay as they are.</p>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <input id="lshCharFind" placeholder="filter characters..." style="width:150px">
+              <select id="lshChar" style="width:320px"></select>
+              <label><input type="checkbox" id="lshOwnPose"> own pose</label>
+              <button id="lshCharSave">Save character</button>
+            </div>
+            <div id="lshFaceNote" style="font-size:11px;margin-top:3px;color:#e0a040"></div>
+            <h3 style="margin:18px 0 4px">Name</h3>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <input id="lshName" maxlength="40" style="width:280px" placeholder="the name shown on the load screen">
+              <button id="lshNameSave">Save name</button>
+            </div>
+            <div class="dim" style="font-size:11px;margin-top:3px">Letters, digits, spaces and . , ' ! ? &amp; -;
+              a long name may run past the screen's edge.</div>
+            <h3 style="margin:18px 0 4px">Animations</h3>
+            <p class="muted" style="margin-top:0">Any body animation in the game: the loop plays while the level loads,
+              the end as the load screen closes. ★ marks the game's own load screen poses, which bring the weapon
+              made for them: saving one asks whether to change the weapon to it too. An animation made for another skeleton (a man's on
+              Annie or Shadow Wolf, theirs on a man) is rebuilt for the character's when saved and added to the
+              level's .dat folder -- Sync puts it in the game.</p>
+            <div style="display:grid;grid-template-columns:auto 150px 1fr;gap:6px 8px;align-items:center;max-width:720px">
+              <label for="lshLoop">Loop</label><input id="lshLoopFind" placeholder="filter..."><select id="lshLoop"></select>
+              <label for="lshEnd">End</label><input id="lshEndFind" placeholder="filter..."><select id="lshEnd"></select>
+            </div>
+            <button id="lshAnimSave" style="margin-top:8px">Save animations</button>
+            <h3 style="margin:18px 0 4px">Weapon</h3>
+            <p class="muted" style="margin-top:0">The load screen always has a weapon (the game freezes without one).
+              Each is the weapon of one of the game's load screen poses, with that pose's own motion: with the same
+              pose it sits in the hand, with any other animation it keeps to its own motion.</p>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <select id="lshWeapon" style="width:360px"></select>
+              <button id="lshWeaponSave">Save weapon</button>
+            </div>
+            <h3 style="margin:18px 0 4px">Weapon animations</h3>
+            <p class="muted" style="margin-top:0">The weapon's own motion, by itself: any weapon animation in the game
+              (★ the load screen ones). The pistol and knife have one bone, the rifles and blunderbuss two; one made
+              for the other kind is made into a new animation for this weapon when saved (the game's own is left as it
+              is). The left hand is for two pistols.</p>
+            <div style="display:grid;grid-template-columns:auto 150px 1fr;gap:6px 8px;align-items:center;max-width:720px">
+              <label for="lshWLoopRH">Loop</label><input id="lshWLoopRHFind" placeholder="filter..."><select id="lshWLoopRH"></select>
+              <label for="lshWEndRH">End</label><input id="lshWEndRHFind" placeholder="filter..."><select id="lshWEndRH"></select>
+              <label for="lshWLoopLH">Left loop</label><input id="lshWLoopLHFind" placeholder="filter..."><select id="lshWLoopLH"></select>
+              <label for="lshWEndLH">Left end</label><input id="lshWEndLHFind" placeholder="filter..."><select id="lshWEndLH"></select>
+            </div>
+            <button id="lshWAnimSave" style="margin-top:8px">Save weapon animations</button>
+            <h3 style="margin:18px 0 4px">Scene</h3>
+            <p class="muted" style="margin-top:0">Everything else the load screen draws: the five camera shots (field of view,
+              distance, angle round and up, the character's turn, height and how long each holds -- the game loops
+              them), the light, the sun, horizon and clouds, how the name is drawn, the holsters, the fades. Change any
+              number; Save scene writes the ones changed.</p>
+            <div id="lshScene" style="max-width:900px"></div>
+            <button id="lshSceneSave" style="margin-top:8px">Save scene</button>
           </div>
         </div>
       </div>

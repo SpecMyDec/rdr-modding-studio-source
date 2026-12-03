@@ -22,6 +22,7 @@ from . import codemods as C
 # free in the 0x000F0000 block: alttex's data ends at 0x000F8047, unlocknew starts at 0x000F9000
 CAVE = 0x000F8800
 DATA = 0x000F8F00                 # +0 MinLoadTime (float s), +4 show time, +8 loaded kept, +12 last Count, +16 name
+#                                   +32 "KeepCharacter", +48 its value (32), +80 the kept model's destination (64)
 CAVE_END = 0x000F9000
 
 FIELD_REG = 0x00100888            # cdecl-ish (a0 reader, a1 type, a2 name, a3 dest, t0 count, t1 flags)
@@ -29,7 +30,14 @@ LOAD_DONE = 0x00199928            # (job) -> 1 when the load has finished
 PARSE_SITE = 0x002268B4           # the parser's first field (CoolScreenTime): jal FIELD_REG
 SKIP_SITE = 0x00220324            # "already loaded? then no show": jal LOAD_DONE
 LOOP_SITE = 0x00221EB0            # the show's loop test: jal LOAD_DONE
-VANILLA = {PARSE_SITE: C._jal_word(FIELD_REG), SKIP_SITE: C._jal_word(LOAD_DONE), LOOP_SITE: C._jal_word(LOAD_DONE)}
+LODS_LOAD = 0x0021C2F8            # the load show's character model ("<name>_lods" loaded and registered)
+MODEL_INST = 0x0021CE60           # the load show's model built from it
+LODS_SITE = 0x00224AAC            # jal MODEL_INST, just after the load show loaded its own character's model
+KEEP_KEY = "KeepCharacter"        # the level's own load screen character, when another one is picked
+FACE_UPDATE = 0x00185E60          # a character's face update (a0 its face, a1 its type's face block)
+FACE_SITE = 0x00185324            # the one call of it, per character per frame: jal FACE_UPDATE
+VANILLA = {PARSE_SITE: C._jal_word(FIELD_REG), SKIP_SITE: C._jal_word(LOAD_DONE), LOOP_SITE: C._jal_word(LOAD_DONE),
+           FACE_SITE: C._jal_word(FACE_UPDATE), LODS_SITE: C._jal_word(MODEL_INST)}
 FLOAT_TYPE = 6                    # the parser's float field type (CoolScreenTime, HoldTime[n], the fades)
 KEY = "MinLoadTime"
 
@@ -57,6 +65,18 @@ def build(img):
     reg.addiu("t0", "zero", 1, "one value")
     reg.jal(FIELD_REG)
     reg.addu("t1", "zero", "zero", "flags 0 (delay slot)")
+    # KeepCharacter: a string field (type 0, 32 characters), empty until this file says otherwise
+    reg.la("t2", DATA)
+    reg.sb("zero", 48, "t2", "KeepCharacter = '' until this file says otherwise")
+    reg.ld("a0", 8, "sp", "the reader")
+    reg.addu("a1", "zero", "zero", "a string field")
+    reg.la("a2", DATA + 32, '"KeepCharacter"')
+    reg.la("a3", DATA + 48, "-> its value")
+    reg.addiu("t0", "zero", 1)
+    reg.jal(FIELD_REG)
+    reg.addu("t1", "zero", "zero", "flags 0 (delay slot)")
+    reg.addiu("t3", "zero", 32)
+    reg.raw((41 << 26) | (C._r("v0") << 21) | (C._r("t3") << 16) | 6, "sh t3, 6(v0): 32 characters at most")
     for k, r in enumerate(("ra", "a0", "a1", "a2", "a3", "t0", "t1")):
         reg.ld(r, 8 * k, "sp")
     reg.j(FIELD_REG, "the original registration (CoolScreenTime), returning to the parser")
@@ -118,8 +138,83 @@ def build(img):
     name += b"\0" * ((-len(name)) % 4)
     words += [(DATA + k, 0, n) for k, n in ((0, "MinLoadTime"), (4, "show time"), (8, "loaded kept"), (12, "last Count"))]
     words += [(DATA + 16 + k, struct.unpack_from("<I", name, k)[0], '"MinLoadTime"') for k in range(0, len(name), 4)]
+    kname = KEEP_KEY.encode("ascii") + b"\0"
+    kname += b"\0" * ((-len(kname)) % 4)
+    words += [(DATA + 32 + i, struct.unpack_from("<I", kname, i)[0], '"KeepCharacter"') for i in range(0, len(kname), 4)]
+    words += [(DATA + 48 + i, 0, "KeepCharacter's value") for i in range(0, 32, 4)]
+    words += [(DATA + 80 + i, 0, "the kept model") for i in range(0, 64, 4)]
     test_at = d.labels["hold_test"]
+    # A character's face update (0x00185324 jal 0x00185E60, a1 = its type's face block at +0xC0: {face model, morph
+    # set}): skipped when either is missing. After a load screen whose character the level does not otherwise have, a
+    # type's block was left without its morph set; the update read through null -- the Xbox closed, the PS2 drew
+    # garbage near the world's origin (2026-12-02, perfnew with gbw). The same guard is in the Xbox recomp
+    # (load_hold.cpp FaceBlockGuard).
+    face_at = (code2[-1][0] + 4 + 15) & ~15
+    f = C.Asm(face_at)
+    f.lw("t0", 0, "a1", "the face model")
+    f.beq("t0", "zero", "face_skip")
+    f.nop()
+    f.lw("t0", 4, "a1", "the morph set")
+    f.beq("t0", "zero", "face_skip")
+    f.nop()
+    f.j(FACE_UPDATE, "both there: the game's face update (returns to the caller)")
+    f.nop()
+    f.label("face_skip")
+    f.jr("ra", "missing: no face update")
+    f.nop()
+    code3 = f.assemble()
+    if code3[-1][0] + 4 > DATA:
+        raise ValueError("the load screen time cave is too big")
+    words += code3
+    # The level's own load screen character, loaded as well when another is shown (KeepCharacter): a level's player gets
+    # its face morphs (MPH0 "mrd" in mrd_lods) only through the load screen loading that character's model; with
+    # another character there the player's face had none (Xbox closed, PS2 garbage near the origin, 2026-12-02). The
+    # load show's own call (0x00224A90), with a frame laid out as its own, the destination in DATA+80.
+    keep_at = (code3[-1][0] + 4 + 15) & ~15
+    k = C.Asm(keep_at)
+    k.addiu("sp", "sp", -0x1D0)
+    k.sd("ra", 0x170, "sp")
+    regs = ("a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3")
+    for n, r in enumerate(regs):
+        k.sd(r, 0x178 + 8 * n, "sp", "the model build's arguments")
+    k.la("t4", DATA)
+    k.lbu("t5", 48, "t4", "KeepCharacter set?")
+    k.beq("t5", "zero", "keep_out")
+    k.nop()
+    k.sw("zero", 356, "sp")
+    k.sw("zero", 360, "sp")
+    k.sb("zero", 112, "sp")
+    k.la("t6", DATA + 80, "the kept model's destination")
+    k.sw("zero", 40, "t6")
+    k.sw("t6", 8, "sp", "arg 10")
+    k.addiu("v1", "zero", -1)
+    k.sw("v1", 32, "sp", "arg 13")
+    k.addiu("v0", "sp", 112)
+    k.sw("v0", 0, "sp", "arg 9")
+    k.sw("zero", 16, "sp")
+    k.sw("zero", 24, "sp")
+    k.la("a0", DATA + 48, "the level's own character")
+    k.addiu("a1", "sp", 64)
+    k.addiu("a2", "sp", 352)
+    k.addu("a3", "zero", "zero")
+    k.addiu("t0", "sp", 80)
+    k.addiu("t1", "sp", 356)
+    k.addiu("t2", "sp", 360)
+    k.jal(LODS_LOAD, "its model loaded and registered, as the load show's own")
+    k.addiu("t3", "sp", 96, "(delay slot)")
+    k.label("keep_out")
+    for n, r in enumerate(regs):
+        k.ld(r, 0x178 + 8 * n, "sp")
+    k.ld("ra", 0x170, "sp")
+    k.j(MODEL_INST, "the load show's own model build (returns to it)")
+    k.addiu("sp", "sp", 0x1D0)
+    code4 = k.assemble()
+    if code4[-1][0] + 4 > DATA:
+        raise ValueError("the load screen time cave is too big")
+    words += code4
     hooks = [(PARSE_SITE, C._jal_word(CAVE), "jal: register MinLoadTime, then CoolScreenTime"),
              (SKIP_SITE, C._jal_word(start_at), "jal: the show's clock starts; loaded and held long enough?"),
-             (LOOP_SITE, C._jal_word(test_at), "jal: loaded and held long enough?")]
+             (LOOP_SITE, C._jal_word(test_at), "jal: loaded and held long enough?"),
+             (FACE_SITE, C._jal_word(face_at), "jal: a face update only with a face model and morph set"),
+             (LODS_SITE, C._jal_word(keep_at), "jal: the level's own character's model too, then the model build")]
     return words, hooks

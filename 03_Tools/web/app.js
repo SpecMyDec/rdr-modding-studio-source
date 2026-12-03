@@ -12061,22 +12061,226 @@ async function refreshLoadShow() {
   $('#lshInfo').textContent = r.seconds > 0
     ? `Now: at least ${r.seconds} s (or longer, while the level is still loading).`
     : "Now: the game's own -- the load screen ends as soon as the level has loaded.";
+  $('#lshName').value = r.display_name || '';
+  const wnames = { ptl: 'pistol', rfl: 'rifle', bay: 'rifle with bayonet', bsh: 'blunderbuss', knf: 'knife' };
+  $('#lshWeapon').innerHTML = '';
+  for (const w of r.weapons || []) {
+    const kind = wnames[w.type.toLowerCase()] || w.type;
+    const o = el('option', null, `${w.dual ? 'two ' + kind + 's' : kind} -- ${w.name}'s (${w.pose})`);
+    o.value = w.pose;
+    $('#lshWeapon').append(o);
+  }
+  $('#lshWeapon').value = r.weapon || '';
+  let opts = lshOptions;
+  if (!opts) {
+    try { opts = lshOptions = await api('load_show_options'); }
+    catch (e) { $('#lshNote').textContent = 'Could not list the characters and animations: ' + e.message; return; }
+    if (($('#lshLevel')?.value || '') !== arc) return;
+  }
+  // a filtered <select>: the matching entries (the current one always kept), all shown
+  const fill = (sel, items, find, cur, label) => {
+    const q = (find.value || '').trim().toLowerCase();
+    sel.innerHTML = '';
+    let n = 0;
+    for (const it of items) {
+      const text = label(it);
+      if (it.key !== cur && q && !text.toLowerCase().includes(q)) continue;
+      if (it.key !== cur && n >= 6000) continue;
+      const o = el('option', null, text);
+      o.value = it.key;
+      sel.append(o);
+      n++;
+    }
+    sel.value = cur;
+  };
+  // the mod's own characters first, then the game's load screen characters (the server's order)
+  // the mod's own characters first, then the game's load screen characters (the server's order)
+  const chars = opts.characters.map((c) => ({ key: c.code, ...c }));
+  const charLabel = (c) => `${c.custom ? '+ ' : (c.own_pose ? '★ ' : '')}${c.code}${c.name ? ' -- ' + c.name : ''}`
+    + (c.custom ? ' (your mod)' : '');
+  const fillChars = () => fill($('#lshChar'), chars, $('#lshCharFind'), $('#lshChar').value || r.char_code, charLabel);
+  $('#lshChar').value = r.char_code;
+  fill($('#lshChar'), chars, $('#lshCharFind'), r.char_code, charLabel);
+  $('#lshCharFind').oninput = fillChars;
+  const ownBox = () => {
+    const c = chars.find((x) => x.code === $('#lshChar').value);
+    $('#lshOwnPose').disabled = !(c && c.own_pose);
+    if (!(c && c.own_pose)) $('#lshOwnPose').checked = false;
+  };
+  $('#lshChar').onchange = ownBox;
+  ownBox();
+  const anims = opts.anims.map((a) => ({ key: a.name, ...a }));
+  const animLabel = (a) => `${a.pose ? '★ ' : ''}${a.name}${a.pose ? ' (a load screen ' + a.pose + ')' : ''}`;
+  for (const [sel, find, cur] of [['#lshLoop', '#lshLoopFind', r.anim_loop], ['#lshEnd', '#lshEndFind', r.anim_end]]) {
+    fill($(sel), anims, $(find), cur, animLabel);
+    $(find).oninput = () => fill($(sel), anims, $(find), $(sel).value || cur, animLabel);
+  }
+  const wanims = (opts.weapon_anims || []).map((a) => ({ key: a.name, ...a }));
+  const wLabel = (a) => `${a.pose ? '★ ' : ''}${a.name} (${a.bones === 1 ? 'pistol / knife' : 'rifle / blunderbuss'})`;
+  const wa = r.wanims || {};
+  for (const [slot, id] of [['loop_rh', '#lshWLoopRH'], ['end_rh', '#lshWEndRH'], ['loop_lh', '#lshWLoopLH'], ['end_lh', '#lshWEndLH']]) {
+    const lh = slot.endsWith('_lh');
+    const cur = wa[slot] || '';
+    const items = cur && !wanims.some((a) => a.key === cur) ? [{ key: cur, name: cur, bones: 0, pose: false }, ...wanims] : wanims;
+    fill($(id), items, $(id + 'Find'), cur, wLabel);
+    $(id + 'Find').oninput = () => fill($(id), items, $(id + 'Find'), $(id).value || cur, wLabel);
+    $(id).disabled = lh && !r.dual;
+    $(id + 'Find').disabled = lh && !r.dual;
+  }
+  // the scene: every other setting of the load show, grouped; the camera shots as a table
+  const sc = $('#lshScene');
+  sc.innerHTML = '';
+  const groups = {};
+  for (const f of r.scene || []) (groups[f.group] = groups[f.group] || []).push(f);
+  const numIn = (f, i) => {
+    const inp = el('input');
+    inp.type = 'number';
+    inp.step = 'any';
+    inp.value = f.values[i];
+    inp.dataset.key = f.key;
+    inp.dataset.i = i;
+    inp.style.width = '80px';
+    return inp;
+  };
+  const shots = groups['Camera shots'] || [];
+  if (shots.length) {
+    sc.append(el('h4', null, 'Camera shots'));
+    const cols = ['FieldOfView', 'Distance', 'Azimuth', 'Incline', 'RotateY', 'OffsetY', 'HoldTime'];
+    const tbl = el('table');
+    tbl.style.cssText = 'border-collapse:collapse;font-size:12px';
+    const hr = el('tr');
+    hr.append(el('th', null, 'Shot'));
+    for (const c of cols) hr.append(el('th', null, c));
+    tbl.append(hr);
+    for (let n = 0; n < 5; n++) {
+      const tr = el('tr');
+      tr.append(el('td', null, String(n + 1)));
+      for (const c of cols) {
+        const f = shots.find((x) => x.key === `${c}[${n}]`);
+        const td = el('td');
+        if (f) td.append(numIn(f, 0));
+        tr.append(td);
+      }
+      tbl.append(tr);
+    }
+    sc.append(tbl);
+  }
+  for (const [g, fields] of Object.entries(groups)) {
+    if (g === 'Camera shots') continue;
+    sc.append(el('h4', null, g));
+    const grid = el('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:240px 1fr;gap:4px 8px;align-items:center';
+    for (const f of fields) {
+      grid.append(el('label', 'dim', f.key));
+      const row = el('div');
+      row.style.cssText = 'display:flex;gap:4px;align-items:center;flex-wrap:wrap';
+      f.values.forEach((_v, i) => row.append(numIn(f, i)));
+      if (/Color/.test(f.key) && f.values.length === 3) {     // a colour: three 0-1 values, with a picker
+        const pick = el('input');
+        pick.type = 'color';
+        const hex = (v) => Math.max(0, Math.min(255, Math.round(parseFloat(v) * 255))).toString(16).padStart(2, '0');
+        pick.value = '#' + f.values.map(hex).join('');
+        pick.oninput = () => {
+          const ins = row.querySelectorAll('input[type=number]');
+          [1, 3, 5].forEach((at, i) => { ins[i].value = (parseInt(pick.value.substr(at, 2), 16) / 255).toFixed(6); });
+        };
+        row.append(pick);
+      }
+      grid.append(row);
+    }
+    sc.append(grid);
+  }
+  // Face 0 (no face model: custom characters, 41 of the game's): the level after the load screen broke in the user's
+  // test (Xbox closed, PS2 drew garbage) -- said where it is picked, until it is fixed
+  const faceNote = () => {
+    const c = chars.find((x) => x.code === $('#lshChar').value);
+    // which character the level ships with, for reference (any character may stand here)
+    const stock = lshInfo.stock_char || '';
+    $('#lshFaceNote').textContent = stock && $('#lshChar').value && $('#lshChar').value !== stock
+      ? `This level's own load screen character is ${stock}.` : '';
+  };
+  $('#lshChar').addEventListener('change', faceNote);
+  faceNote();
+  lshInitial = lshCollect();
   body.style.display = '';
+}
+let lshOptions = null;
+let lshInitial = null;
+// what each section of the tab holds now (to tell which ones were changed)
+function lshCollect() {
+  const scene = {};
+  for (const inp of document.querySelectorAll('#lshScene input[type=number]')) {
+    (scene[inp.dataset.key] = scene[inp.dataset.key] || [])[+inp.dataset.i] = inp.value;
+  }
+  const w = { loop_rh: $('#lshWLoopRH').value, end_rh: $('#lshWEndRH').value };
+  if (!$('#lshWLoopLH').disabled) Object.assign(w, { loop_lh: $('#lshWLoopLH').value, end_lh: $('#lshWEndLH').value });
+  return {
+    time: { seconds: $('#lshSeconds').value },
+    character: { code: $('#lshChar').value, own_pose: $('#lshOwnPose').checked },
+    name: { name: $('#lshName').value },
+    anims: { loop: $('#lshLoop').value, end: $('#lshEnd').value },
+    weapon: { weapon: $('#lshWeapon').value },
+    wanims: { wanims: w },
+    scene: { scene },
+  };
+}
+const LSH_TITLES = { time: 'load screen time', character: 'character', name: 'name', anims: 'animations',
+                     weapon: 'weapon', wanims: 'weapon animations', scene: 'scene' };
+async function lshSaveSection(section) {
+  const arc = $('#lshLevel')?.value || '';
+  if (!arc || !lshInfo || !lshInitial) return;
+  const now = lshCollect();
+  const changed = (k) => JSON.stringify(now[k]) !== JSON.stringify(lshInitial[k]);
+  let todo = [section];
+  const others = Object.keys(now).filter((k) => k !== section && changed(k));
+  if (others.length && confirm(`You also changed: ${others.map((k) => LSH_TITLES[k]).join(', ')}.\n\n`
+      + `OK: save all the changes.\nCancel: save only the ${LSH_TITLES[section]}.`)) todo = todo.concat(others);
+  const body = { archive: arc };
+  for (const k of todo) {
+    if (k === 'time') continue;
+    if (k === 'scene') {                       // only the settings that changed
+      const sc = {};
+      for (const [key, v] of Object.entries(now.scene.scene)) {
+        if (JSON.stringify(v) !== JSON.stringify(lshInitial.scene.scene[key])) sc[key] = v;
+      }
+      if (Object.keys(sc).length) body.scene = sc;
+      continue;
+    }
+    Object.assign(body, now[k]);
+  }
+  // a load screen pose brings its own weapon: asked, not done unasked
+  if (todo.includes('anims') && !todo.includes('weapon')) {
+    const pose = (lshInfo.weapons || []).find((w) => w.pose === now.anims.loop);
+    if (pose && pose.pose !== lshInfo.weapon) {
+      body.pose_weapon = confirm(`${now.anims.loop} is one of the game's load screen poses, with its own weapon `
+        + `(${pose.type}, ${pose.name}'s).\n\nOK: change the weapon to it too.\nCancel: keep the weapon the load screen has now.`);
+    } else body.pose_weapon = false;
+  }
+  try {
+    const notes = [];
+    if (todo.includes('time')) {
+      const sec = parseFloat(now.time.seconds || '0');
+      if (!(sec >= 0 && sec <= (lshInfo.max || 120))) return toast(`The time is 0 to ${lshInfo.max || 120} seconds.`, 'warn');
+      const t = await post('load_hold_set', { archive: arc, seconds: sec });
+      notes.push(sec > 0 ? `Load screen time: at least ${t.seconds} s` : "Load screen time: the game's own");
+      notes.push(...(t.notes || []));
+    }
+    if (Object.keys(body).length > 1) {
+      const r = await post('load_show_set', body);
+      notes.push('Saved: ' + todo.filter((k) => k !== 'time').map((k) => LSH_TITLES[k]).join(', '));
+      if (r.rebuilt && r.rebuilt.length) notes.push(`Made for this character's skeleton or weapon: ${r.rebuilt.join(', ')} `
+        + "(in the level's .dat folder: Sync to PS2 / Sync to Xbox puts it in the game)");
+    }
+    toast(notes.join('\n'), 'good');
+  } catch (e) { return toast(e.message, 'bad'); }
+  refreshLoadShow();
+}
+for (const [id, section] of [['#lshSave', 'time'], ['#lshCharSave', 'character'], ['#lshNameSave', 'name'],
+  ['#lshAnimSave', 'anims'], ['#lshWeaponSave', 'weapon'], ['#lshWAnimSave', 'wanims'], ['#lshSceneSave', 'scene']]) {
+  if ($(id)) $(id).onclick = () => lshSaveSection(section);
 }
 if ($('#lshRound')) $('#lshRound').onclick = () => { if (lshInfo) $('#lshSeconds').value = lshInfo.show_length; };
 if ($('#lshOwn')) $('#lshOwn').onclick = () => { $('#lshSeconds').value = 0; };
-if ($('#lshSave')) $('#lshSave').onclick = async () => {
-  const arc = $('#lshLevel')?.value || '';
-  if (!arc || !lshInfo) return;
-  const sec = parseFloat($('#lshSeconds').value || '0');
-  if (!(sec >= 0 && sec <= (lshInfo.max || 120))) return toast(`The time is 0 to ${lshInfo.max || 120} seconds.`, 'warn');
-  try {
-    const r = await post('load_hold_set', { archive: arc, seconds: sec });
-    toast((sec > 0 ? `Load screen: at least ${r.seconds} s` : "Load screen: the game's own")
-      + (r.notes && r.notes.length ? '\n' + r.notes.join('\n') : ''), 'good');
-  } catch (e) { return toast(e.message, 'bad'); }
-  refreshLoadShow();
-};
 
 async function refreshLevelMusic() {
   const row = $('#lvlMusicRow');
@@ -16662,7 +16866,7 @@ for (const [sel, contSel, rowSel] of FILTERS) {
     if ($('#lshLevel')) {
       for (const l of levels) {
         if (!/^LVLS_SNG\//i.test(l.archive || '')) continue;
-        const o = el('option', null, l.name);
+        const o = el('option', null, `SNG / ${l.name}`);   // as the other level pickers (the build's 3D check finds the editor's by name)
         o.value = l.archive;
         $('#lshLevel').append(o);
       }

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.4.5 -- 2026-12-02
+
+### Level editor
+- **Load screen name, animations, weapon and scene** (Level > Load screen), for each single player level:
+  - **Name**: any name (letters, digits, spaces and . , ' ! ? & -), drawn as the game draws its own.
+  - **Animations**: any body animation in the game (3,679) as the loop (while the level loads) and the end (as the screen closes), with a filter; ★ marks the game's load screen poses (the seven characters' and Red's second pistol pose, srd_load_a, on the disc but in no level). Saving one of them asks whether to change the weapon to the one made with it.
+  - **Fitted to the character's skeleton**: an animation's channels go to bones by position, and Annie's and Shadow Wolf's skeletons (and a few others) put their bones in another order, so a man's animation on them (or theirs on a man) twisted every bone after the neck. An animation made for another skeleton is rebuilt for the character's when saved: each bone by name, the bones it lacks (hair, coat tail) from the character's own animation, the hips moved for the skeletons' heights, the timing unchanged (cm2, as the game's own; read back to check). It is a NEW clip ("chr_load_a_ani") in the level's .dat folder with the .lsh -- the game's own is left as it is for every other scene; Sync puts them in the game.
+  - **Weapon**: the weapon of any of the game's load screen poses, with its own motion. The game needs one: "<none>" weapon animations crashed the load screen and no weapon froze it (checked in PCSX2).
+  - **Weapon animations**: the weapon's own loop and end (and the left hand's, for two pistols), any of the game's 98 weapon animations; one made for the other kind of weapon (one bone or two) becomes a NEW animation for it.
+  - **Scene**: every other setting, as numbers -- the five camera shots (a table: field of view, distance, angle round and up, the character's turn, height, how long each holds), the light, the sun, horizon and clouds (colours with a picker), how the name is drawn, the holsters, the fades.
+  - **Several changes, one question**: saving one section when others were changed too asks whether to save them all.
+  - **Character**: any human character in the game (174) and any your mod adds (listed first, marked "your mod"; a character an earlier build put on the working disc counts too, with either game picked); ★ marks the seven load screen characters, which can bring their own pose and weapon ("own pose").
+- **Another character's hat, textures once**: Stats > Creatures > Edit the model > ⇄ change copied the hat's textures into the bundle again on every change, so trying a hat a few times left young Red with five extra textures (zzt01, srd01) -- the PS2's video memory overflowed and the level drew garbage. A texture the bundle already has is now used as it is.
+- **Xbox: a changed character keeps its face morphs**: converting a character bundle for the Xbox rebuilt only its textures and meshes, so its face morphs (MPH0) were lost -- a talking character with a changed model (young Red with a new hat, on perfnew) closed the game at the first talking scene. The conversion now carries the Xbox game's own face morphs over (and its own face mesh, when the face itself is unchanged); earlier conversions are made again.
+  - Checked in PCSX2: Shadow Wolf in Red's second pose and young Red's end; Shadow Wolf flipping Red's pistol, rebuilt for his skeleton (and in the user's own game); Annie's rifle motion on Red's pistol; a running loop and a death-fall end, named "Hello There".
+- The Load screen tab's level list is labelled as the other level pickers ("SNG / SHER70"): the build's 3D check picked it for the editor's and failed.
+- With Game: Xbox picked, characters an earlier build put on the working disc were missing from the Load screen tab.
+
 ## 2.4.4 -- 2026-12-02
 
 ### Level editor

@@ -798,6 +798,24 @@ def add_model(dst, src, src_index, label="", allow_rig_mismatch=False, into=None
 
     if refs is not None and not same_bundle:
         remap = {}
+        # a texture the destination has already (the same picture, palette and header -- a hat copied over again, or
+        # one whose texture this character shares) is used as it is, not added once more: changing young Red's hat to
+        # zzt's a few times had left five copies of zzt01 / srd01 in his bundle, and the PS2's video memory overflowed
+        # (garbage across the level, 2026-12-02)
+        have = {}
+        try:
+            dr0 = Rsc(dst, label=label or "destination")
+            for c in dr0.chunks:
+                if c.tag != "TEX0":
+                    continue
+                pr = dr0.tex_sources(c.index)
+                if pr is None:
+                    continue
+                t = bytearray(dr0.raw(c.index))
+                t[0x90:0x98] = bytes(8)
+                have.setdefault((bytes(t), dr0.raw(pr[0].index), dr0.raw(pr[1].index)), c.index)
+        except Exception:                                       # noqa: BLE001
+            have = {}
         for r in sorted({r for r in refs if r}):
             if not (1 <= r <= len(sr.chunks)):
                 raise ValueError(
@@ -816,6 +834,13 @@ def add_model(dst, src, src_index, label="", allow_rig_mismatch=False, into=None
                     "at 0x90, so its MIP0 and PAL0 cannot be identified "
                     "without guessing disc order" % (r - 1))
             pal, mip = pair
+            key_t = bytearray(sr.raw(r - 1))
+            key_t[0x90:0x98] = bytes(8)
+            known = have.get((bytes(key_t), sr.raw(pal.index), sr.raw(mip.index)))
+            if known is not None:
+                remap[r] = known + 1
+                report.setdefault("textures_shared", []).append({"source": r - 1, "tex0": known})
+                continue
             out, mi = append_chunk(out, "MIP0", sr.raw(mip.index), label=label)
             out, pi = append_chunk(out, "PAL0", sr.raw(pal.index), label=label)
             tex_payload = bytearray(sr.raw(r - 1))
