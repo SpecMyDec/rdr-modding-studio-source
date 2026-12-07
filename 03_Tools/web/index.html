@@ -1142,7 +1142,7 @@ try {
               title="AI condition vocabulary. Browse only in this panel — whether the vocabulary can be changed in the executable has not been tested.">AI conditions</button>
       <!-- @feature:links_edit -->
       <button data-tab="links" data-ws="LOGIC"
-              title="The doors that join one level to another">Links</button>
+              title="The doors that join one level to another">Sub Area Links</button>
       <!-- @end:links_edit -->
       <!-- @feature:scripting_browser -->
       <button data-tab="scripting" data-ws="LOGIC" class="ro"
@@ -2529,6 +2529,31 @@ try {
         <div class="scroll" id="ailBody" style="flex:1;padding:12px 18px"></div>
       </div>
     </section>
+    <section class="tab" id="tab-ailtables">
+      <div class="panel" style="width:290px">
+        <h2>Logic Tables</h2>
+        <div class="pad" style="padding-bottom:6px;display:flex;flex-direction:column;gap:6px">
+          <select id="aitbArc" style="width:100%" title="The archive whose files are listed (SWAT.DAT holds the shared ones; a level's .dat its own)"></select>
+          <input id="aitbFilter" placeholder="filter logic tables..." style="width:100%">
+          <button id="aitbNew" data-write="1" title="Make a new behaviour table (.tbl) in this archive: blank, or a copy of the open one">New logic table…</button>
+        </div>
+        <div class="scroll" id="aitbList" style="flex:1;min-height:0"></div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;min-width:0">
+        <div class="bar" id="aitbBar" style="gap:8px">
+          <b id="aitbTitle">Pick a logic table</b>
+          <span id="aitbDirty" class="muted" style="font-size:11px"></span>
+          <span style="flex:1"></span>
+          <button id="aitbView" title="Show the whole file as text (read only)">Text view</button>
+          <button id="aitbAddState" data-write="1" title="Add a state slot to this table">+ Slot</button>
+          <button id="aitbCheck" title="Check the file without saving: every condition read, every line the game can load">Check</button>
+          <button id="aitbRevert" title="Throw away the changes not saved">Revert</button>
+          <button id="aitbSave" class="primary" data-write="1" title="Save the file (Ctrl+Z undoes it). With Game: Xbox picked it goes to the Xbox side, as every edit does">Save</button>
+        </div>
+        <div id="aitbInfo" class="muted" style="padding:6px 18px;font-size:12px;border-bottom:1px solid var(--line)"></div>
+        <div class="scroll" id="aitbBody" style="flex:1;padding:12px 18px"></div>
+      </div>
+    </section>
     <!-- LOGIC > AI Action: the .actb action files (ailogic.js second editor, rdrstudio/actbfile.py) -->
     <section class="tab" id="tab-aiaction">
       <div class="panel" style="width:290px">
@@ -2553,6 +2578,31 @@ try {
         </div>
         <div id="aiaInfo" class="muted" style="padding:6px 18px;font-size:12px;border-bottom:1px solid var(--line)"></div>
         <div class="scroll" id="aiaBody" style="flex:1;padding:12px 18px"></div>
+      </div>
+    </section>
+    <section class="tab" id="tab-aiacttbl">
+      <div class="panel" style="width:290px">
+        <h2>Action Tables</h2>
+        <div class="pad" style="padding-bottom:6px;display:flex;flex-direction:column;gap:6px">
+          <select id="aiatArc" style="width:100%" title="The archive whose action files are listed (SWAT.DAT holds the shared ones; a level's .dat its own)"></select>
+          <input id="aiatFilter" placeholder="filter action tables..." style="width:100%">
+          <button id="aiatNew" data-write="1" title="Make a new weighted action table (.acttbl) in this archive: blank, or a copy of the open one">New action table…</button>
+        </div>
+        <div class="scroll" id="aiatList" style="flex:1;min-height:0"></div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;min-width:0">
+        <div class="bar" id="aiatBar" style="gap:8px">
+          <b id="aiatTitle">Pick an action table</b>
+          <span id="aiatDirty" class="muted" style="font-size:11px"></span>
+          <span style="flex:1"></span>
+          <button id="aiatView" title="Show the whole file as text (read only)">Text view</button>
+          <button id="aiatAddState" data-write="1" title="Add a choice (a column) to this table">+ Choice</button>
+          <button id="aiatCheck" title="Check the file without saving: every condition read, every line the game can load">Check</button>
+          <button id="aiatRevert" title="Throw away the changes not saved">Revert</button>
+          <button id="aiatSave" class="primary" data-write="1" title="Save the file (Ctrl+Z undoes it). With Game: Xbox picked it goes to the Xbox side, as every edit does">Save</button>
+        </div>
+        <div id="aiatInfo" class="muted" style="padding:6px 18px;font-size:12px;border-bottom:1px solid var(--line)"></div>
+        <div class="scroll" id="aiatBody" style="flex:1;padding:12px 18px"></div>
       </div>
     </section>
 

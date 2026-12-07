@@ -81,12 +81,15 @@ def archives(s):
     for name in disc.archives():
         try:
             a = disc.archive(name)
-            n = sum(1 for e in a if e.name.lower().endswith('.stateb'))
-            m = sum(1 for e in a if e.name.lower().endswith('.actb'))
+            cnt = {'stateb': 0, 'actb': 0, 'acttbl': 0, 'tbl': 0}
+            for e in a:
+                x = e.name.lower().rsplit('.', 1)[-1]
+                if x in cnt:
+                    cnt[x] += 1
         except Exception:                                   # noqa: BLE001
             continue
-        if n or m:
-            out.append({'archive': name, 'count': n, 'actb': m})
+        if any(cnt.values()):
+            out.append(dict(cnt, archive=name, count=cnt['stateb']))
     out.sort(key=lambda r: (r['archive'].upper() != 'SWAT.DAT', r['archive']))
     cache[key] = out
     return out
@@ -95,9 +98,10 @@ def archives(s):
 def files(s, archive, q='', ext='stateb'):
     a = s.disc.archive(archive)
     q = (q or '').lower()
-    ext = '.' + (ext if ext in ('stateb', 'actb') else 'stateb')
+    # each sub-tab its own kind: State Files / Logic Tables (AI Logic), Action Files / Action Tables (AI Action)
+    exts = ('.' + (ext if ext in ('stateb', 'actb', 'acttbl', 'tbl') else 'stateb'),)
     rows = [{'name': e.name, 'size': getattr(e, 'size', 0)} for e in a
-            if e.name.lower().endswith(ext) and q in e.name.lower()]
+            if e.name.lower().endswith(exts) and q in e.name.lower()]
     rows.sort(key=lambda r: r['name'].lower())
     return rows
 
@@ -120,6 +124,90 @@ def _used_by(a, stem):
 
 def _is_actb(name):
     return name.lower().endswith('.actb')
+
+
+def _is_acttbl(name):
+    return name.lower().endswith('.acttbl')
+
+
+def _is_tbl(name):
+    return name.lower().endswith('.tbl')
+
+
+def _state_names(s, archive):
+    out = set()
+    for arc in {archive, 'SWAT.DAT'}:
+        try:
+            out |= {e.name.lower()[:-7] for e in s.disc.archive(arc) if e.name.lower().endswith('.stateb')}
+        except Exception:                                   # noqa: BLE001
+            pass
+    return out
+
+
+def read_tbl(s, archive, name):
+    from . import tblfile as T
+    a = s.disc.archive(archive)
+    data = a.read(name)
+    try:
+        doc = T.parse(data)
+    except T.Bad as ex:
+        return {'ok': False, 'error_text': 'This file does not read as a behaviour table: %s' % ex, 'size': len(data)}
+    stem = name.rsplit('.', 1)[0].lower()
+    users = []                                          # the level enemy lists (.enm) that give an enemy this table
+    pat = re.compile(r'\bTable\s+' + re.escape(stem) + r'\b', re.I)
+    for e in a:
+        if e.name.lower().endswith('.enm'):
+            try:
+                if pat.search(a.read(e).decode('latin-1')):
+                    users.append(e.name)
+            except Exception:                               # noqa: BLE001
+                pass
+    known = _state_names(s, archive)
+    ed = T.to_edit(doc)
+    _d, _p, warns = T.from_edit(ed, known)
+    return {'ok': True, 'kind': 'tbl', 'archive': archive, 'name': name, 'size': len(data), 'doc': ed,
+            'text': T.text(doc), 'used_by_enemies': users, 'warnings': warns, 'states': sorted(known),
+            'slots': list(T.SLOTS)}
+
+
+def _action_names(s, archive):
+    """The .actb names (lower case, no extension) a table in `archive` can pick: its own and SWAT.DAT's."""
+    out = set()
+    for arc in {archive, 'SWAT.DAT'}:
+        try:
+            out |= {e.name.lower()[:-5] for e in s.disc.archive(arc) if e.name.lower().endswith('.actb')}
+        except Exception:                                   # noqa: BLE001
+            pass
+    return out
+
+
+def read_acttbl(s, archive, name):
+    from . import acttblfile as T
+    a = s.disc.archive(archive)
+    data = a.read(name)
+    try:
+        doc = T.parse(data)
+    except T.Bad as ex:
+        return {'ok': False, 'error_text': 'This file does not read as a weighted action table: %s' % ex,
+                'size': len(data)}
+    stem = name.rsplit('.', 1)[0]
+    users = []
+    pat = '"%s"' % stem.lower()
+    for e in a:
+        if e.name.lower().endswith('.stateb'):
+            try:
+                if pat.encode() in a.read(e).lower():
+                    users.append(e.name)
+            except Exception:                               # noqa: BLE001
+                pass
+        if len(users) > 40:
+            break
+    known = _action_names(s, archive)
+    ed = T.to_edit(doc)
+    _d, _p, warns = T.from_edit(ed, known)
+    return {'ok': True, 'kind': 'acttbl', 'archive': archive, 'name': name, 'size': len(data), 'doc': ed,
+            'text': T.text(doc), 'used_by_states': users, 'warnings': warns,
+            'actions': sorted(known)}
 
 
 def read_actb(s, archive, name):
@@ -153,6 +241,10 @@ def read_actb(s, archive, name):
 def read(s, archive, name):
     if _is_actb(name):
         return read_actb(s, archive, name)
+    if _is_acttbl(name):
+        return read_acttbl(s, archive, name)
+    if _is_tbl(name):
+        return read_tbl(s, archive, name)
     a = s.disc.archive(archive)
     data = a.read(name)
     try:
@@ -181,13 +273,27 @@ def _fmt(name):
     if _is_actb(name or ''):
         from . import actbfile as AF
         return AF.from_edit, AF.write, AF.parse, AF.text
+    if _is_acttbl(name or ''):
+        from . import acttblfile as T
+        return (lambda ed: T.from_edit(ed)[:2], T.write,
+                lambda d: dict(T.parse(d), end=len(d), size=len(d)), T.text)
+    if _is_tbl(name or ''):
+        from . import tblfile as TB
+        return (lambda ed: TB.from_edit(ed)[:2], TB.write,
+                lambda d: dict(TB.parse(d), end=len(d), size=len(d)), TB.text)
     return S.from_edit, S.write, S.parse, S.text
 
 
-def check(ed, name=''):
+def check(ed, name='', s=None, archive='SWAT.DAT'):
     fe, wr, pa, tx = _fmt(name)
     doc, probs = fe(ed)
     out = {'ok': not probs, 'problems': probs}
+    if _is_acttbl(name) and s is not None and not probs:
+        from . import acttblfile as T
+        out['warnings'] = T.from_edit(ed, _action_names(s, archive))[2]
+    if _is_tbl(name) and s is not None and not probs:
+        from . import tblfile as TB
+        out['warnings'] = TB.from_edit(ed, _state_names(s, archive))[2]
     if not probs:
         data = wr(doc)
         out['size'] = len(data)
@@ -205,13 +311,26 @@ def save(s, archive, name, ed):
     if back['end'] != len(data):
         return {'ok': False, 'error_text': 'Not saved: the file did not read back whole'}
     s.write(archive, name, data, label='AI Logic: %s' % name)
-    return {'ok': True, 'size': len(data), 'side': 'xbox' if s._xbox_side() else 'ps2'}
+    out = {'ok': True, 'size': len(data), 'side': 'xbox' if s._xbox_side() else 'ps2'}
+    if _is_acttbl(name):
+        from . import acttblfile as T
+        out['warnings'] = T.from_edit(ed, _action_names(s, archive))[2]
+    if _is_tbl(name):
+        from . import tblfile as TB
+        out['warnings'] = TB.from_edit(ed, _state_names(s, archive))[2]
+    return out
 
 
 def template(kind):
     """A new file's starting point."""
     if kind == 'actb':
         return {'actions': [{'name': None, 'head': [], 'kind': 'cmds', 'when': '1 != 0', 'cmds': []}]}
+    if kind == 'acttbl':
+        return {'weights': ['1.0'], 'rows': [['DoNothing'] for _ in range(16)], 'same': True}
+    if kind == 'tbl':
+        return {'nl': '\r\n', 'lines': [{'kind': 'slot', 'pre': '', 'key': k, 'sep': ':' + ' ' * (19 - len(k)),
+                                          'value': 'completely_inactive_start', 'rest': ''}
+                                         for k in ('StartState', 'AttackState', 'DodgeState', 'SearchState')]}
     if kind == 'blank':
         return {'version': 1.0, 'states': [{'name': 'reset', 'items': [
             {'kind': 'event', 'event': 0, 'params': []}]}]}
@@ -222,10 +341,11 @@ def new(s, archive, name, ed=None, copy_of=None):
     """A new .stateb in `archive` -> {ok, where, note}."""
     from .studio import _data_editor_for
     name = (name or '').strip().lower()
-    if not name.endswith(('.stateb', '.actb')):
+    if not name.endswith(('.stateb', '.actb', '.acttbl', '.tbl')):
         name += '.stateb'
-    if not re.fullmatch(r'[a-z0-9_][a-z0-9_.\-]*\.(stateb|actb)', name):
-        return {'ok': False, 'error_text': 'A file name is letters, digits and _ . - (it ends .stateb or .actb)'}
+    if not re.fullmatch(r'[a-z0-9_][a-z0-9_.\-]*\.(stateb|actb|acttbl|tbl)', name):
+        return {'ok': False, 'error_text': 'A file name is letters, digits and _ . - (it ends .stateb, .actb, '
+                                           '.acttbl or .tbl)'}
     a = s.disc.archive(archive)
     if name in _names(a):
         return {'ok': False, 'error_text': '%s already has %s: open it instead' % (archive, name)}
@@ -233,7 +353,8 @@ def new(s, archive, name, ed=None, copy_of=None):
         data = a.read(copy_of) if copy_of.lower() in _names(a) else s.disc.archive('SWAT.DAT').read(copy_of)
     else:
         fe, wr, _pa, _tx = _fmt(name)
-        doc, probs = fe(ed or template('actb' if _is_actb(name) else 'blank'))
+        doc, probs = fe(ed or template('actb' if _is_actb(name) else 'acttbl' if _is_acttbl(name)
+                                       else 'tbl' if _is_tbl(name) else 'blank'))
         if probs:
             return {'ok': False, 'error_text': 'Not made: ' + probs[0], 'problems': probs}
         data = wr(doc)

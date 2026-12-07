@@ -6694,7 +6694,8 @@ class Handler(BaseHTTPRequestHandler):
             from . import ailogic as _ai
             try:
                 if route == "ai_logic_check":
-                    return self._send(200, _ai.check(body.get("doc") or {}, body.get("name") or ""))
+                    return self._send(200, _ai.check(body.get("doc") or {}, body.get("name") or "", s,
+                                                     body.get("archive") or "SWAT.DAT"))
                 if route == "ai_logic_save":
                     return self._send(200, _ai.save(s, body.get("archive") or "", body.get("name") or "",
                                                     body.get("doc") or {}))

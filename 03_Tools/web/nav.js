@@ -34,6 +34,17 @@ const COMPOSITES = {
             ['unlocks', 'Unlocks & shop', 'The unlock switches and the shop prices'],
             ['rules', 'Game Rules', 'What the game unlocks, and how hard it gets']],
   },
+  // AI Logic / AI Action: each file kind its own sub-tab (2026-12-07)
+  ailogic: {
+    label: 'AI Logic',
+    views: [['ailogic', 'State Files', 'The .stateb state machines'],
+            ['ailtables', 'Logic Tables', 'The behaviour tables (.tbl): which state file each state slot uses']],
+  },
+  aiaction: {
+    label: 'AI Action',
+    views: [['aiaction', 'Action Files', 'The .actb action files'],
+            ['aiacttbl', 'Action Tables', 'The weighted action tables (.acttbl): one action picked by chance']],
+  },
   // One search over one tree. "Find setting" was never a place.
   weapons: {
     label: 'Weapons & stats',
@@ -60,7 +71,7 @@ const COMPOSITES = {
 const WHERE = {
   editor: 'LEVEL', env: 'LEVEL', textures: 'LEVEL', music: 'LEVEL', loadshow: 'LEVEL',
   cast: 'LOGIC', states: 'LOGIC', campaign: 'LOGIC', rules: 'LOGIC', unlocks: 'LOGIC',
-  behaviour: 'LOGIC', links: 'LOGIC', scripting: 'LOGIC', ailogic: 'LOGIC', aiaction: 'LOGIC',
+  behaviour: 'LOGIC', links: 'LOGIC', scripting: 'LOGIC', ailogic: 'LOGIC', aiaction: 'LOGIC', ailtables: 'LOGIC', aiacttbl: 'LOGIC',
   weapons: 'BALANCE', creatures: 'BALANCE', fields: 'BALANCE', strings: 'TEXT',
   csv: 'TEXT', hudtext: 'TEXT', pck: 'TEXT', rig: 'BALANCE',
   anim: 'ANIMATION', audio: 'MEDIA', movies: 'MEDIA', menus: 'TEXT',
@@ -72,7 +83,7 @@ const WHERE = {
 // Which nav button lights up for a tab that has no button of its own.
 const PRIMARY = { rules: 'campaign', unlocks: 'campaign', creatures: 'weapons', fields: 'weapons',
                   rig: 'weapons', hidden: 'text', assets: 'editor',
-                  states: 'cast' };
+                  states: 'cast', ailtables: 'ailogic', aiacttbl: 'aiaction' };
 
 function syncSubnav(tab) {
   const bar = document.querySelector('#subnav');
@@ -534,7 +545,9 @@ function extendPalette() {
     ['LOGIC ▸ Behaviour', 'The AI condition vocabulary', 'behaviour'],
     ['LOGIC ▸ AI Logic', 'Edit and add .stateb AI state machines', 'ailogic'],
     ['LOGIC ▸ AI Action', 'Edit and add .actb AI action files', 'aiaction'],
-    ['LOGIC ▸ Links', 'Doors between levels', 'links'],
+    ['LOGIC ▸ AI Logic ▸ Logic Tables', 'Behaviour tables (.tbl): the state file of each slot', 'ailtables'],
+    ['LOGIC ▸ AI Action ▸ Action Tables', 'Weighted action tables (.acttbl)', 'aiacttbl'],
+    ['LOGIC ▸ Sub Area Links', 'Doors between levels', 'links'],
     ['LOGIC ▸ Scripting', 'Mission scripts, read-only', 'scripting'],
     ['STATS ▸ Weapons & stats', 'Weapon numbers', 'weapons'],
     ['STATS ▸ Weapons & stats ▸ Creatures', 'Enemy and animal stats', 'creatures'],

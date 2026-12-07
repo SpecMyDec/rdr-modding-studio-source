@@ -59,7 +59,7 @@ async function loadArchives() {
   const r = await get('ai_logic_archives');
   const keep = sel.dataset.last;
   for (const row of r.rows || []) {
-    const n = kind() === 'actb' ? row.actb : row.count;
+    const n = row[kind()] || 0;
     if (!n) continue;
     const o = el('option', null, `${row.archive}  (${n})`);
     o.value = row.archive;
@@ -79,7 +79,7 @@ async function loadList() {
   const r = await get('ai_logic_list?archive=' + encodeURIComponent(arc) + '&q=' + encodeURIComponent(q)
     + '&ext=' + kind());
   const rows = r.rows || [];
-  const hint = el('p', 'muted', `${rows.length.toLocaleString()} ${kind() === 'actb' ? 'action' : 'state'} files` + (rows.length > 600 ? ' (first 600 shown: type in the filter)' : ''));
+  const hint = el('p', 'muted', `${rows.length.toLocaleString()} ${{ actb: 'action files', acttbl: 'action tables', tbl: 'logic tables' }[kind()] || 'state files'}` + (rows.length > 600 ? ' (first 600 shown: type in the filter)' : ''));
   hint.style.cssText = 'font-size:11px;padding:4px 8px';
   host.append(hint);
   for (const row of rows.slice(0, 600)) {
@@ -105,8 +105,10 @@ async function openFile(archive, name) {
     return;
   }
   cur = { archive, name, kind: r.kind || 'stateb', doc: r.doc, saved: JSON.stringify(r.doc), actions: r.actions || [],
-          used_by: r.used_by || [], used_by_states: r.used_by_states || [], text: r.text, textView: false };
-  $('#' + PFX + 'AddState').textContent = cur.kind === 'actb' ? '+ Action' : '+ State';
+          used_by: r.used_by || [], used_by_states: r.used_by_states || [], text: r.text, textView: false,
+          warnings: r.warnings || [], used_by_enemies: r.used_by_enemies || [], states: r.states || [],
+          slots: r.slots || [] };
+  $('#' + PFX + 'AddState').textContent = { acttbl: '+ Choice', actb: '+ Action', tbl: '+ Slot' }[cur.kind] || '+ State';
   renderInfo();
   render();
   markDirty();
@@ -116,6 +118,30 @@ async function openFile(archive, name) {
 function renderInfo() {
   const info = $('#' + PFX + 'Info');
   info.innerHTML = '';
+  if (cur.kind === 'tbl') {
+    const en = (cur.used_by_enemies || []).length
+      ? 'Given to enemies in ' + cur.used_by_enemies.slice(0, 10).join(', ') + (cur.used_by_enemies.length > 10 ? ' …' : '')
+      : 'No enemy list (.enm) in this archive uses it (Showdown bots get theirs from multichar.swui; another archive may).';
+    info.append(el('span', null, `${cur.archive} · behaviour table · ${en}`));
+    if ((cur.warnings || []).length) {
+      const w = el('div', null, '\u26A0 ' + cur.warnings.join('  ·  '));
+      w.style.cssText = 'color:#f2c335;margin-top:3px';
+      info.append(w);
+    }
+    return;
+  }
+  if (cur.kind === 'acttbl') {
+    const st = cur.used_by_states.length
+      ? 'Run by ' + cur.used_by_states.slice(0, 12).join(', ') + (cur.used_by_states.length > 12 ? ' …' : '')
+      : 'No state file in this archive runs it by name (one in another archive may).';
+    info.append(el('span', null, `${cur.archive} · weighted action table, ${cur.doc.weights.length} choices · ${st}`));
+    if ((cur.warnings || []).length) {
+      const w = el('div', null, '\u26A0 ' + cur.warnings.join('  ·  '));
+      w.style.cssText = 'color:#f2c335;margin-top:3px';
+      info.append(w);
+    }
+    return;
+  }
   if (cur.kind === 'actb') {
     const st = cur.used_by_states.length
       ? 'Run by ' + cur.used_by_states.slice(0, 12).join(', ') + (cur.used_by_states.length > 12 ? ' …' : '')
@@ -178,6 +204,8 @@ function render() {
     return;
   }
   if (cur.kind === 'actb') return renderActb(body);
+  if (cur.kind === 'acttbl') return renderActtbl(body);
+  if (cur.kind === 'tbl') return renderTbl(body);
   const stateNames = cur.doc.states.map((s) => s.name);
   datalist('ailStates', stateNames.concat(stateNames.map((n) => `"${n}"`)));
   datalist('ailActions', cur.actions.map((a) => `"${a}"`));
@@ -434,21 +462,156 @@ function renderCommand(a, c, ci) {
   return row;
 }
 
+// ------------------------------------------------------------------ behaviour tables (.tbl)
+function renderTbl(body) {
+  datalist('ailStateFiles', cur.states || []);
+  datalist('ailSlots', cur.slots || []);
+  const lines = cur.doc.lines;
+  const tbl = el('div');
+  lines.forEach((x, i) => {
+    const row = el('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:3px 0;border-bottom:1px dashed var(--line)';
+    if (x.kind !== 'slot') {
+      if (!x.text.trim()) return;
+      const t = el('span', 'muted', x.text);
+      t.style.cssText = 'font:var(--t-mono);font-size:11px;white-space:pre';
+      t.title = 'A comment or a line the game skips: kept as it is';
+      row.append(t);
+      tbl.append(row);
+      return;
+    }
+    const k = input(x.key, '150px', (v) => { x.key = v; }, 'The slot (StartState, AttackState ... any case)');
+    k.setAttribute('list', 'ailSlots');
+    const v = input(x.value, '260px', (val) => { x.value = val; }, 'The state file (.stateb) this slot uses, by name');
+    v.setAttribute('list', 'ailStateFiles');
+    const open = smallBtn('Open', 'Open this state file in AI Logic > State Files', () => openState(x.value));
+    row.append(k, v, open);
+    if (x.rest && x.rest.trim()) {
+      const c = el('span', 'muted', x.rest.trim());
+      c.style.cssText = 'font-size:11px';
+      c.title = 'The line\'s comment: kept as it is';
+      row.append(c);
+    }
+    const sp = el('span'); sp.style.flex = '1'; row.append(sp);
+    row.append(smallBtn('✕', 'Remove this slot line', () => { lines.splice(i, 1); render(); markDirty(); }));
+    tbl.append(row);
+  });
+  body.append(tbl);
+  const help = el('pre', 'muted', 'A behaviour table: which state file (.stateb) the character uses for each slot. A level\'s '
+    + 'enemy list (.enm) gives an enemy its table (Table <name>); Showdown bots get theirs from multichar.swui.\n'
+    + 'The state files of one table make ONE state machine, joined by state names: a "go to" in one file can reach a '
+    + 'state in another. Comments (//) and spacing are kept as they are.');
+  help.style.cssText = 'font-size:11px;margin-top:14px;white-space:pre-wrap';
+  body.append(help);
+}
+
+async function openState(ref) {
+  const stem = String(ref || '').trim().toLowerCase();
+  if (!stem) return;
+  for (const arc of [cur && cur.archive, 'SWAT.DAT']) {
+    if (!arc) continue;
+    const r = await get('ai_logic_list?archive=' + encodeURIComponent(arc) + '&q=' + encodeURIComponent(stem) + '&ext=stateb');
+    const hit = (r.rows || []).find((x) => x.name.toLowerCase() === stem + '.stateb');
+    if (hit) {
+      if (A.showTab) A.showTab('ailogic');
+      return EDITORS.logic.show(arc, hit.name);
+    }
+  }
+  A.toast(`No ${stem}.stateb in ${cur ? cur.archive + ' or ' : ''}SWAT.DAT.`, 'bad');
+}
+
+// ------------------------------------------------------------------ weighted action tables (.acttbl)
+function renderActtbl(body) {
+  const d = cur.doc;
+  datalist('ailActNames', cur.actions || []);
+  const n = d.weights.length;
+  const top = el('div');
+  top.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap';
+  const same = el('label');
+  const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!d.same;
+  cb.onchange = () => {
+    if (cb.checked && !d.rows.every((r) => JSON.stringify(r) === JSON.stringify(d.rows[0]))
+        && !confirm('Use row 1 for all 16 rows? The other rows\' names are replaced.')) { cb.checked = false; return; }
+    d.same = cb.checked;
+    if (d.same) d.rows = d.rows.map(() => d.rows[0].slice());
+    render(); markDirty();
+  };
+  same.append(cb, document.createTextNode(' The same choices for every row'));
+  same.title = 'The game picks one of 16 rows (likely by the character\'s difficulty level); 796 of the 832 shipped tables use one row for all 16';
+  top.append(same);
+  const tot = d.weights.reduce((a, w) => a + (parseFloat(w) || 0), 0);
+  const sum = el('span', Math.abs(tot - 1) > 0.01 ? 'bad' : 'muted', `weights add up to ${Math.round(tot * 1000) / 1000}`
+    + (Math.abs(tot - 1) > 0.01 ? ' (should be 1)' : ''));
+  top.append(sum);
+  body.append(top);
+  const tbl = el('table');
+  tbl.style.cssText = 'border-collapse:collapse;font-size:12px';
+  const head = el('tr');
+  head.append(el('th', null, ''));
+  for (let c = 0; c < n; c++) {
+    const th = el('th');
+    th.style.cssText = 'padding:3px;text-align:left';
+    const w = input(d.weights[c], '64px', (v) => { d.weights[c] = v; }, 'This choice\'s weight (its chance; the weights should add up to 1)');
+    w.onblur = () => render();
+    const del = smallBtn('✕', 'Remove this choice (its column)', () => {
+      if (n <= 1) return;
+      d.weights.splice(c, 1); d.rows.forEach((r) => r.splice(c, 1)); render(); markDirty();
+    });
+    th.append(el('div', 'muted', `choice ${c + 1}`), w, del);
+    head.append(th);
+  }
+  tbl.append(head);
+  const rows = d.same ? [0] : [...Array(16).keys()];
+  for (const ri of rows) {
+    const tr = el('tr');
+    const lab = el('td', 'muted', d.same ? 'every row' : `row ${ri + 1}`);
+    lab.style.cssText = 'padding:3px 6px;white-space:nowrap';
+    tr.append(lab);
+    for (let c = 0; c < n; c++) {
+      const td = el('td');
+      td.style.padding = '2px';
+      const i = input(d.rows[ri][c], '150px', (v) => {
+        d.rows[ri][c] = v;
+        if (d.same) d.rows.forEach((r, k) => { if (k) r[c] = v; });
+      }, 'An action (.actb) by name');
+      i.setAttribute('list', 'ailActNames');
+      td.append(i);
+      const op = smallBtn('↗', 'Open this action', () => openAction(d.rows[ri][c]));
+      td.append(op);
+      tr.append(td);
+    }
+    tbl.append(tr);
+  }
+  body.append(tbl);
+  const help = el('pre', 'muted', 'A weighted action table: when a state runs it, the game picks one choice by its weight '
+    + '(a random number, less each weight in turn) from one of the 16 rows, and runs that action (.actb).\n'
+    + 'When a state runs a name, the game looks for <name>.csv, then <name>.acttbl, then <name>.actb.');
+  help.style.cssText = 'font-size:11px;margin-top:14px;white-space:pre-wrap';
+  body.append(help);
+}
+
 async function openAction(ref) {
   const stem = String(ref || '').replace(/^"|"$/g, '').trim();
   if (!stem) return;
   const want = stem.toLowerCase() + '.actb';
   for (const arc of [cur && cur.archive, 'SWAT.DAT']) {
     if (!arc) continue;
-    const r = await get('ai_logic_list?archive=' + encodeURIComponent(arc) + '&q=' + encodeURIComponent(stem.toLowerCase())
-      + '&ext=actb');
+    // the game's order: <name>.acttbl before <name>.actb (a <name>.csv table first of all: Text > Tables)
+    const q = '&q=' + encodeURIComponent(stem.toLowerCase());
+    const t = await get('ai_logic_list?archive=' + encodeURIComponent(arc) + q + '&ext=acttbl');
+    const tt = (t.rows || []).find((x) => x.name.toLowerCase() === stem.toLowerCase() + '.acttbl');
+    if (tt) {
+      if (A.showTab) A.showTab('aiacttbl');
+      return EDITORS.acttbl.show(arc, tt.name);
+    }
+    const r = await get('ai_logic_list?archive=' + encodeURIComponent(arc) + q + '&ext=actb');
     const hit = (r.rows || []).find((x) => x.name.toLowerCase() === want);
     if (hit) {
       if (A.showTab) A.showTab('aiaction');
       return EDITORS.action.show(arc, hit.name);
     }
   }
-  A.toast(`No ${want} in ${cur ? cur.archive + ' or ' : ''}SWAT.DAT (it may be an .acttbl, which the editor does not read yet).`, 'bad');
+  A.toast(`No ${stem}.acttbl or ${want} in ${cur ? cur.archive + ' or ' : ''}SWAT.DAT (a ${stem}.csv table, if there is one, is in Text > Tables).`, 'bad');
 }
 
 async function show(arc, name) {
@@ -461,8 +624,9 @@ async function show(arc, name) {
 // ------------------------------------------------------------------ actions
 async function check() {
   if (!cur) return;
-  const r = await post('ai_logic_check', { doc: cur.doc, name: cur.name });
-  if (r.ok) A.toast(`${cur.name}: every line reads (${r.size} bytes).`, 'good');
+  const r = await post('ai_logic_check', { doc: cur.doc, name: cur.name, archive: cur.archive });
+  if (r.ok) A.toast(`${cur.name}: every line reads (${r.size} bytes).`
+    + ((r.warnings || []).length ? '\n\u26A0 ' + r.warnings.join('\n\u26A0 ') : ''), (r.warnings || []).length ? 'bad' : 'good');
   else showProblems(r.problems || [r.error_text]);
   return r;
 }
@@ -477,7 +641,9 @@ async function save() {
   if (!r.ok) return showProblems(r.problems || [r.error_text || 'not saved']);
   cur.saved = JSON.stringify(cur.doc);
   markDirty();
-  A.toast(`${cur.name} saved (${r.side === 'xbox' ? 'Xbox side' : 'PS2 working disc'}).`, 'good');
+  A.toast(`${cur.name} saved (${r.side === 'xbox' ? 'Xbox side' : 'PS2 working disc'}).`
+    + ((r.warnings || []).length ? '\n\u26A0 ' + r.warnings.join('\n\u26A0 ') : ''), 'good');
+  if (cur.kind === 'acttbl') { cur.warnings = r.warnings || []; renderInfo(); }
   if (window.rdrRefreshSides) window.rdrRefreshSides();
   const f = await get('ai_logic_file?archive=' + encodeURIComponent(cur.archive) + '&name=' + encodeURIComponent(cur.name));
   if (f.ok) { cur.text = f.text; cur.used_by = f.used_by || []; renderInfo(); }
@@ -487,12 +653,13 @@ async function newFile() {
   const arc = $('#' + PFX + 'Arc').value;
   if (!arc) return;
   const ext = kind();
-  const name = prompt(ext === 'actb'
-    ? `New action file in ${arc} (a name ending .actb, e.g. mybot_wave.actb):`
-    : `New state file in ${arc} (a name ending .stateb, e.g. mybot_start.stateb):`,
-  ext === 'actb' ? 'mybot_action.actb' : 'mybot_start.stateb');
+  const what = { actb: ['action file', 'mybot_action.actb'], acttbl: ['action table', 'mybot_choices.acttbl'],
+                 tbl: ['logic table', 'mybot.tbl'], stateb: ['state file', 'mybot_start.stateb'] }[ext];
+  let name = prompt(`New ${what[0]} in ${arc} (a name ending .${ext}):`, what[1]);
+  if (name && !name.toLowerCase().endsWith('.' + ext)) name = name.replace(/\.[a-z]+$/i, '') + '.' + ext;
   if (!name) return;
-  const copy = cur && cur.kind === ext && confirm(`Start it as a copy of ${cur.name}? (Cancel: a blank file)`);
+  const newKind = ext;
+  const copy = cur && cur.kind === newKind && confirm(`Start it as a copy of ${cur.name}? (Cancel: a blank file)`);
   const r = await post('ai_logic_new', { archive: arc, name, copy_of: copy ? cur.name : null });
   if (!r.ok) return A.toast(r.error_text || 'Not made', 'bad');
   A.toast(r.note || 'Made.', 'good');
@@ -520,6 +687,15 @@ function wire() {
   };
   $('#' + PFX + 'AddState').onclick = () => {
     if (!cur) return;
+    if (cur.kind === 'tbl') {
+      cur.doc.lines.push({ kind: 'slot', pre: '', key: 'UniversalState', sep: ':     ', value: 'completely_inactive_start', rest: '' });
+      render(); markDirty(); return;
+    }
+    if (cur.kind === 'acttbl') {
+      cur.doc.weights.push('0');
+      cur.doc.rows.forEach((r) => r.push('DoNothing'));
+      render(); markDirty(); return;
+    }
     if (cur.kind === 'actb') {
       cur.doc.actions.push({ name: null, head: [], kind: 'cmds', when: '1 != 0', cmds: [] });
       render(); markDirty(); return;
@@ -541,9 +717,12 @@ return { initPanel, show };
 
 export function init(bridge) {
   A = bridge;
-  EDITORS = { logic: createEditor('ail', 'stateb'), action: createEditor('aia', 'actb') };
+  EDITORS = { logic: createEditor('ail', 'stateb'), tbl: createEditor('aitb', 'tbl'),
+              action: createEditor('aia', 'actb'), acttbl: createEditor('aiat', 'acttbl') };
   onPanel((panel) => {
     if (panel === 'ailogic') EDITORS.logic.initPanel();
+    if (panel === 'ailtables') EDITORS.tbl.initPanel();
     if (panel === 'aiaction') EDITORS.action.initPanel();
+    if (panel === 'aiacttbl') EDITORS.acttbl.initPanel();
   });
 }

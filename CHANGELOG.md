@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.4.8 -- 2026-12-07
+
+- **Logic > Links is now called Sub Area Links.**
+- **Logic > AI Logic and AI Action have sub-tabs**, as Missions does:
+  - **AI Logic**: **State Files** (`.stateb`) and **Logic Tables** (`.tbl`).
+  - **AI Action**: **Action Files** (`.actb`) and **Action Tables** (`.acttbl`).
+- **Logic Tables: behaviour tables (`.tbl`)**, which say which state file a character uses for each of its slots (StartState, AttackState, DodgeState, SearchState, … UniversalState, DeadState). All 3,275 on the disc save back byte-for-byte unchanged; comments and spacing are kept.
+  - One row per slot, with the state file suggested from the disc. **Open** goes to that state file in State Files.
+  - Shows which level enemy lists (`.enm`) give an enemy the table.
+  - Warns about a state file that doesn't exist, a slot given twice, or a missing StartState.
+- **Action Tables: weighted action tables (`.acttbl`)**, read from the game's own loader: the word `columns` and a count, one weight per choice, then 16 rows of action names. When a state runs one, the game picks a choice by weight from one of the 16 rows (the row likely comes from the character's difficulty level), and runs that action. All 831 working tables on the disc read and save back unchanged.
+  - The editor is a grid: the weights across the top (it says when they don't add up to 1), then the choices for every row, or all 16 rows separately. Add or remove choices, and use **↗** to open an action.
+  - Warns about a name with no `.actb` (that choice gives no action).
+- **Open** on a "Run" line in State Files follows the game's own lookup order: `<name>.acttbl` (Action Tables) before `<name>.actb` (Action Files).
+- PS2 and Xbox use the same `.tbl` and `.acttbl` files. Saving, undo, Sync edits and new files work as in the other AI tabs.
+
 ## 2.4.7 -- 2026-12-07
 
 - **The Xbox disc image refused as the game disc**: the first-run and Settings disc check took an Xbox ISO of Red Dead Revolver as the game disc ("likely", with no archives), and the Studio then opened with none of the game's files. Balance > Weapons & stats (Weapons, Creatures) would not open, and other tabs showed nothing. The check now recognises an Xbox image and says the game disc is the PS2 ISO, and that the Xbox game is set with the Xbox switch (Game: Xbox). It also refuses any image with neither the PS2 boot file nor SWAT.DAT. If such a disc is already set, the Studio says so in a banner at the top, with Open Settings.
