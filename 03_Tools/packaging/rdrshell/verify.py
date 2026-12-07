@@ -104,6 +104,30 @@ def quick(path):
 
 # -------------------------------------------------------------------- tier 3
 
+# An Xbox disc image (XDVDFS): "MICROSOFT*XBOX*MEDIA" 64 KB into the game partition, which starts at 0 in a
+# trimmed .xiso and further in at a whole-disc dump (2026-12-07: a user picked the Xbox ISO as the game disc and
+# it passed as "likely" with no archives -- Balance > Weapons / Creatures would not open)
+XBOX_MAGIC = b"MICROSOFT*XBOX*MEDIA"
+XBOX_PARTITIONS = (0, 0x18300000, 0x0FD90000, 0x02080000)
+
+
+def is_xbox_image(path):
+    try:
+        with open(path, "rb") as f:
+            for base in XBOX_PARTITIONS:
+                f.seek(base + 0x10000)
+                if f.read(len(XBOX_MAGIC)) == XBOX_MAGIC:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+XBOX_MESSAGE = ("That is the Xbox version's disc image. The Studio's game disc is the PS2 ISO of Red Dead "
+                "Revolver (USA). The Xbox game is set separately: the Xbox switch at the bottom right "
+                "(Game: Xbox) takes the Xbox recomp's folder.")
+
+
 def identify(path):
     """Tier 3. Opens the disc for real: which game, and are the archives sane.
 
@@ -111,6 +135,8 @@ def identify(path):
     Studio will definitely be able to open the file too -- which is the actual
     question first run needs answered.
     """
+    if is_xbox_image(path):
+        return _fail("game", XBOX_MESSAGE, xbox=True)
     r = quick(path)
     if r.get("verdict") == "reject":
         return r
@@ -151,6 +177,13 @@ def identify(path):
                           "The toolkit has only ever been tested on the USA "
                           "disc.",
                      boot=boot)
+
+    if not boot and swat is None:
+        # no PS2 boot file and no SWAT.DAT: not the PS2 game at all (the Studio would open it, and every tab that
+        # reads the game's files would fail)
+        return _fail("game", "That disc image has no %s and no SWAT.DAT: it is not the PS2 disc of Red Dead "
+                             "Revolver (USA)." % EXPECT_BOOT,
+                     hint="Pick the PS2 ISO. The Xbox version is set separately (Game: Xbox, bottom right).")
 
     if swat is not None and swat != EXPECT_SWAT_ENTRIES:
         r["verdict"] = "unsure"

@@ -16949,6 +16949,28 @@ for (const [sel, contSel, rowSel] of FILTERS) {
     }
     overlay.style.display = 'none';
   }
+  // a game disc the Studio cannot work on (an Xbox disc image picked as the game disc, 2026-12-07): said at the top,
+  // instead of tabs that silently fail to open
+  try {
+    const w = await api('warmup');
+    if (w && w.disc_problem) {
+      const b = document.createElement('div');
+      b.id = 'discProblem';
+      b.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:300;background:#7a1f1f;color:#fff;padding:10px 16px;'
+        + 'font-size:13px;display:flex;gap:12px;align-items:center;box-shadow:0 4px 16px rgba(0,0,0,.5)';
+      const t = document.createElement('span');
+      t.style.flex = '1';
+      t.textContent = '⚠ ' + w.disc_problem;
+      const go = document.createElement('button');
+      go.textContent = 'Open Settings';
+      go.onclick = () => { const s = document.getElementById('btnAppSetup'); if (s) s.click(); };
+      const x = document.createElement('button');
+      x.textContent = 'Dismiss';
+      x.onclick = () => b.remove();
+      b.append(t, go, x);
+      document.body.append(b);
+    }
+  } catch { /* the check is a courtesy: never stops the boot */ }
   watchJob();
 
   // Levels first and ALONE, because it is the only one of these the editor is

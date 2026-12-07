@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.7 -- 2026-12-07
+
+- **The Xbox disc image refused as the game disc**: the first-run and Settings disc check took an Xbox ISO of Red Dead Revolver as the game disc ("likely", with no archives), and the Studio then opened with none of the game's files. Balance > Weapons & stats (Weapons, Creatures) would not open, and other tabs showed nothing. The check now recognises an Xbox image and says the game disc is the PS2 ISO, and that the Xbox game is set with the Xbox switch (Game: Xbox). It also refuses any image with neither the PS2 boot file nor SWAT.DAT. If such a disc is already set, the Studio says so in a banner at the top, with Open Settings.
+
 ## 2.4.6 -- 2026-12-06
 
 - **Logic > AI Logic: edit and add `.stateb` files**, the state machines behind each character's AI. The format was read from the game's own loader. All 6,918 working files on the disc decode, and each one saves back byte-for-byte unchanged. PS2 and Xbox use the same files.

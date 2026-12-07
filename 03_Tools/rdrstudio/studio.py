@@ -1382,6 +1382,7 @@ class Studio:
                 _step("opening discs", 0, 3)
                 with self.lock:
                     self.ensure_open()
+                    self.warm["disc_problem"] = self._disc_problem()
                 _step("reading every archive (file index)", 1, 3)
                 with self.lock:
                     disc = self.disc
@@ -2279,6 +2280,36 @@ class Studio:
             de.ps2_waiting_set(archive, filename)
         self._side_cache_clear()
         self._drop_level(archive)
+
+    def _disc_problem(self):
+        """Why the game disc is not one the Studio can work on (None when it is): an Xbox disc image picked as the
+        game disc passed the old first-run check with no archives at all, and every tab that reads the game's files
+        then failed (2026-12-07: Balance > Weapons / Creatures would not open)."""
+        try:
+            disc = self.game or self.vanilla
+            if disc is not None and "SWAT.DAT" in {a.upper() for a in disc.archives()}:
+                return None
+        except Exception:                                   # noqa: BLE001
+            pass
+        path = self.modded_path if self.game is not None else self.vanilla_path
+        xbox = False
+        try:
+            with open(path, "rb") as f:
+                for base in (0, 0x18300000, 0x0FD90000, 0x02080000):
+                    f.seek(base + 0x10000)
+                    if f.read(20) == b"MICROSOFT*XBOX*MEDIA":
+                        xbox = True
+                        break
+        except OSError:
+            pass
+        if xbox:
+            return ("The game disc set in Settings (%s) is the Xbox version's disc image. The Studio's game disc is "
+                    "the PS2 ISO of Red Dead Revolver (USA): choose it in Settings. The Xbox game is set separately, "
+                    "with the Xbox switch at the bottom right (Game: Xbox, the Xbox recomp's folder)."
+                    % os.path.basename(path or ""))
+        return ("The game disc set in Settings (%s) has no SWAT.DAT: it is not the PS2 disc of Red Dead Revolver "
+                "(USA), and most tabs cannot read anything from it. Choose the PS2 ISO in Settings."
+                % os.path.basename(path or ""))
 
     def edit_stamp(self):
         """A short text that changes whenever the mod is edited (route edit_stamp): the history's length and last
