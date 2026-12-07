@@ -1033,8 +1033,18 @@ try {
          the header, the Archives panel, Ctrl+K, the Changes prose and its own
          dialog. It is the only Tier-1 control in the product: red, and gated
          behind typing the word. -->
-    <button id="btnRestore" class="danger"
-            title="Discard all changes. Cannot be undone.">Reset to stock</button>
+    <!-- Sync edits (2026-12-06): under Reset to stock, a switch that puts each edit on the other console too
+         (the Sync to PS2 / Sync to Xbox build, run by itself a few seconds after the editing stops) -->
+    <div style="display:flex;flex-direction:column;align-items:stretch;gap:2px;flex:none">
+      <button id="btnRestore" class="danger"
+              title="Discard all changes. Cannot be undone.">Reset to stock</button>
+      <label id="syncEditsWrap" style="display:flex;align-items:center;justify-content:center;gap:4px;font-size:10px;
+             line-height:12px;cursor:pointer;white-space:nowrap;user-select:none"
+             title="On: whenever you change something, the edit is copied to the other console by itself — a few seconds after you stop editing, the Studio runs Sync to PS2 (modding the Xbox) or Sync to Xbox (modding the PS2). A PS2 sync waits while PCSX2 has the disc.">
+        <input type="checkbox" id="syncEdits" style="margin:0;width:11px;height:11px">
+        <span id="syncEditsText">Sync edits</span>
+      </label>
+    </div>
   </header>
 
   <!-- Boot overlay. The server pays every expensive first-touch cost up
@@ -1124,6 +1134,10 @@ try {
            the Behaviour tables EDITOR (a Cast sub-view), and Cast's own
            "Behaviours" column -- two nav buttons could be lit at once,
            pointing at different panels. -->
+      <button data-tab="ailogic" data-ws="LOGIC"
+              title="AI Logic: the .stateb state machines that drive each character's AI (both games use the same files). Edit them, or add new ones.">AI Logic</button>
+      <button data-tab="aiaction" data-ws="LOGIC"
+              title="AI Action: the .actb action files the state machines run -- each a list of actions, each running its commands while a condition holds. Edit them, or add new ones.">AI Action</button>
       <button data-tab="behaviour" data-ws="LOGIC" class="ro"
               title="AI condition vocabulary. Browse only in this panel — whether the vocabulary can be changed in the executable has not been tested.">AI conditions</button>
       <!-- @feature:links_edit -->
@@ -2488,6 +2502,60 @@ try {
     </section>
     <!-- @end:menu_edit -->
 
+    <!-- LOGIC > AI Logic (ailogic.js, rdrstudio/ailogic.py + stateb.py, 2026-12-06): the .stateb state machines, read
+         from the game's own loader -- states, events, "go to" and "run action" lines, conditions as text. -->
+    <section class="tab" id="tab-ailogic">
+      <div class="panel" style="width:290px">
+        <h2>AI Logic</h2>
+        <div class="pad" style="padding-bottom:6px;display:flex;flex-direction:column;gap:6px">
+          <select id="ailArc" style="width:100%" title="The archive whose files are listed (SWAT.DAT holds the shared ones; a level's .dat its own)"></select>
+          <input id="ailFilter" placeholder="filter state files..." style="width:100%">
+          <button id="ailNew" data-write="1" title="Make a new .stateb in this archive: blank, or a copy of the open one">New state file…</button>
+        </div>
+        <div class="scroll" id="ailList" style="flex:1;min-height:0"></div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;min-width:0">
+        <div class="bar" id="ailBar" style="gap:8px">
+          <b id="ailTitle">Pick a state file</b>
+          <span id="ailDirty" class="muted" style="font-size:11px"></span>
+          <span style="flex:1"></span>
+          <button id="ailView" title="Show the whole file as text (read only)">Text view</button>
+          <button id="ailAddState" data-write="1" title="Add a state to this file">+ State</button>
+          <button id="ailCheck" title="Check the file without saving: every condition read, every line the game can load">Check</button>
+          <button id="ailRevert" title="Throw away the changes not saved">Revert</button>
+          <button id="ailSave" class="primary" data-write="1" title="Save the file (Ctrl+Z undoes it). With Game: Xbox picked it goes to the Xbox side, as every edit does">Save</button>
+        </div>
+        <div id="ailInfo" class="muted" style="padding:6px 18px;font-size:12px;border-bottom:1px solid var(--line)"></div>
+        <div class="scroll" id="ailBody" style="flex:1;padding:12px 18px"></div>
+      </div>
+    </section>
+    <!-- LOGIC > AI Action: the .actb action files (ailogic.js second editor, rdrstudio/actbfile.py) -->
+    <section class="tab" id="tab-aiaction">
+      <div class="panel" style="width:290px">
+        <h2>AI Action</h2>
+        <div class="pad" style="padding-bottom:6px;display:flex;flex-direction:column;gap:6px">
+          <select id="aiaArc" style="width:100%" title="The archive whose action files are listed (SWAT.DAT holds the shared ones; a level's .dat its own)"></select>
+          <input id="aiaFilter" placeholder="filter action files..." style="width:100%">
+          <button id="aiaNew" data-write="1" title="Make a new .actb in this archive: blank, or a copy of the open one">New action file…</button>
+        </div>
+        <div class="scroll" id="aiaList" style="flex:1;min-height:0"></div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;min-width:0">
+        <div class="bar" id="aiaBar" style="gap:8px">
+          <b id="aiaTitle">Pick an action file</b>
+          <span id="aiaDirty" class="muted" style="font-size:11px"></span>
+          <span style="flex:1"></span>
+          <button id="aiaView" title="Show the whole file as text (read only)">Text view</button>
+          <button id="aiaAddState" data-write="1" title="Add an action to this file">+ Action</button>
+          <button id="aiaCheck" title="Check the file without saving: every condition read, every line the game can load">Check</button>
+          <button id="aiaRevert" title="Throw away the changes not saved">Revert</button>
+          <button id="aiaSave" class="primary" data-write="1" title="Save the file (Ctrl+Z undoes it). With Game: Xbox picked it goes to the Xbox side, as every edit does">Save</button>
+        </div>
+        <div id="aiaInfo" class="muted" style="padding:6px 18px;font-size:12px;border-bottom:1px solid var(--line)"></div>
+        <div class="scroll" id="aiaBody" style="flex:1;padding:12px 18px"></div>
+      </div>
+    </section>
+
     <!-- LOGIC > Scripting: ships READ-ONLY at rung inferred. The action
          opcodes 1001-1571 have no names anywhere on the disc. -->
     <!-- @feature:scripting_browser -->
@@ -2978,6 +3046,10 @@ try {
        border:1px solid var(--line);border-radius:10px;padding:22px 26px;
        max-height:90vh;overflow-y:auto;box-sizing:border-box">
     <h2 style="margin:0 0 4px;font-size:17px">App setup</h2>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 6px">
+      <button id="asCheckUpdate" title="Look on GitHub for a newer RDR Modding Studio, and update this one to it">Check for updates</button>
+      <span id="asUpdateNote" class="dim" style="font-size:12px"></span>
+    </div>
     <p class="dim" style="margin:0 0 16px;font-size:12px">
       The discs this Studio uses. Changing one restarts the app.</p>
 

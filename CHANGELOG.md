@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.4.6 -- 2026-12-06
+
+- **Logic > AI Logic: edit and add `.stateb` files**, the state machines behind each character's AI. The format was read from the game's own loader. All 6,918 working files on the disc decode, and each one saves back byte-for-byte unchanged. PS2 and Xbox use the same files.
+  - Each file is a list of **states**, each with its lines in order:
+    - **Event**: how the character is set up in the state, for example the fire, accuracy and body-region tables, or a talk menu.
+    - **Go to**: another state, when a condition holds.
+    - **Run**: an action (`.actb`), when a condition holds.
+  - Conditions are typed as text, for example `who2(3,1).dist <= 3 and time > 10` (< > == != <= >=, and / or, brackets).
+  - **Check** reads every line the way the game will. A line the game can't load is refused, with its state and line number. An unknown line type would freeze the game on load.
+  - **Save** goes where every edit goes for the game picked: the PS2 working disc, or the Xbox side. Ctrl+Z works, and Sync edits applies.
+  - **New state file…** makes a blank file, or a copy of the open one. With Game: PS2 picked it's added to the archive on the working disc (if there's no room, to your mod for the next Build). With Game: Xbox picked it goes to your mod. A file added to an archive can't be taken out again; only Reset to stock removes it.
+  - Shows which behaviour tables (`.tbl`) use the open file. A table's state files make one machine, joined by state names.
+  - Tested in game: a new `attack` state written from scratch, swapped in for the Showdown bots, ran on PS2.
+- **Logic > AI Action: edit and add `.actb` files**, the actions that state files run. The format was read from the game's own loader. 13,353 of the disc's 13,403 files decode, and each one saves back byte-for-byte unchanged; the other 50 are test files and leftovers (`crap.actb`, `crash.actb`, …). The Xbox uses the same files.
+  - Each file is a list of **actions**. Each action runs its **commands** in order while its condition holds (`acttime` is how long the action has been running).
+  - A command is an opcode (1001–1571) plus its arguments: numbers, names, `x, y, z` positions, who (`who1(0)`), values, conditions. The editor fills in the arguments each opcode takes; that layout was traced from the code.
+  - The opcodes have no names on the disc, so hovering the number shows how the shipped files use it: how often, in which files, and each argument's commonest values. Opcode 1560 shows its HUD command name.
+  - **Check** and **Save** read every command back the way the game will; a command whose arguments don't fit its opcode is refused.
+  - Saving, undo, Sync edits and new files work as in AI Logic.
+  - In AI Logic, **Open** on a "Run" line opens that action file in AI Action.
+
+- **Check for updates** (Settings, at the top): looks on GitHub for a newer RDR Modding Studio and says which version is out and which one you have. Yes downloads it (checked against its published checksum), closes the Studio, puts the new version in place of this one and opens it again -- no trip to the GitHub page. Your mods and settings are kept (they live outside the app's folder).
+- **Each console its own edits**: with Sync edits off, an edit made with Game: PS2 picked no longer shows on the Xbox side (and an Xbox edit not on the PS2), and the other console's build leaves it out. The Xbox keeps its own version of each such file beside the mod (data_editor\xbox_only). Sync to Xbox / Sync to PS2 copy the edits across (the buttons count them), then build. Limits: the Data Editor's own tools (Creatures, Showdown and the like) still write both consoles' shared mod, and mod packs / Saved Mods carry the PS2's version. Xbox Reset to stock clears the Xbox's own versions too.
+- **Sync edits** (a switch under Reset to stock): on, every change is copied to the other console by itself. A few seconds after you stop editing, the Studio runs Sync to PS2 (when modding the Xbox) or Sync to Xbox (when modding the PS2). Turning it on with edits already waiting for the PS2 syncs them first. A PS2 sync waits while PCSX2 has the disc. If a sync fails, the switch turns itself off and says so. The switch is remembered between sessions.
+- **Level editor, Game: Xbox: the Xbox's own models**: the 3D view drew every level from the PS2 files, whichever game was picked. With Game: Xbox picked, each model the mod left unchanged is now drawn from the Xbox game's own level bundle (its meshes and textures, matched to the PS2's by node name), and a changed or new model from the mod (what the Xbox build converts). This is what the Xbox game shows. Editing is unchanged.
+- **Xbox Reset to stock: loose files in the recomp's mods folder**: the recomp loads any file in its `mods` folder in place of the game file of that name, so a hand-placed level file (an old `lvl_tomb.xrsc` with a cube in tomb5) stayed in game after Reset to stock. The reset now moves such files (names the game has) to `mods_put_aside\<date>` beside the mods folder; nothing is deleted. New content there (a custom character's own files) is left as it is.
+
 ## 2.4.5 -- 2026-12-02
 
 ### Level editor

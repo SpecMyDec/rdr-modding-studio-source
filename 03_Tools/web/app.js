@@ -13536,13 +13536,23 @@ async function refreshSideState() {
   b.style.display = xboxNow ? '' : 'none';
   const bx = $('#btnSyncXbox');
   if (bx) bx.style.display = xboxNow ? 'none' : '';
-  const n = (sideState.ps2_waiting || []).length;
+  const toPs2 = [...new Set([...(sideState.ps2_waiting || []), ...(sideState.xbox_own || [])])];
+  const n = toPs2.length;
   b.textContent = n ? `Sync to PS2 (${n})` : 'Sync to PS2';
   b.classList.toggle('primary', !!n);
   const NL = String.fromCharCode(10);
-  b.title = (n ? `${n} edit(s) made with Game: Xbox picked are not on the PS2 working disc yet:` + NL
-    + sideState.ps2_waiting.slice(0, 12).join(NL) + (n > 12 ? NL + '…' : '') + NL + NL : '')
-    + 'Put the mod on the PS2 working disc (a PS2 build). PCSX2 must be closed.';
+  b.title = (n ? `${n} edit(s) made with Game: Xbox picked are not on the PS2 yet:` + NL
+    + toPs2.slice(0, 12).join(NL) + (n > 12 ? NL + '…' : '') + NL + NL : '')
+    + 'Copy your Xbox edits to the PS2 and put the mod on the PS2 working disc (a PS2 build). PCSX2 must be closed.';
+  // edits made with Game: PS2 picked (Sync edits off) that the Xbox does not have yet (2026-12-06)
+  if (bx) {
+    const behind = sideState.xbox_behind || [];
+    bx.textContent = behind.length ? `Sync to Xbox (${behind.length})` : 'Sync to Xbox';
+    bx.classList.toggle('primary', !!behind.length);
+    bx.title = (behind.length ? `${behind.length} edit(s) made with Game: PS2 picked are not on the Xbox yet:` + NL
+      + behind.slice(0, 12).join(NL) + (behind.length > 12 ? NL + '…' : '') + NL + NL : '')
+      + 'Copy your PS2 edits to the Xbox and put the mod into the Xbox game (an Xbox build).';
+  }
 }
 window.rdrRefreshSides = refreshSideState;
 
@@ -13654,8 +13664,9 @@ async function askPs2Downscale() {
   return true;
 }
 
-async function syncTo(target) {
-  if (building) return;
+async function syncTo(target, quiet) {
+  if (building) return false;
+  let synced = false;
   const xbox = target === 'xbox';
   const label = xbox ? 'Sync mods to the Xbox game' : 'Sync mods to the PS2 game';
   building = true; renderBuildButton(buildWaiting);
@@ -13666,10 +13677,14 @@ async function syncTo(target) {
       await rebuildQueuedArchives();
     }
     if (!window.rdrDEStartJob) throw new Error('the Data Editor is not ready yet');
-    if (!xbox && !(await askPs2Downscale())) { logBar(label + ': not started (closed)'); return; }
+    if (!xbox && !(await askPs2Downscale())) { logBar(label + ': not started (closed)'); return false; }
+    // each console its own mod while Sync edits is off: the edits of this console handed to the other first
+    await api('side_sync?target=' + target);
     const ok = await window.rdrDEStartJob(xbox ? 'de_x_xbox_build' : 'de_build', {}, label);
     if (!ok) throw new Error(label + ' stopped (see the Log)');
-    toast(xbox ? 'The Xbox game has the mod now.' : 'The PS2 working disc has the mod now.', 'good');
+    synced = true;
+    if (quiet) logBar('Sync edits: ' + (xbox ? 'the Xbox game has your edits now.' : 'the PS2 working disc has your edits now.'));
+    else toast(xbox ? 'The Xbox game has the mod now.' : 'The PS2 working disc has the mod now.', 'good');
     post('note', { text: label + ': done.' }).catch(() => {});
     if (window.RDR && window.RDR.refreshLists) window.RDR.refreshLists();
   } catch (e) {
@@ -13681,8 +13696,85 @@ async function syncTo(target) {
     refreshDiscState();
     refreshSideState();
   }
+  return synced;
 }
-window.rdrAskPs2Build = askPs2Downscale;                 // the Data Editor's Build asks the same before a PS2 build
+window.rdrAskPs2Build = askPs2Downscale;
+
+// Sync edits (the switch under Reset to stock, 2026-12-06): on, every change goes to the other console too. The page
+// asks the server for an edit stamp every few seconds; once it has changed and then held still for a few seconds (the
+// editing has stopped), it runs Sync to PS2 (modding the Xbox) or Sync to Xbox (modding the PS2). A PS2 sync waits
+// while PCSX2 holds the disc.
+(function syncEditsSetup() {
+  const box = $('#syncEdits');
+  if (!box) return;
+  const text = $('#syncEditsText');
+  const QUIET_MS = 4000;
+  let base = null, last = null, since = 0, running = false;
+  const show = (t, tip) => { if (text) text.textContent = t; if (tip !== undefined) $('#syncEditsWrap').title = tip; };
+  const TIP = $('#syncEditsWrap') ? $('#syncEditsWrap').title : '';
+  const saveFlag = async (on) => { try { await api('sync_edits_set?on=' + (on ? '1' : '0')); } catch {} };
+  async function stampNow() {
+    try { return await api('edit_stamp'); } catch { return null; }
+  }
+  box.onchange = async () => {
+    await saveFlag(box.checked);
+    const st = await stampNow();
+    // turning it on: the edits not on the other console yet are synced first when there are any (the Sync button's
+    // count / the edits since the last build) -- else only what changes from now on
+    base = st ? st.stamp : null;
+    last = base; since = Date.now();
+    if (box.checked) {
+      toast('Sync edits is on: each change is copied to the other console a few seconds after you stop editing.', 'good');
+      const xboxNow = window.rdrPlatform ? window.rdrPlatform() === 'xbox' : !!(st && st.xbox);
+      try { sideState = await api('side_state'); } catch {}
+      const ss = sideState || {};
+      // edits on one console only so far: copied across now
+      if (xboxNow ? ((ss.ps2_waiting || []).length || (ss.xbox_own || []).length) : (ss.xbox_behind || []).length) {
+        base = null; last = 'now'; since = 0;
+      }
+    }
+    show('Sync edits', TIP);
+  };
+  async function tick() {
+    if (!box.checked || running || building) return;
+    const st = await stampNow();
+    if (!st) return;
+    if (base === null && last === null) { base = st.stamp; last = st.stamp; since = Date.now(); return; }
+    if (last === 'now') last = st.stamp;           // turned on with one-console edits: sync them at once
+    if (st.stamp !== last) { last = st.stamp; since = Date.now(); show('Sync edits…'); return; }
+    if (st.stamp === base) { show('Sync edits'); return; }
+    if (st.busy || Date.now() - since < QUIET_MS) return;
+    const xboxNow = window.rdrPlatform ? window.rdrPlatform() === 'xbox' : !!st.xbox;
+    const target = xboxNow ? 'ps2' : 'xbox';
+    if (target === 'ps2') {
+      try {
+        const d = await api('disc_state');
+        if (d.handed_over && !d.free_for_emulator) {
+          show('Sync edits (waiting)', 'Your edits go to the PS2 when PCSX2 lets go of the disc (close it).');
+          return;
+        }
+      } catch { return; }
+    }
+    running = true;
+    show('Syncing…');
+    try {
+      const ok = await syncTo(target, true);
+      const after = await stampNow();             // the build itself changes the stamp (the PS2 disc): the new start
+      if (ok && after) { base = after.stamp; last = after.stamp; }
+      else if (!ok) { box.checked = false; saveFlag(false);
+        toast('Sync edits was turned off: the sync did not finish (see the Log). Fix it, then turn it on again.', 'bad'); }
+    } finally {
+      running = false;
+      show('Sync edits', TIP);
+    }
+  }
+  setInterval(tick, 2000);
+  stampNow().then((st) => {
+    if (!st) return;
+    box.checked = !!st.sync_edits;
+    base = st.stamp; last = st.stamp; since = Date.now();
+  });
+})();                 // the Data Editor's Build asks the same before a PS2 build
 if ($('#btnSyncPs2')) $('#btnSyncPs2').onclick = () => syncTo('ps2');
 if ($('#btnSyncXbox')) $('#btnSyncXbox').onclick = () => syncTo('xbox');
 if ($('#audSyncPs2')) $('#audSyncPs2').onclick = () => syncTo('ps2');
@@ -13957,6 +14049,48 @@ if ($('#btnAppSetup')) $('#btnAppSetup').onclick = () => {
 };
 if ($('#asOpenWorking')) $('#asOpenWorking').onclick = () => { const a = shellApi(); if (a) a.open_app_folder('working'); };
 if ($('#asOpenVanilla')) $('#asOpenVanilla').onclick = () => { const a = shellApi(); if (a) a.open_app_folder('vanilla'); };
+// Settings > Check for updates (2026-12-06): the newest GitHub release against this app's version; on Yes the shell
+// downloads it (checked against its .sha256), closes the app, copies it over and opens the new one
+if ($('#asCheckUpdate')) $('#asCheckUpdate').onclick = async () => {
+  const api = shellApi();
+  const note = $('#asUpdateNote');
+  if (!api || !api.check_update) { note.textContent = 'Updating needs the Studio app (not a browser tab).'; return; }
+  const btn = $('#asCheckUpdate');
+  btn.disabled = true;
+  note.textContent = 'Looking on GitHub…';
+  let r;
+  try { r = await api.check_update(); } catch (e) { r = { ok: false, error: String(e) }; }
+  btn.disabled = false;
+  if (!r || !r.ok) { note.textContent = (r && r.error) || 'GitHub could not be reached.'; return; }
+  if (!r.newer) { note.textContent = `You have the newest version (${r.current}).`; return; }
+  if (!r.has_download) { note.textContent = `Version ${r.latest} is out (you have ${r.current}), but it has no download yet.`; return; }
+  note.textContent = `Version ${r.latest} is out -- you have ${r.current}.`;
+  const mb = r.size ? ` (${(r.size / 1048576).toFixed(0)} MB)` : '';
+  const notes = (r.notes || '').split('\n').filter((l) => l.trim()).slice(0, 12).join('\n');
+  if (!confirm(`RDR Modding Studio ${r.latest} is out. You have ${r.current}.\n\n${notes ? notes + '\n\n' : ''}`
+      + `Update now${mb}? The Studio downloads it, closes, puts the new version in place and opens again. `
+      + 'Your mods and settings are kept.')) return;
+  btn.disabled = true;
+  note.textContent = 'Downloading…';
+  const poll = setInterval(async () => {
+    try {
+      const p = await api.update_progress();
+      if (p.stage === 'download' && p.total) note.textContent = `Downloading… ${Math.round(100 * p.done / p.total)}%`;
+      else if (p.stage === 'unpack') note.textContent = 'Unpacking…';
+      else if (p.stage === 'restart') note.textContent = 'Closing to update -- the Studio opens again in a moment.';
+    } catch { /* closing */ }
+  }, 400);
+  let a;
+  try { a = await api.apply_update(); } catch (e) { a = { ok: false, error: String(e) }; }
+  if (!a || !a.ok) {
+    clearInterval(poll);
+    btn.disabled = false;
+    note.textContent = (a && a.error) || 'The update failed. Nothing was changed.';
+    return;
+  }
+  note.textContent = `Closing to update to ${a.version} -- the Studio opens again in a moment.`;
+};
+
 if ($('#asClose')) $('#asClose').onclick = () => {
   $('#appSetup').style.display = 'none';
 };
@@ -16942,7 +17076,7 @@ for (const [sel, contSel, rowSel] of FILTERS) {
   const mods = qs.has('nomods') ? []
     : qs.get('mods') ? qs.get('mods').split(',')
     : ['transfer', 'nav', 'controls', 'cast', 'attrs', 'logic',
-       'versions', 'codemods', 'export', 'arcadd', 'animexport', 'dataeditor',
+       'versions', 'codemods', 'export', 'arcadd', 'animexport', 'dataeditor', 'ailogic',
        // Each of these drives one gated panel and the release build deletes
        // the file, so the name has to go with it -- an import() of a missing
        // module is caught and logged, which is a silence that reads exactly

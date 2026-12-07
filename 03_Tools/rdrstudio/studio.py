@@ -1849,6 +1849,8 @@ class Studio:
         """A mods-folder level file as it is now, for undo's check (None: not checked -- a disc file, or a level
         shown from a cache copy)."""
         cur = getattr(self.journal, "current", None)
+        if cur is not None and getattr(cur, "side", None) == "xbox_only" and not self._mods_folder_of(archive):
+            return self._xbox_now(archive, filename)
         if cur is not None and getattr(cur, "side", None) == "xbox" and not self._mods_folder_of(archive):
             de = _data_editor_for(self)
             p = os.path.join(de.mods, *archive.lower().split("/"), *filename.replace("\\", "/").split("/"))
@@ -1882,6 +1884,9 @@ class Studio:
     def _raw_write(self, archive, filename, data):
         """Undo/redo path -- must NOT append to the journal."""
         cur = getattr(self.journal, "current", None)
+        if cur is not None and getattr(cur, "side", None) == "xbox_only" and not self._mods_folder_of(archive):
+            self._xbox_layer_raw(archive, filename, data)
+            return
         if cur is not None and getattr(cur, "side", None) == "xbox" and not self._mods_folder_of(archive):
             self._xbox_raw(archive, filename, data)
             return
@@ -1907,9 +1912,112 @@ class Studio:
         if not getattr(self, "mirror_to_data_editor", True):
             return
         try:
+            self._xbox_layer_ps2(items)
+        except Exception:                                  # noqa: BLE001
+            pass
+        try:
             _data_editor(self).mirror(items)
         except Exception:                                  # noqa: BLE001
             pass
+
+    # ---- each console its own mod while Sync edits is off (rdrstudio/sideonly.py, 2026-12-06)
+    def _xbox_layer(self):
+        from .sideonly import XboxLayer
+        de = _data_editor_for(self)
+        return XboxLayer(de) if de is not None else None
+
+    def _sync_on(self):
+        from .sideonly import sync_on
+        de = _data_editor_for(self)
+        return de is not None and sync_on(de)
+
+    def _xbox_layer_ps2(self, items):
+        """A PS2 edit about to go into the mods folder (the PS2's mod): with Sync edits off the Xbox keeps its own
+        version of the file (the mods folder's copy from before, or the stock file); with it on, the edit is the Xbox's
+        too (its own version dropped)."""
+        L = self._xbox_layer()
+        if L is None:
+            return
+        de = L.de
+        sync = self._sync_on()
+        changed = False
+        for archive, name, data in items:
+            dest = os.path.join(de.mods, *archive.lower().replace("\\", "/").split("/"),
+                                *name.replace("\\", "/").lower().split("/"))
+            try:
+                stock = self.vanilla.archive(archive).read(name)
+            except Exception:                               # noqa: BLE001
+                stock = None
+            after = None if (stock is not None and data == stock) else data    # what the mods folder will hold
+            if sync:
+                changed |= L.drop(archive, name)
+                continue
+            e = L.get(archive, name)
+            if e is None:
+                before = None
+                if os.path.isfile(dest):
+                    with open(dest, "rb") as fh:
+                        before = fh.read()
+                if before == after:
+                    continue                                # nothing changes for the Xbox
+                L.put(archive, name, before, "kept")
+                changed = True
+            elif e.get("kind") == "kept":
+                _has, mine = L.read(archive, name)
+                if mine == after:                           # the PS2 is back to the Xbox's version
+                    L.drop(archive, name)
+                    changed = True
+            elif not e.get("ps2_too"):
+                L.mark_ps2_too(archive, name)
+                changed = True
+        if changed:
+            self._side_cache_clear()
+
+    def _xbox_base(self, archive, filename):
+        """A file as the Xbox side has it without its layer: the mods folder's copy, else the stock disc's."""
+        de = _data_editor_for(self)
+        p = os.path.join(de.mods, *archive.lower().split("/"), *filename.replace("\\", "/").split("/"))
+        if os.path.isfile(p):
+            with open(p, "rb") as fh:
+                return fh.read()
+        try:
+            return self.vanilla.archive(archive).read(filename)
+        except Exception:                                   # noqa: BLE001
+            return None
+
+    def _xbox_now(self, archive, filename):
+        """A file as the Xbox side has it: its layer's version, else _xbox_base."""
+        has, mine = self._xbox_layer().read(archive, filename)
+        if has:
+            if mine is None:
+                try:
+                    return self.vanilla.archive(archive).read(filename)
+                except Exception:                           # noqa: BLE001
+                    return None
+            return mine
+        return self._xbox_base(archive, filename)
+
+    def _xbox_layer_raw(self, archive, filename, data):
+        """An Xbox-only edit written, undone or redone: into the Xbox layer (taken out when it is what the Xbox would
+        have without it)."""
+        L = self._xbox_layer()
+        if not data or data == self._xbox_base(archive, filename):
+            L.drop(archive, filename)
+        else:
+            L.put(archive, filename, data, "xbox")
+        self._side_cache_clear()
+        self._drop_level(archive)
+
+    def side_sync(self, target):
+        """Sync to PS2 / to Xbox (the header buttons, Sync edits): the Xbox layer's edits handed across before the
+        build. -> {moved}."""
+        L = self._xbox_layer()
+        if L is None:
+            return dict(moved=0)
+        n = L.sync_to_xbox() if target == "xbox" else L.sync_to_ps2()
+        self._side_cache_clear()
+        self._levels = {}
+        return dict(moved=n)
 
     def close(self):
         with self.lock:
@@ -2044,7 +2152,9 @@ class Studio:
             de = _data_editor_for(self)
             if de is not None and self.vanilla is not None:
                 if self._xbox_side():
-                    return _SideGame(self.vanilla, de.mods, None, self._side_cache())
+                    g = _SideGame(self.vanilla, de.mods, None, self._side_cache())
+                    g._layer = self._xbox_layer()
+                    return g
                 w = de.ps2_waiting()
                 if w:
                     return _SideGame(base, de.mods, w, self._side_cache())
@@ -2086,6 +2196,25 @@ class Studio:
         de = _data_editor_for(self)
         name = filename.replace("\\", "/")
         dest = os.path.join(de.mods, *archive.lower().split("/"), *name.split("/"))
+        if not self._sync_on():
+            # Sync edits off (2026-12-06): the Xbox's own edit, in the Xbox layer -- the PS2 never sees it until a Sync
+            with self.lock:
+                key = (archive, filename)
+                if not hasattr(self.journal, "bases"):
+                    self.journal.bases = {}
+                if key not in self.journal.bases and not any(e.key == key for e in self.journal.entries):
+                    before = self._xbox_now(archive, filename)
+                    self.journal.bases[key] = before if before is not None else b""
+                self._xbox_layer_raw(archive, filename, data)
+                self.journal.record(archive, filename, data, label, group)
+                if self.journal.entries:
+                    self.journal.entries[-1].side = "xbox_only"
+                    self.journal._autosave(force=True)
+                return len(data), len(data)
+        try:
+            self._xbox_layer().drop(archive, filename)      # Sync edits on: the edit is both consoles'
+        except Exception:                                   # noqa: BLE001
+            pass
         with self.lock:
             key = (archive, filename)
             if not hasattr(self.journal, "bases"):
@@ -2151,10 +2280,53 @@ class Studio:
         self._side_cache_clear()
         self._drop_level(archive)
 
+    def edit_stamp(self):
+        """A short text that changes whenever the mod is edited (route edit_stamp): the history's length and last
+        entry, the working disc's size and time, the mods folder's newest file. Cheap enough to ask every few
+        seconds."""
+        parts = []
+        try:
+            ents = self.journal.entries
+            parts.append("j%d:%s" % (len(ents), getattr(ents[-1], "seq", "") if ents else ""))
+        except Exception:                                   # noqa: BLE001
+            parts.append("j?")
+        try:
+            st = os.stat(self.modded_path)
+            parts.append("i%d:%d" % (st.st_size, st.st_mtime_ns))
+        except OSError:
+            parts.append("i-")
+        de = _data_editor_for(self)
+        newest, count = 0, 0
+        if de is not None and os.path.isdir(de.mods):
+            for r, _d, fs in os.walk(de.mods):
+                for f in fs:
+                    if f.endswith(".tmp"):
+                        continue
+                    try:
+                        m = os.stat(os.path.join(r, f)).st_mtime_ns
+                    except OSError:
+                        continue
+                    count += 1
+                    newest = max(newest, m)
+        parts.append("m%d:%d" % (count, newest))
+        try:
+            parts.append("x" + self._xbox_layer().stamp())
+        except Exception:                                   # noqa: BLE001
+            pass
+        busy = None
+        if de is not None and de.job.get("state") == "running":
+            busy = de.job.get("label") or "a Data Editor job"
+        elif (getattr(self, "_rebuild_job", None) or {}).get("state") == "running":
+            busy = "Rebuilding .dat files"
+        return dict(stamp="|".join(parts), xbox=self._xbox_side(), busy=busy, sync_edits=self._sync_on())
+
     def side_state(self):
         de = _data_editor_for(self)
         w = de.ps2_waiting() if de is not None else {}
-        return dict(xbox=self._xbox_side(), ps2_waiting=sorted('%s/%s' % (v['archive'], v['name']) for v in w.values()))
+        L = self._xbox_layer()
+        return dict(xbox=self._xbox_side(), ps2_waiting=sorted('%s/%s' % (v['archive'], v['name']) for v in w.values()),
+                    xbox_own=L.names('own') if L else [], xbox_behind=L.names('behind') if L else [],
+                    sync_edits=self._sync_on())
 
     def skeleton_index(self, archive="SWAT.DAT"):
         """`.skel` name -> bone count, for one archive.
@@ -2761,7 +2933,11 @@ class Studio:
             w = os.path.getmtime(de._waiting_path()) if de is not None else 0
         except OSError:
             w = 0
-        return (self._xbox_side(), self._mods_sig(archive), w)
+        try:
+            lay = self._xbox_layer().stamp() if self._xbox_side() else None
+        except Exception:                                   # noqa: BLE001
+            lay = None
+        return (self._xbox_side(), self._mods_sig(archive), w, lay)
 
     def _mods_sig(self, archive):
         """The mods folder's files of a level (names, sizes, times), or None when it has no folder there."""
@@ -4039,6 +4215,30 @@ class Handler(BaseHTTPRequestHandler):
             w, h, rgba = res
             return self._send(200, T.encode_png(w, h, rgba), "image/png")
 
+        if route == "edit_stamp":
+            # Sync edits (the switch under Reset to stock, 2026-12-06): what changes when anything is edited -- the
+            # Studio's history, the PS2 working disc, the Data Editor's mods folder -- so the page syncs the other game
+            return self._send(200, s.edit_stamp())
+        if route.startswith("ai_logic_"):
+            # Logic > AI Logic: the .stateb state machines (rdrstudio/ailogic.py, 2026-12-06)
+            from . import ailogic as _ai
+            if route == "ai_logic_meta":
+                return self._send(200, _ai.meta())
+            if route == "ai_logic_archives":
+                return self._send(200, dict(rows=_ai.archives(s)))
+            if route == "ai_logic_list":
+                return self._send(200, dict(rows=_ai.files(s, one("archive"), one("q") or "", one("ext") or "stateb")))
+            if route == "ai_logic_file":
+                return self._send(200, _ai.read(s, one("archive"), one("name")))
+        if route == "side_sync":
+            # the header's Sync to PS2 / to Xbox, before its build: the Xbox layer's edits handed across (2026-12-06)
+            return self._send(200, s.side_sync(one("target") or "xbox"))
+        if route == "sync_edits_set":
+            from .sideonly import set_sync
+            de = _data_editor_for(s)
+            if de is not None:
+                set_sync(de, one("on") in ("1", "true", "yes"))
+            return self._send(200, dict(ok=True, sync_edits=s._sync_on()))
         if route == "side_state":
             # Game: Xbox edits not on the PS2 working disc yet (the header's Sync mods to PS2)
             return self._send(200, s.side_state())
@@ -5140,15 +5340,28 @@ class Handler(BaseHTTPRequestHandler):
             r = lvl._load_rsc()
             if r is None:
                 return self._send(404, {"error": "no resource bundle"})
-            table = r.texture_table()
             i = int(one("i", "0"))
+            if i >= XBOX_TEX:
+                # an Xbox model's texture (Game: Xbox picked, _xbox_render): from the Xbox bundle
+                try:
+                    r = _xbox_view_rsc(s, lvl) if r is not None else None
+                except Exception:                           # noqa: BLE001
+                    r = None
+                if r is None:
+                    return self._send(404, {"error": "no Xbox bundle"})
+            table = r.texture_table()
+            if i >= XBOX_TEX:
+                i -= XBOX_TEX
+                memo_key = XBOX_TEX + i
+            else:
+                memo_key = i
             if not (0 <= i < len(table)):
                 return self._send(404, {"error": "no texture %d" % i})
             _, info, mip, pal = table[i]
             memo = getattr(lvl, "_tex_png", None)
             if memo is None:
                 memo = lvl._tex_png = {}
-            png_bytes = memo.get(i)
+            png_bytes = memo.get(memo_key)
             if png_bytes is None:
                 res = T.decode(r.raw(mip.index),
                                T.parse_palette(r.raw(pal.index)))
@@ -5156,7 +5369,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404,
                                       {"error": "could not decode texture %d" % i})
                 w, h, rgba = res
-                png_bytes = memo[i] = T.encode_png(w, h, rgba)
+                png_bytes = memo[memo_key] = T.encode_png(w, h, rgba)
             # The pure-Python decode cost 1.44 s per level open (measured,
             # TOMB4's 79 textures); an edited texture drops the whole Level
             # from the cache, so an hour of browser cache is safe.
@@ -5239,8 +5452,13 @@ class Handler(BaseHTTPRequestHandler):
             lvl = s.level(one("archive"), manifest=one("manifest") or None,
                           area=one("area") or None)
             if getattr(lvl, "_render_json", None) is None:
-                lvl._render_json = json.dumps(
-                    lvl.render_geometry()).encode("utf-8")
+                geo = lvl.render_geometry()
+                try:
+                    # Game: Xbox picked: the Xbox's own models drawn where the mod left them stock (2026-12-06)
+                    geo = _xbox_render(s, lvl, geo) or geo
+                except Exception as ex:                     # noqa: BLE001
+                    geo["xbox_view_error"] = "%s: %s" % (type(ex).__name__, ex)
+                lvl._render_json = json.dumps(geo).encode("utf-8")
             return self._send(200, lvl._render_json)
 
         if route == "toc":
@@ -6440,6 +6658,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if route.startswith("de_"):
             return self._de_post(route, body)
+
+        if route.startswith("ai_logic_"):
+            from . import ailogic as _ai
+            try:
+                if route == "ai_logic_check":
+                    return self._send(200, _ai.check(body.get("doc") or {}, body.get("name") or ""))
+                if route == "ai_logic_save":
+                    return self._send(200, _ai.save(s, body.get("archive") or "", body.get("name") or "",
+                                                    body.get("doc") or {}))
+                if route == "ai_logic_new":
+                    return self._send(200, _ai.new(s, body.get("archive") or "", body.get("name") or "",
+                                                   body.get("doc"), body.get("copy_of") or None))
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, dict(ok=False, error_text="%s: %s" % (type(ex).__name__, ex)))
 
         if route == "character_rsc_import_all":
             # Creatures > Replace All Characters: ONE character bundle (.rsc + .rnt, or the Xbox's .xrsc + .xrnt) over
@@ -10296,14 +10528,16 @@ class _SideGame:
                     if os.path.isfile(pth):
                         out[v["name"].replace("\\", "/").lower()] = pth
             return out
-        if not os.path.isdir(folder):
-            return out
-        for r, _d, fs in os.walk(folder):
-            for f in fs:
-                lo = f.lower()
-                if lo in ("readme.txt", "rdr_folder.txt") or lo.endswith(".tmp") or is_xbox_only(f):
-                    continue
-                out[os.path.relpath(os.path.join(r, f), folder).replace(os.sep, "/").lower()] = os.path.join(r, f)
+        if os.path.isdir(folder):
+            for r, _d, fs in os.walk(folder):
+                for f in fs:
+                    lo = f.lower()
+                    if lo in ("readme.txt", "rdr_folder.txt") or lo.endswith(".tmp") or is_xbox_only(f):
+                        continue
+                    out[os.path.relpath(os.path.join(r, f), folder).replace(os.sep, "/").lower()] = os.path.join(r, f)
+        layer = getattr(self, "_layer", None)
+        if layer is not None:                               # the Xbox's own versions (Sync edits off)
+            layer.overlay(name, out)
         return out
 
     def archive(self, name):
@@ -10342,6 +10576,194 @@ class _FolderLevelGame:
 
     def __getattr__(self, attr):
         return getattr(self._game, attr)
+
+
+# ---- Game: Xbox picked: a level drawn with the Xbox's own models (2026-12-06) --------------------------------------
+# The level editor reads a level of both games from the PS2 files (what is edited); the Xbox build keeps the Xbox's own
+# mesh for every model the mod did not change and converts only the changed / new ones (modconvert.convert_level). So
+# with Game: Xbox picked the 3D view draws the same: each node's model from the Xbox bundle (its resourceIndexXbox)
+# when the PS2 model it names is the stock one, else the PS2 one (what the build converts). Only what is DRAWN changes:
+# the nodes, chunk numbers and every edit stay the PS2 files'. The Xbox textures are served at XBOX_TEX + their number.
+
+XBOX_TEX = 100000
+_XVIEW_CACHE = {}
+
+
+def _xbox_view_rsc(s, lvl):
+    """The Xbox bundle of an opened level (both games), converted to the PS2's encoding to decode (every chunk at its
+    number), from the unedited Xbox game (the reference, else "unedited assets", else the recomp's assets); or None."""
+    import sys as _sys
+    from .dataeditor import _LIB
+    from .rsc import Rsc
+    from . import dave as D
+    de = _data_editor_for(s)
+    name = getattr(lvl, "rsc_name", None)
+    if de is None or not name or not name.lower().endswith(".rsc"):
+        return None
+    from .xboxmode import xbox as _xbox
+    X = _xbox(de)
+    st = X.state()
+    roots = list(X.mx.xbox_ref_folders()) + [st.get("backup") if st.get("backup_exists") else "", st.get("assets")]
+    group, fname = lvl.archive.lower().split("/", 1)
+    src = None
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for g in (group, group.upper()):
+            for f in (fname, fname.upper()):
+                p = os.path.join(root, g, f)
+                if os.path.isfile(p):
+                    src = p
+                    break
+            if src:
+                break
+        if src:
+            break
+    if src is None:
+        return None
+    xname = name[:-4] + ".xrsc"
+    stem = name[:-4].lower()
+    key = (src, os.path.getsize(src), int(os.path.getmtime(src)), xname.lower())
+    hit = _XVIEW_CACHE.get(key)
+    if hit is not None:
+        return hit
+    a = D.Dave(D.FileBacking(src))
+    # the Xbox's own zone files of the bundle: which node each of its models is (matched to the PS2's by name)
+    xzones = []
+    for e in a:
+        n = e.name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if n.endswith(".xznes") and n.startswith(stem + "_"):
+            xzones.append(a.read(e).decode("latin-1"))
+    stamp = "%s|%d|%d" % key[:3]
+    folder = os.path.join(de.cache, "xbox_view", group, fname)
+    cached = os.path.join(folder, name.lower())
+    data = None
+    try:
+        if open(cached + ".from", encoding="utf-8").read() == stamp:
+            data = open(cached, "rb").read()
+    except OSError:
+        data = None
+    if data is None:
+        xdata = None
+        for e in a:
+            if e.name.replace("\\", "/").rsplit("/", 1)[-1].lower() == xname.lower():
+                xdata = a.read(e)
+                break
+        if xdata is None:
+            return None
+        if _LIB not in _sys.path:
+            _sys.path.insert(0, _LIB)
+        import modconvert as MC
+        try:
+            ps2_like = s.vanilla.archive(lvl.archive).read(name)
+        except Exception:                                   # noqa: BLE001
+            ps2_like = None
+        data = MC.convert_level_xonly(xdata, [], name[:-4], ps2_like=ps2_like)
+        os.makedirs(folder, exist_ok=True)
+        with open(cached, "wb") as fh:
+            fh.write(data)
+        with open(cached + ".from", "w", encoding="utf-8") as fh:
+            fh.write(stamp)
+    r = Rsc(data, name)
+    r.xbox_zones = xzones
+    _XVIEW_CACHE.clear()                                   # one level's at a time: they are big
+    _XVIEW_CACHE[key] = r
+    return r
+
+
+def _mesh_entry(r, index, name, tex_off=0, precision=3):
+    """One model of a bundle as render_geometry's entry (its textures numbered from tex_off), or None."""
+    m = r.model(index)
+    if not m or not m["tris"]:
+        return None
+    slotmap, textable = r.tex_slot_map(), r.texture_table()
+    pos, idx, cols, uvs = [], [], [], []
+    for v in m["verts"]:
+        pos.extend(round(x, precision) for x in v)
+    for t in m["tris"]:
+        idx.extend(t)
+    for c4 in m["colors"][:len(m["verts"])]:
+        cols.extend(min(1.0, c / 128.0) for c in c4[:3])
+    for uv in m["uvs"][:len(m["verts"])]:
+        uvs.extend(round(x, 5) for x in uv)
+    groups = []
+    for res, start, count, colour in m.get("part_ranges") or ():
+        if count <= 0:
+            continue
+        slot = slotmap.get(res)
+        if groups and groups[-1]["texture"] == slot and groups[-1]["colour"] == colour \
+                and groups[-1]["start"] + groups[-1]["count"] == start * 3:
+            groups[-1]["count"] += count * 3
+        else:
+            groups.append(dict(start=start * 3, count=count * 3, texture=slot, colour=colour))
+    best = max((g for g in groups if g["texture"] is not None), key=lambda g: g["count"], default=None)
+    tex = best["texture"] if best else None
+    for g in groups:
+        if g["texture"] is not None:
+            g["texture"] += tex_off
+    lit = any(cols[i] > 0.0 for i in range(0, len(cols), 3)) if cols else False
+    return dict(positions=pos, indices=idx, colors=cols if len(cols) == len(pos) else [],
+                uvs=uvs if len(uvs) * 3 == len(pos) * 2 else [], groups=groups, lit=lit,
+                texture=None if tex is None else tex + tex_off,
+                texture_name=textable[tex][1]["name"] if tex is not None and tex < len(textable) else None)
+
+
+def _xbox_render(s, lvl, geo):
+    """render_geometry's result with the Xbox's own models in place of the stock PS2 ones (see above), or None when
+    Game: Xbox is not picked or the level is not one of both games."""
+    if not s._xbox_side() or getattr(lvl, "manifest", None):
+        return None
+    arc = lvl.archive.upper()
+    if arc in getattr(s, "_mods_only", set()) or arc in getattr(s, "_xbox_levels", set()) and \
+            arc not in {a.upper() for a in s.vanilla.archives()}:
+        return None                                         # already read from the Xbox files
+    r = lvl._load_rsc()
+    xr = _xbox_view_rsc(s, lvl)
+    if r is None or xr is None:
+        return None
+    from .rsc import Rsc
+    try:
+        stock = Rsc(s.vanilla.archive(lvl.archive).read(lvl.rsc_name), lvl.rsc_name)
+    except Exception:                                       # noqa: BLE001
+        stock = None
+    # PS2 chunk -> Xbox chunk: by node name, the PS2 zone files' numbers to the Xbox's own (as the Xbox build maps them,
+    # modconvert.convert_level; the PS2 files' resourceIndexXbox is 0 on most nodes)
+    import sys as _sys
+    from .dataeditor import _LIB
+    if _LIB not in _sys.path:
+        _sys.path.insert(0, _LIB)
+    import modconvert as MC
+    stem = lvl.rsc_name[:-4].lower()
+    texts = []
+    for e in lvl.dave:
+        n = e.name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if n.endswith(".znes") and n.startswith(stem + "_"):
+            try:
+                texts.append(lvl.dave.read(e).decode("latin-1"))
+            except Exception:                               # noqa: BLE001
+                continue
+    x_by_name = {nm: k for k, nm in MC.zone_numbers(getattr(xr, "xbox_zones", []), True).items()}
+    xmap = {p - 1: x_by_name[nm] - 1 for p, nm in MC.zone_numbers(texts, False).items() if nm in x_by_name}
+    swapped = kept = 0
+    for m in geo.get("meshes", []):
+        c = m.get("chunk")
+        x = xmap.get(c)
+        if x is None or not (0 <= x < len(xr.chunks)) or xr.chunks[x].tag != "MOD0":
+            continue
+        # changed by the mod (or new): the PS2 model, as the build converts it
+        if stock is None or c >= len(stock.chunks) or stock.chunks[c].tag != "MOD0" or r.raw(c) != stock.raw(c):
+            kept += 1
+            continue
+        try:
+            e = _mesh_entry(xr, x, m.get("name"), XBOX_TEX)
+        except Exception:                                   # noqa: BLE001
+            e = None
+        if e is None:
+            continue
+        m.update(e)
+        swapped += 1
+    geo["xbox_view"] = dict(models=swapped, changed=kept)
+    return geo
 
 
 def _data_editor_for(studio):

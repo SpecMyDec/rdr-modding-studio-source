@@ -123,16 +123,75 @@ class Xbox:
         if out and os.path.isdir(out):
             shutil.rmtree(out)
             log("  the Studio's files taken out of the recomp's mods folder")
+        aside = self._put_aside_loose(st['exe'], self.stock_names(src, files)) if st['exe'] else []
         saved, cleared = None, 0
         if clear_mods:
             saved, cleared = self.mx.clear_for_reset(save, save_name, include_new)
+            try:                        # the Xbox's own versions of files (Sync edits off) go too
+                from .sideonly import XboxLayer
+                XboxLayer(self.de).clear()
+            except Exception:                                   # noqa: BLE001
+                pass
         for rec in (self._record_path(), self._assets_record()):     # nothing of the mod is built in it now
             try:
                 os.remove(rec)
             except OSError:
                 pass
         log('Done: the Xbox game is as the backup has it (%d file(s) put back).' % copied)
-        return {'saved': saved, 'cleared': cleared, 'copied': copied, 'removed': len(extra)}
+        return {'saved': saved, 'cleared': cleared, 'copied': copied, 'removed': len(extra), 'put_aside': aside}
+
+    @staticmethod
+    def stock_names(src, files):
+        """Every file name of the unedited Xbox game (lower case, no folder): its loose files and the files inside
+        each .dat archive (read from the archive's header only)."""
+        from .dataeditor_lib.ps2build import archive_info
+        out = {os.path.basename(r).lower() for r in files}
+        for rel in files:
+            if not rel.lower().endswith('.dat'):
+                continue
+            try:
+                with open(os.path.join(src, rel), 'rb') as f:
+                    head = f.read(16)
+                    if head[:4] not in (b'DAVE', b'Dave'):
+                        continue
+                    _c, info, names = struct.unpack_from('<3I', head, 4)
+                    f.seek(0)
+                    data = f.read(0x800 + info + names)
+                out.update(n.replace('\\', '/').rsplit('/', 1)[-1].lower() for n in archive_info(data)[0])
+            except (OSError, ValueError, struct.error):
+                continue
+        return out
+
+    def _put_aside_loose(self, exe, stock_names):
+        """Loose files in the recomp's mods folder (outside the Studio's own folder) replace the game file of the
+        same name in every level -- an old hand-made level override stays in game after a reset otherwise
+        (2026-12-06: lvl_tomb.xrsc kept a cube in tomb5). Those whose name is a stock game file are moved to
+        "mods_put_aside\\<date>" beside the mods folder (never deleted); new content (a custom character's own
+        files) has names the game has not and is left. -> [relative paths moved]."""
+        import time
+        log = self.de._log
+        mods = os.path.join(os.path.dirname(exe), 'mods')
+        own = os.path.normcase(os.path.normpath(self.out_dir(exe)))
+        if not os.path.isdir(mods):
+            return []
+        moved, kept = [], []
+        dest = os.path.join(os.path.dirname(exe), 'mods_put_aside', time.strftime('%Y-%m-%d_%H%M%S'))
+        for r, ds, fs in os.walk(mods):
+            ds[:] = [d for d in ds if os.path.normcase(os.path.normpath(os.path.join(r, d))) != own]
+            for f in fs:
+                rel = os.path.relpath(os.path.join(r, f), mods)
+                if f.lower() not in stock_names:
+                    kept.append(rel)
+                    continue
+                out = os.path.join(dest, rel)
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                shutil.move(os.path.join(r, f), out)
+                moved.append(rel)
+                log('  loose mod file %s replaces a game file: moved to %s' % (rel, os.path.dirname(out)))
+        if kept:
+            log("  left in the recomp's mods folder (new files, not stock ones): %s"
+                % ', '.join(kept[:8]) + (' ...' if len(kept) > 8 else ''))
+        return moved
 
     @staticmethod
     def backup_dir(assets):
@@ -465,6 +524,26 @@ class Xbox:
         mods = self.de.mods
         fresh_ps2 = PB.new_archives(mods, src.archives)
         loose, targeted, every, master = PB.mod_files(mods, list(src.archives) + list(fresh_ps2))
+        # each console its own mod while Sync edits is off (sideonly.py, 2026-12-06): the Xbox's own versions on top
+        # of the mods folder (the PS2's mod) -- a PS2 edit not synced keeps the Xbox's file from before
+        from .sideonly import XboxLayer
+        layer = XboxLayer(self.de)
+        layer_keys = set()
+        arch_case = {a.lower(): a for a in list(src.archives) + list(fresh_ps2) + list(targeted)}
+        for _k, e in layer.entries().items():
+            al, inner = e['archive'].lower(), e['name'].replace(chr(92), '/').lower()
+            layer_keys.add((al, inner.rsplit('/', 1)[-1]))
+            arch = arch_case.get(al, e['archive'])
+            items = [(i, pth) for i, pth in targeted.get(arch, []) if i.lower() != inner]
+            if not e.get('gone'):
+                items.append((inner, layer.path(_k)))
+            if items:
+                targeted[arch] = items
+            else:
+                targeted.pop(arch, None)
+        if layer_keys:
+            log('%d file(s) the Xbox keeps its own version of (edited on one console only, Sync edits off)'
+                % len(layer_keys))
         made = self.made()
         out = {}          # archive ('' for files every archive takes by name) -> {inner path: bytes}
         convert = []      # (archive or '', inner, path): PS2 files to convert
@@ -537,6 +616,8 @@ class Xbox:
         # the Studio's other editors write the working disc itself: its files that differ from the stock disc are
         # the mod too (where the mods folder has no file of theirs -- that is the Data Editor's, built onto it)
         disc_rows = self._disc_edits(targeted, master, loose, log)
+        if layer_keys:                  # a PS2-only edit on the working disc: not the Xbox's (its layer decides)
+            disc_rows = [r for r in disc_rows if (r[0].lower(), r[1].rsplit('/', 1)[-1].lower()) not in layer_keys]
         # the streams (voices, music): not rebuilt as an archive -- the Xbox's are 2 GB over stream0..4.dat -- but each
         # written into its slot there (_patch_streams). A stream replaced on the PS2 (the working disc's STREAMS.DAT
         # or the mods folder's streams.dat/) goes to the Xbox too: the format is the same; the Xbox's own (.xstm) wins

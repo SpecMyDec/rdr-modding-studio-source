@@ -60,7 +60,7 @@ const COMPOSITES = {
 const WHERE = {
   editor: 'LEVEL', env: 'LEVEL', textures: 'LEVEL', music: 'LEVEL', loadshow: 'LEVEL',
   cast: 'LOGIC', states: 'LOGIC', campaign: 'LOGIC', rules: 'LOGIC', unlocks: 'LOGIC',
-  behaviour: 'LOGIC', links: 'LOGIC', scripting: 'LOGIC',
+  behaviour: 'LOGIC', links: 'LOGIC', scripting: 'LOGIC', ailogic: 'LOGIC', aiaction: 'LOGIC',
   weapons: 'BALANCE', creatures: 'BALANCE', fields: 'BALANCE', strings: 'TEXT',
   csv: 'TEXT', hudtext: 'TEXT', pck: 'TEXT', rig: 'BALANCE',
   anim: 'ANIMATION', audio: 'MEDIA', movies: 'MEDIA', menus: 'TEXT',
@@ -532,6 +532,8 @@ function extendPalette() {
     ['LOGIC ▸ Missions', 'Campaign and game rules', 'campaign'],
     ['LOGIC ▸ Missions ▸ Game Rules', 'Difficulty, unlocks, cheats', 'rules'],
     ['LOGIC ▸ Behaviour', 'The AI condition vocabulary', 'behaviour'],
+    ['LOGIC ▸ AI Logic', 'Edit and add .stateb AI state machines', 'ailogic'],
+    ['LOGIC ▸ AI Action', 'Edit and add .actb AI action files', 'aiaction'],
     ['LOGIC ▸ Links', 'Doors between levels', 'links'],
     ['LOGIC ▸ Scripting', 'Mission scripts, read-only', 'scripting'],
     ['STATS ▸ Weapons & stats', 'Weapon numbers', 'weapons'],
