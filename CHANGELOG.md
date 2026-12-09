@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.4.9 -- 2026-12-08
+
+- **"Who" spelled out in the AI editors.** Every who box in Action Files (the subject of Target, Face toward, Duel target …) shows who it means beside it, and has a **▾** list of the common ones; conditions list their whos on hover ("Who is who here"). Read from the game's code where it decides who a who is, and from how the shipped files use each one, e.g. `who1(0)` itself, `who2(3,1)` its target, `who1(11)` the player, `who1(9)` whoever hurt it last, `who1(10)` its duel opponent, `who1(12)` its partner, `who1(5)` its leader, `who1(4,"Name")` the character named Name, `who0(17)` where it is heading, `who0(18)` what it is facing, `who0(25/26/36,…)` a local value / a global value / a timer, `who12(n)` controller button n, and the `who2(category, …)` searches (an enemy, its own group, a dead body, a horse …). Ones nobody has worked out yet say so. The Bricks view shows them too.
+- **The drop-down lists show every name**, loading more as you scroll (they used to stop at the first 400, around "avoid_test"). Opening a list with ▾ jumps to the name the box holds.
+
+- **Logic > Scripting removed** (the read-only mission script browser; the AI Logic and AI Action tabs edit those files now).
+- **Missions > Game Rules: research notes removed**: "What this screen found", "Can this tool just unlock Hard for you? No.", the two dead "???" column boxes, "Bounty Hunter is a mode flag, not a fifth difficulty" and the unused unlock conditions box. The editing tables are unchanged.
+
+- **Drop-down lists for actions and commands in the AI editors**, while you can still type. Each box has a **▾** button; the list also opens as you type and narrows to what you've typed (arrow keys and Enter pick).
+  - **Run lines** (State Files) list every action the file can reach: action files (`.actb`), weighted tables (`.acttbl`) and choice tables (`.csv`), from its own archive and SWAT.DAT, each marked with its kind.
+  - **Commands** (Action Files) show by name with the number beside it, e.g. "Kick (1122)" or "Go to (1170)", instead of a bare number. The list has every command, named ones first, most used first. Type a name or a number.
+  - **Go to action** commands list the named actions in the same file.
+  - **Action Tables** cells and `.csv` choice names list every action too.
+  - A typed value is applied when you pick, press Enter or leave the box, so typing a number no longer redraws the editor after the first digit.
+
+- **Logic Bricks: the AI files as a node graph**, like a blueprint. A **Bricks** button beside **Text view** in all four AI editors switches between it and the list editor; it stays on as you open other files and editors. Drag bricks by their title, drag the background to pan, use the wheel to zoom; **Fit** and **Auto layout** in the corner. Brick positions are remembered per file.
+  - **State Files:** a brick per state, with its setup and its Run lines (click one to open the action). Each Go to line is a wire to the state it goes to. **Drag from the ● at a brick's foot onto another brick to add a Go to**; click a wire to change its condition or priority, or delete it; double-click a brick to edit the whole state in a side panel. A state of another file shows as a grey brick.
+  - **Action Files:** the actions top to bottom in the order the game runs them, each command by name; Go to action commands are wires to the action they jump to. Double-click to edit an action in the side panel.
+  - **Action Tables:** the table wired to every action it can pick, with its chance. Click to open an action.
+  - **Logic Tables:** the whole machine: each slot wired to its state file's first state, every state of every file on one board in a column per file, Go to wires across files. Double-click a state to open its file in State Files.
+- Logic Tables: the note about Showdown bots now says they get their table from `postermultiview.swui` (defaultbot, or bigbot for the big characters).
+
+- **Action Tables: choice tables (`.csv`)** are listed next to the `.acttbl` files. The game looks a name up as `<name>.csv` first, then `.acttbl`, then `.actb`. A choice table is 16 rows (one per difficulty level) of 32 names, and the game picks one of the 32 at random, each the same chance. The editor shows each level's names with how many of the 32 cells they fill and their chance, and says when a level doesn't add up to 32. All 100 on the disc save back byte-for-byte unchanged; lines after the 16th, which the game never reads, are kept. Other `.csv` files (sound lists, fire and accuracy tables) are not listed. **New action table…** accepts a name ending `.csv`.
+- **Action Tables rows are the difficulty level**, now confirmed from the game's code: row 0-15 is the difficulty level, **Showdown always uses level 7** and **Bounty Hunter mode level 5**. The rows are labelled "level 0" to "level 15", with those two marked.
+- **AI Action: named commands.** 91 of the 296 commands now show a name beside the opcode, in its tooltip (with how it was worked out: traced in the game's code, or seen in how the shipped files use it) and in the opcode list. Among them:
+  - the duel set: 1518 Duel timing table, 1519 Start duel, **1564 Pause duel**, **1565 Resume duel**, 1538 Duel value, 1539 Duel damage table, 1540 Duel target. Start duel does nothing in Showdown (no duel is set up there).
+  - 1019 Target, 1018 Face toward, 1015 Go to action, 1003 Fire table, 1170 Go to, 1172 Go to cover, 1080 Hide in cover, 1004-1007 Move (speed, direction), 1032 Position, 1326 Teleport, 1407 Change health, 1122 Kick, 1245 Throw, 1556 Jump;
+  - text and camera: 1050 Text line, 1555 HUD text box, 1560 HUD command, 1375 Tutorial prompt, 1442 Screen effect, 1311 Camera shot, 1315 Camera setting, 1381 Camera on, 1061 Play puppet show, 1343 Speak, 1206 Face animation, 1523/1524 Effect;
+  - values: 1386 Set global value, 1387 Set local value, 1508 Timer;
+  - 56 commands that set the AI's action type to a fixed number show as "Action type N" (what each type does is not known yet).
+- **Changing a hat or face no longer leaves the old one's texture behind.** Each hat tried on a character (**⇄ copy**) left the previous hat's texture in the file, unused but still loaded into the PS2's video memory. The textures that only the replaced part used are now taken out (only ones the copy tool added; the character's own named textures are always kept), and the message says how much was freed. Changing a hat a second time cleans up after the first.
+
 ## 2.4.8 -- 2026-12-07
 
 - **Logic > Links is now called Sub Area Links.**

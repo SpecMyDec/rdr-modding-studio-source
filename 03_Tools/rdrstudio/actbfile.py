@@ -359,6 +359,88 @@ SPECIAL_HELP = {
     1068: 'a count, then that many numbers',
 }
 
+# Names for the opcodes whose job is known (the disc names none of them). "traced" = read from the game's code
+# (handler in dispatcher 0x2D81C0 -> the AI command it queues -> where that command is used); "seen" = from how the
+# shipped files use it (argument values, the action and file names it appears in: research_stateb/opevidence.txt).
+# Handler table: research_stateb/opsum.json. Duel manager *0x4F7E48 (+0x81 paused; its update 0x266488 skips then).
+# 2026-12-08 CORRECTION: 1520/1521 are NOT the duel pause/resume (they queue AI command 1, "action type", values
+# 58/59); the duel pause/resume opcodes are 1564/1565 (commands 0x99/0x9A).
+OP_NAMES = {
+    1518: ('Duel timing table', "traced: looks the name up in the level's .duel tables (command 0x87); stock \"enemyA\""),
+    1519: ('Start duel', 'traced: starts the duel (command 0x89 -> 0x266350); needs two characters already in the '
+                         'duel, so it does nothing in Showdown'),
+    1564: ('Pause duel', 'traced: pauses the duel (command 0x99 -> duel manager +0x81 = 1): its timers stop and '
+                         'everyone in it freezes; seen in the duel camera / fire-out actions'),
+    1565: ('Resume duel', 'traced: resumes a paused duel (command 0x9A -> +0x81 = 0); seen in the duel lose-health '
+                          'and fire-out actions'),
+    1520: ('Action type 58', 'traced: sets the AI action type (command 1) to 58; only stock use: bucking_horse.actb'),
+    1521: ('Action type 59', 'traced: sets the AI action type (command 1) to 59; stock: the coffin gun gatling and '
+                             'Mr. Black special moves'),
+    1538: ('Duel value', 'traced: a number for the duel (command 0x96); its meaning is not known yet'),
+    1539: ('Duel damage table', "traced: the duel's damage table by name (command 0x97); stock \"dmg1\""),
+    1540: ('Duel target', 'traced: who the character duels (command 0x98)'),
+    1560: ('HUD command', 'traced: the number picks a HUD command (shown beside it)'),
+    1015: ('Go to action', 'traced: command 9; seen: jumps to the action of this name in the same file (Done_Talk, '
+                           'StartBlock ...)'),
+    1019: ('Target', 'traced: command 3 (who); seen: who the character aims at / attacks -- the duel setup and the '
+                     'kill actions give it alone; most actions give who2(3,1), the character\'s target'),
+    1018: ('Face toward', 'traced: command 4 (who); seen: who the character faces or moves relative to -- the cover '
+                          'and walk actions give it alone; when it differs from Target it is often who1(0), itself'),
+    1003: ('Fire table', 'traced: command 7 (a table by name); seen: FireTbl_med, FireTbl_sneak_hard, SeeNothing ...'),
+    1050: ('Text line', 'seen: a text line by name and how long it shows (CLEAR, BLANK, Who_The_Hell_Are_You ...)'),
+    1555: ('HUD text box', 'traced: commands 166/167; seen: a number and a message name (PreDuel_Prompt, BLANK = hide); '
+                           'the showhudtextbox_* actions'),
+    1442: ('Screen effect', 'seen: a screen effect or prompt by name and a number (JetBlack, PressButtonToAdvance, '
+                            'PressButtonToSkip, jcEffect)'),
+    1311: ('Camera shot', 'seen: the cutscene / death camera actions; a kind (0-9) then who or a named shot '
+                          '(lvl_bomb_shot_BombFlight)'),
+    1315: ('Camera setting', 'seen: the cutscene / death camera actions, always beside Camera shot'),
+    1381: ('Camera on', 'seen: who the camera looks at, in the cutscene and boss-death camera actions'),
+    1387: ('Set local value', 'seen: a value name (as a number) set to a value; the setlocal_* actions'),
+    1386: ('Set global value', 'seen: a value name (as a number) set to a value; the setglobal_* actions'),
+    1508: ('Timer', 'traced: commands 126/127; seen: a timer name (as a number) and seconds; the maketimer_* / '
+                    'resettimer_* actions'),
+    1061: ('Play puppet show', 'traced: commands 131/23/22; seen: the playpuppetshow_* actions (scripted scenes)'),
+    1343: ('Speak', 'traced: commands 40/41; seen: two numbers picking a spoken line; the startstream_* / '
+                    'saysomething_* actions'),
+    1326: ('Teleport', 'traced: action type 35; seen: the Teleport_* and skipteleport actions'),
+    1032: ('Position', 'traced: command 20; seen: a point (x, y, z) -- spawn and teleport marks, appear actions'),
+    1170: ('Go to', 'traced: action type 19, speed (command 5); seen: the goto_* / find_* actions (GetThere, Hunt, Lurk)'),
+    1172: ('Go to cover', 'traced: action type 23, speed (command 5); seen: the cover actions (CoverNearMeBlock, '
+                          'NamedCoverBlock, FallBackToCoverBlock)'),
+    1080: ('Hide in cover', 'traced: action type 14, speed (command 5); seen: the sneak / peek cover actions '
+                            '(Peek_A_Boo, SneakNShoot, Keep_Hiding)'),
+    1007: ('Move', 'seen: a speed (0-1) and a direction in degrees (0, 90, 180, 270); Go_Left, Go_Right, Git_Away'),
+    1005: ('Move', 'seen: a speed (0-1) and a direction in degrees; Run_To_Left, Go_Left, stay_away'),
+    1004: ('Move', 'seen: a speed (0-1) and a direction in degrees; search / roll / idle actions'),
+    1006: ('Move', 'seen: a speed (0-1) and a direction in degrees; patrol / side-step actions'),
+    1245: ('Throw', 'seen: the throw_* actions (ThrowHostage, throw at enemy / player)'),
+    1122: ('Kick', 'traced: action type 17; seen: Trying_To_Kick, TipTable, the kick actions'),
+    1407: ('Change health', 'traced: commands 74/76; seen: who and an amount (a number stored as a float: '
+                            '1128792064 = 200.0); the givehealth / losehealth actions'),
+    1375: ('Tutorial prompt', 'seen: a number picking a controller prompt (PLAYERSHOOT1, PLAYERSNEAK); the tutorial '
+                              'and showhudtextbox_* actions'),
+    1556: ('Jump', 'seen: the jump-pattern actions (JumpFromHere)'),
+    1206: ('Face animation', 'traced: command 26; seen: plays a face animation by name'),
+    1523: ('Effect', 'seen: the name is a particle effect (.fxcr)'),
+    1524: ('Effect', 'seen: the name is a particle effect (.fxcr)'),
+}
+
+# opcodes that set the AI action type (command 1) to a fixed number (traced from each handler, 2026-12-08); one with
+# no better name is shown as "Action type N"
+ACTION_TYPE_OPS = {1011: 7, 1012: 8, 1013: 9, 1014: 10, 1035: 69, 1080: 14, 1121: 16, 1122: 17, 1130: 15, 1140: 18, 1152: 20, 1153: 21, 1170: 19, 1172: 23, 1173: 22, 1174: 55, 1175: 63, 1176: 67, 1239: 70, 1290: 29, 1296: 27, 1298: 28, 1305: 68, 1306: 30, 1308: 31, 1309: 60, 1310: 32, 1317: 33, 1326: 35, 1331: 37, 1414: 39, 1416: 40, 1438: 41, 1452: 44, 1456: 42, 1477: 43, 1483: 45, 1484: 46, 1486: 47, 1490: 48, 1494: 49, 1495: 50, 1496: 51, 1497: 52, 1499: 53, 1516: 56, 1517: 57, 1520: 58, 1521: 59, 1528: 61, 1529: 62, 1546: 64, 1547: 65, 1552: 66, 1569: 71, 1571: 72}
+
+
+def op_name(op):
+    """(name, about) of an opcode, or (None, None)."""
+    if op in OP_NAMES:
+        return OP_NAMES[op]
+    if op in ACTION_TYPE_OPS:
+        return ('Action type %d' % ACTION_TYPE_OPS[op],
+                'traced: sets the AI action type (command 1) to %d; what that action type does is not known yet'
+                % ACTION_TYPE_OPS[op])
+    return (None, None)
+
 
 def _arg(r, kind):
     if kind == 'int':

@@ -1144,10 +1144,6 @@ try {
       <button data-tab="links" data-ws="LOGIC"
               title="The doors that join one level to another">Sub Area Links</button>
       <!-- @end:links_edit -->
-      <!-- @feature:scripting_browser -->
-      <button data-tab="scripting" data-ws="LOGIC" class="ro"
-              title="Mission scripts. Browse only in this panel — the action opcodes 1001-1571 have no names anywhere on the disc, so there is nothing yet to edit them against.">Scripting</button>
-      <!-- @end:scripting_browser -->
     </span>
     <span class="ws" data-ws="BALANCE">
       <span class="wslabel">Stats</span>
@@ -2519,6 +2515,7 @@ try {
           <b id="ailTitle">Pick a state file</b>
           <span id="ailDirty" class="muted" style="font-size:11px"></span>
           <span style="flex:1"></span>
+          <button id="ailBricks" title="Logic Bricks: the file as a node graph (like a blueprint) -- states / actions as bricks, Go to lines as wires">Bricks</button>
           <button id="ailView" title="Show the whole file as text (read only)">Text view</button>
           <button id="ailAddState" data-write="1" title="Add a state to this file">+ State</button>
           <button id="ailCheck" title="Check the file without saving: every condition read, every line the game can load">Check</button>
@@ -2544,6 +2541,7 @@ try {
           <b id="aitbTitle">Pick a logic table</b>
           <span id="aitbDirty" class="muted" style="font-size:11px"></span>
           <span style="flex:1"></span>
+          <button id="aitbBricks" title="Logic Bricks: the file as a node graph (like a blueprint) -- states / actions as bricks, Go to lines as wires">Bricks</button>
           <button id="aitbView" title="Show the whole file as text (read only)">Text view</button>
           <button id="aitbAddState" data-write="1" title="Add a state slot to this table">+ Slot</button>
           <button id="aitbCheck" title="Check the file without saving: every condition read, every line the game can load">Check</button>
@@ -2570,6 +2568,7 @@ try {
           <b id="aiaTitle">Pick an action file</b>
           <span id="aiaDirty" class="muted" style="font-size:11px"></span>
           <span style="flex:1"></span>
+          <button id="aiaBricks" title="Logic Bricks: the file as a node graph (like a blueprint) -- states / actions as bricks, Go to lines as wires">Bricks</button>
           <button id="aiaView" title="Show the whole file as text (read only)">Text view</button>
           <button id="aiaAddState" data-write="1" title="Add an action to this file">+ Action</button>
           <button id="aiaCheck" title="Check the file without saving: every condition read, every line the game can load">Check</button>
@@ -2595,6 +2594,7 @@ try {
           <b id="aiatTitle">Pick an action table</b>
           <span id="aiatDirty" class="muted" style="font-size:11px"></span>
           <span style="flex:1"></span>
+          <button id="aiatBricks" title="Logic Bricks: the file as a node graph (like a blueprint) -- states / actions as bricks, Go to lines as wires">Bricks</button>
           <button id="aiatView" title="Show the whole file as text (read only)">Text view</button>
           <button id="aiatAddState" data-write="1" title="Add a choice (a column) to this table">+ Choice</button>
           <button id="aiatCheck" title="Check the file without saving: every condition read, every line the game can load">Check</button>
@@ -2608,21 +2608,6 @@ try {
 
     <!-- LOGIC > Scripting: ships READ-ONLY at rung inferred. The action
          opcodes 1001-1571 have no names anywhere on the disc. -->
-    <!-- @feature:scripting_browser -->
-    <section class="tab" id="tab-scripting">
-      <div class="panel" style="width:280px">
-        <h2>Archive</h2>
-        <div class="pad" style="padding-bottom:6px">
-          <select id="scrArc" style="width:100%"></select>
-          <input id="scrFilter" placeholder="filter scripts..." style="width:100%;margin-top:6px">
-        </div>
-        <div class="scroll" id="scrList" style="flex:1;min-height:0"></div>
-      </div>
-      <div style="flex:1;display:flex;flex-direction:column;min-width:0">
-        <div class="scroll" id="scrBody" style="flex:1;padding:14px 18px"></div>
-      </div>
-    </section>
-    <!-- @end:scripting_browser -->
 
     <!-- PROJECT > Versions. A mod and a checkpoint are the same file format
          wearing two coats; there is one thing now, and it is a Version. -->

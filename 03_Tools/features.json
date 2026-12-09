@@ -81,14 +81,6 @@
       "why": "17-35 bytes of headroom measured; a destination change can overflow. TOMB's six doors all report 35."
     },
     {
-      "id": "scripting_browser",
-      "label": "Browse mission scripting",
-      "workspace": "LOGIC",
-      "rung": "inferred",
-      "build": "internal",
-      "why": "the action opcode NAMES are not on the disc (proven), so this browses numbers -- not useful to a stranger yet"
-    },
-    {
       "id": "versions",
       "label": "Named versions of the working disc",
       "workspace": "PROJECT",

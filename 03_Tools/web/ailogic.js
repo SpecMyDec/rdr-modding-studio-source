@@ -8,10 +8,69 @@
 // Both games use the same files: an edit goes where every edit goes for the game picked (Game: PS2 / Xbox).
 
 import { onPanel } from './transfer.js';
+import { renderBricks } from './aibricks.js';
 
 let A = null;
 let META = null;
 let EDITORS = {};
+let bricksMode = false;   // Logic Bricks view: one switch for all four AI editors, kept while files change
+
+// ------------------------------------------------------------------ who is "who" (2026-12-08)
+// who<kind>(...) names a character or thing; the game resolves it at 0x2EC118 (kind switch 0x525AA0). From that code
+// ("traced") and from how the shipped files use each one ("seen"):
+const WHO1 = {
+  0: ['itself', 'traced: always there -- the character running the file'],
+  9: ['whoever hurt it last', 'traced: a character it stores when hit; seen: the dying states\' "MPNoInjurerExists"'],
+  10: ['its duel opponent', 'traced: read through its duel entry'],
+  11: ['the player', 'traced: the player character (a global)'],
+  12: ['its partner (the player\'s partner; for the partner, the player)', 'traced: the player / partner pair'],
+  5: ['its leader / commander', 'traced: a character named in its own setup; seen: helpcommander, takeprisoner'],
+};
+const WHO2_CAT = {
+  0: 'a living character', 1: 'a character of type 0', 2: 'a character of type 0', 3: 'an enemy (someone it counts as an enemy)',
+  4: 'someone neither side counts as an enemy', 5: 'someone who counts it as an enemy', 6: 'someone of its own group',
+  7: 'someone of its own type', 8: 'a riderless horse', 9: 'a dead body', 10: 'a horse',
+};
+const WHO0 = {
+  17: ['where it is heading (its move goal)', 'seen: the walk / go-to actions test its distance and angle'],
+  18: ['what it is facing (the Face toward who)', 'seen: actions turn with Face toward, then test its angle'],
+  25: ['a local value (by name)', 'seen: .value, set by Set local value'],
+  26: ['a global value (by name)', 'seen: .value, set by Set global value'],
+  36: ['a timer (by name)', 'seen: .value / .exists, set by Timer'],
+  19: ['a group of characters (by name)', 'seen: .numalive / .numkilled'],
+  28: ['a sound stream', 'seen: .isplaying / .isactive'],
+  37: ['a named breakable thing', 'seen: .crackstate / .healthpercent'],
+};
+
+export function whoInfo(text) {
+  // -> [short meaning, how it is known] for a who(...) as text, or null
+  const t = String(text || '').trim();
+  let m = t.match(/^who1\((\d+)(?:\s*,\s*"(.*)")?\)$/);
+  if (m) {
+    const s = parseInt(m[1], 10);
+    if (s === 4) return [`the character named ${(m[2] || '').replace(/\\"/g, '').replace(/"/g, '') || '…'}`, 'traced: looked up by name'];
+    return WHO1[s] || null;
+  }
+  m = t.match(/^who2\((\d+)\s*,\s*(\d+)\)$/);
+  if (m) {
+    const c = parseInt(m[1], 10), n = parseInt(m[2], 10);
+    if (c === 3 && n === 1) return ['its target (the enemy it is after)', 'traced: kind 2 category 3 = an enemy; the game\'s own files use it as the character\'s target'];
+    const cat = WHO2_CAT[c];
+    return cat ? [cat + (n === 1 ? '' : ` (pick ${n})`), 'traced: kind 2 = the characters of a category; the second number\'s meaning is not known yet'] : null;
+  }
+  m = t.match(/^who0\((\d+)/);
+  if (m) return WHO0[parseInt(m[1], 10)] || null;
+  m = t.match(/^who12\((\d+)\)$/);
+  if (m) return [`controller button ${m[1]}`, 'seen: .pressed'];
+  m = t.match(/^who8\(/);
+  if (m) return ['a named spot', 'seen: .dist'];
+  m = t.match(/^who10\(1\s*,\s*1\)$/);
+  if (m) return ['its group', 'seen: .numalive / .numkilled'];
+  return null;
+}
+
+const WHO_COMMON = ['who1(0)', 'who2(3,1)', 'who1(11)', 'who0(17)', 'who0(18)', 'who2(6,1)', 'who1(9)', 'who1(10)', 'who1(12)',
+  'who1(5)', 'who2(0,1)', 'who2(9,1)', 'who2(5,1)', 'who2(10,1)', 'who2(8,1)', 'who10(1,1)', 'who1(4,"\\"Name\\"")'];
 
 function createEditor(PFX, KIND) {
 const kind = () => KIND;
@@ -59,7 +118,7 @@ async function loadArchives() {
   const r = await get('ai_logic_archives');
   const keep = sel.dataset.last;
   for (const row of r.rows || []) {
-    const n = row[kind()] || 0;
+    const n = (row[kind()] || 0) + (kind() === 'acttbl' ? (row.csv || 0) : 0);   // Action Tables: .acttbl + .csv
     if (!n) continue;
     const o = el('option', null, `${row.archive}  (${n})`);
     o.value = row.archive;
@@ -105,10 +164,11 @@ async function openFile(archive, name) {
     return;
   }
   cur = { archive, name, kind: r.kind || 'stateb', doc: r.doc, saved: JSON.stringify(r.doc), actions: r.actions || [],
-          used_by: r.used_by || [], used_by_states: r.used_by_states || [], text: r.text, textView: false,
+          action_files: r.action_files || [],
+          used_by: r.used_by || [], used_by_states: r.used_by_states || [], text: r.text, textView: false, bricks: bricksMode, bricksPanel: null,
           warnings: r.warnings || [], used_by_enemies: r.used_by_enemies || [], states: r.states || [],
           slots: r.slots || [] };
-  $('#' + PFX + 'AddState').textContent = { acttbl: '+ Choice', actb: '+ Action', tbl: '+ Slot' }[cur.kind] || '+ State';
+  $('#' + PFX + 'AddState').textContent = { acttbl: '+ Choice', csv: '+ Name', actb: '+ Action', tbl: '+ Slot' }[cur.kind] || '+ State';
   renderInfo();
   render();
   markDirty();
@@ -121,7 +181,7 @@ function renderInfo() {
   if (cur.kind === 'tbl') {
     const en = (cur.used_by_enemies || []).length
       ? 'Given to enemies in ' + cur.used_by_enemies.slice(0, 10).join(', ') + (cur.used_by_enemies.length > 10 ? ' …' : '')
-      : 'No enemy list (.enm) in this archive uses it (Showdown bots get theirs from multichar.swui; another archive may).';
+      : 'No enemy list (.enm) in this archive uses it (Showdown bots get theirs from postermultiview.swui: defaultbot, or bigbot for the big characters; another archive may).';
     info.append(el('span', null, `${cur.archive} · behaviour table · ${en}`));
     if ((cur.warnings || []).length) {
       const w = el('div', null, '\u26A0 ' + cur.warnings.join('  ·  '));
@@ -135,6 +195,18 @@ function renderInfo() {
       ? 'Run by ' + cur.used_by_states.slice(0, 12).join(', ') + (cur.used_by_states.length > 12 ? ' …' : '')
       : 'No state file in this archive runs it by name (one in another archive may).';
     info.append(el('span', null, `${cur.archive} · weighted action table, ${cur.doc.weights.length} choices · ${st}`));
+    if ((cur.warnings || []).length) {
+      const w = el('div', null, '\u26A0 ' + cur.warnings.join('  ·  '));
+      w.style.cssText = 'color:#f2c335;margin-top:3px';
+      info.append(w);
+    }
+    return;
+  }
+  if (cur.kind === 'csv') {
+    const st = cur.used_by_states.length
+      ? 'Run by ' + cur.used_by_states.slice(0, 12).join(', ') + (cur.used_by_states.length > 12 ? ' …' : '')
+      : 'No state file in this archive runs it by name (one in another archive may).';
+    info.append(el('span', null, `${cur.archive} · choice table (.csv, 32 equal picks per level) · ${st}`));
     if ((cur.warnings || []).length) {
       const w = el('div', null, '\u26A0 ' + cur.warnings.join('  ·  '));
       w.style.cssText = 'color:#f2c335;margin-top:3px';
@@ -159,7 +231,11 @@ function datalist(id, values) {
   let dl = document.getElementById(id);
   if (!dl) { dl = el('datalist'); dl.id = id; document.body.append(dl); }
   dl.innerHTML = '';
-  for (const v of values) { const o = el('option'); o.value = v; dl.append(o); }
+  for (const v of values) {
+    const o = el('option');
+    if (Array.isArray(v)) { o.value = v[0]; if (v[1]) o.label = v[1]; } else o.value = v;
+    dl.append(o);
+  }
   return id;
 }
 
@@ -170,6 +246,139 @@ function input(value, width, onchange, title) {
   if (title) i.title = title;
   i.oninput = () => { onchange(i.value); markDirty(); };
   return i;
+}
+
+// A text box with a ▾ list (2026-12-08): type freely, or open the list (▾, or start typing) to pick; the list filters
+// by what is typed. items(): [{v (what goes in the box), label, hint}]. onCommit(text) when a value is picked, Enter
+// is pressed or the box is left -- not on every key, so typing a whole number does not redraw the editor midway.
+function combo(value, items, width, onCommit, title) {
+  const wrap = el('span');
+  wrap.style.cssText = 'display:inline-flex;align-items:stretch';
+  const i = el('input');
+  i.value = value == null ? '' : value;
+  i.style.cssText = `width:${width};font:var(--t-mono);font-size:12px;border-top-right-radius:0;border-bottom-right-radius:0`;
+  if (title) i.title = title;
+  const btn = el('button', 'ghost', '▾');
+  btn.type = 'button';
+  btn.tabIndex = -1;
+  btn.title = 'Pick from the list';
+  btn.style.cssText = 'padding:0 6px;font-size:11px;border-top-left-radius:0;border-bottom-left-radius:0;margin-left:-1px';
+  wrap.append(i, btn);
+  let pop = null, shown = [], hi = -1, last = i.value;
+  const commit = () => { if (i.value !== last) { last = i.value; onCommit(i.value); } };
+  const outside = (e) => { if (pop && !pop.contains(e.target) && e.target !== i && e.target !== btn) close(); };
+  function close() { if (pop) { pop.remove(); pop = null; document.removeEventListener('mousedown', outside, true); } }
+  const pick = (k) => { const it = shown[k]; if (!it) return; i.value = it.v; close(); commit(); };
+  // every match is in the list: rows are added 300 at a time as the list is scrolled (or the keys move down), so a
+  // list of 9,000 names still opens at once (2026-12-08: it used to stop at the first 400)
+  let drawn = 0;
+  const more = (upto) => {
+    const end = Math.min(shown.length, Math.max(drawn + 300, upto || 0));
+    for (let k = drawn; k < end; k++) {
+      const it = shown[k];
+      const r = el('div');
+      r.style.cssText = 'padding:3px 8px;cursor:pointer;display:flex;gap:8px;white-space:nowrap' + (k === hi ? ';background:#3a4252' : '');
+      r.append(el('span', null, it.label));
+      if (it.hint) { const h = el('span', 'muted', it.hint); h.style.cssText = 'margin-left:auto;font-size:10.5px'; r.append(h); }
+      r.onmouseenter = () => { r.style.background = '#3a4252'; };
+      r.onmouseleave = () => { if (k !== hi) r.style.background = ''; };
+      r.onmousedown = (e) => { e.preventDefault(); pick(k); };
+      pop.append(r);
+    }
+    drawn = end;
+  };
+  const paint = (filter) => {
+    const q = (filter || '').toLowerCase().replace(/"/g, '');
+    const all = items();
+    shown = q ? all.filter((it) => (it.label + ' ' + it.v + ' ' + (it.hint || '')).toLowerCase().replace(/"/g, '').includes(q)) : all;
+    pop.innerHTML = '';
+    const head = el('div', 'muted', `${shown.length.toLocaleString()} of ${all.length.toLocaleString()}` + (q ? ` matching "${q}"` : ''));
+    head.style.cssText = 'font-size:10.5px;padding:3px 8px;border-bottom:1px solid var(--line);position:sticky;top:0;background:#23262e';
+    pop.append(head);
+    drawn = 0;
+    more(hi + 1);
+  };
+  const open = (filter) => {
+    if (!pop) {
+      pop = el('div');
+      const rc = i.getBoundingClientRect();
+      const below = window.innerHeight - rc.bottom > 260;
+      pop.style.cssText = `position:fixed;left:${rc.left}px;${below ? 'top:' + (rc.bottom + 2) : 'bottom:' + (window.innerHeight - rc.top + 2)}px;`
+        + `min-width:${Math.max(rc.width + 24, 260)}px;max-width:520px;max-height:300px;overflow:auto;z-index:9999;background:#23262e;`
+        + 'border:1px solid #4a505c;border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.55);font-size:12px';
+      document.body.append(pop);
+      document.addEventListener('mousedown', outside, true);
+      pop.addEventListener('scroll', () => {
+        if (drawn < shown.length && pop.scrollTop + pop.clientHeight > pop.scrollHeight - 200) more();
+      });
+    }
+    hi = -1;
+    paint(filter);
+  };
+  const highlight = (k) => {
+    const old = pop.children[hi + 1];
+    if (old) old.style.background = '';
+    hi = k;
+    if (hi >= drawn) more(hi + 1);
+    const row = pop.children[hi + 1];
+    if (row) { row.style.background = '#3a4252'; row.scrollIntoView({ block: 'nearest' }); }
+  };
+  btn.onmousedown = (e) => e.preventDefault();
+  btn.onclick = () => {
+    if (pop) { close(); return; }
+    i.focus();
+    open('');
+    // the whole list, at the value the box holds now
+    const at = shown.findIndex((it) => it.v === i.value);
+    if (at >= 0) { highlight(at); const row = pop.children[at + 1]; if (row) row.scrollIntoView({ block: 'center' }); }
+  };
+  i.oninput = () => { $('#' + PFX + 'Dirty').textContent = '● not saved'; open(i.value); };
+  i.onkeydown = (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!pop) open('');
+      highlight(Math.max(0, Math.min(shown.length - 1, hi + (e.key === 'ArrowDown' ? 1 : -1))));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (pop && hi >= 0) pick(hi); else { close(); commit(); }
+    } else if (e.key === 'Escape') {
+      close();
+    }
+  };
+  i.onblur = () => { setTimeout(() => { close(); commit(); }, 150); };
+  return wrap;
+}
+
+const KIND_HINT = { actb: 'action file', acttbl: 'weighted table', csv: 'choice table' };
+
+function actionItems(quoted) {
+  // every action a name can reach (the game's order: .csv, .acttbl, .actb), for Run lines and table cells
+  const list = cur.action_files && cur.action_files.length ? cur.action_files : (cur.actions || []).map((n) => [n, 'actb']);
+  return list.map(([n, k]) => ({ v: quoted ? `"${n}"` : n, label: n, hint: KIND_HINT[k] || k }));
+}
+
+function opLabel(op) {
+  const o = opInfo(op);
+  return o && o.name ? `${o.name} (${op})` : String(op);
+}
+
+let OP_ITEMS = null;
+function opItems() {
+  // every command: named ones by name (opcode beside), then the rest by number; most used first within each
+  if (!OP_ITEMS) {
+    const ops = (META.ops || []).slice().sort((a, b) => (!!b.name - !!a.name) || ((b.uses || 0) - (a.uses || 0)));
+    OP_ITEMS = ops.map((o) => ({ v: opLabel(o.op), label: o.name ? `${o.name}` : `${o.op}`,
+      hint: (o.name ? `${o.op} · ` : 'not named yet · ') + `${(o.uses || 0).toLocaleString()} uses` }));
+  }
+  return OP_ITEMS;
+}
+
+function parseOp(text) {
+  const t = String(text || '').trim();
+  const m = t.match(/\((\d+)\)\s*$/) || t.match(/^(\d+)$/);
+  if (m) return parseInt(m[1], 10);
+  const byName = (META.ops || []).filter((o) => o.name && o.name.toLowerCase() === t.toLowerCase());
+  return byName.length ? byName[0].op : 0;
 }
 
 function num(value, onchange, title) {
@@ -197,6 +406,8 @@ function render() {
   const body = $('#' + PFX + 'Body');
   body.innerHTML = '';
   if (!cur) return;
+  cur.bricks = bricksMode;
+  if (cur.bricks && !cur.textView) return renderBricks(body, bricksApi());
   if (cur.textView) {
     const pre = el('pre', null, cur.text || '');
     pre.style.cssText = 'font-size:12px;line-height:1.5;white-space:pre;overflow:auto';
@@ -205,6 +416,7 @@ function render() {
   }
   if (cur.kind === 'actb') return renderActb(body);
   if (cur.kind === 'acttbl') return renderActtbl(body);
+  if (cur.kind === 'csv') return renderCsv(body);
   if (cur.kind === 'tbl') return renderTbl(body);
   const stateNames = cur.doc.states.map((s) => s.name);
   datalist('ailStates', stateNames.concat(stateNames.map((n) => `"${n}"`)));
@@ -213,6 +425,28 @@ function render() {
   const help = el('pre', 'muted', COND_HELP);
   help.style.cssText = 'font-size:11px;margin-top:14px;white-space:pre-wrap';
   body.append(help);
+}
+
+function bricksApi() {
+  // what the Logic Bricks view (aibricks.js) needs from this editor
+  const api = {
+    cur, get,
+    changed: () => { render(); markDirty(); },
+    openAction: (ref) => openAction(ref),
+    openStateFile: async (arc, name) => { if (A.showTab) A.showTab('ailogic'); await EDITORS.logic.show(arc, name); },
+    opName: (op) => { const o = opInfo(op); return o && o.name; },
+    whoInfo,
+    stateCard: (si) => (cur.doc.states && cur.doc.states[si] ? renderState(cur.doc.states[si], si) : null),
+    actionCard: (ai) => (cur.doc.actions && cur.doc.actions[ai] ? renderAction(cur.doc.actions[ai], ai) : null),
+  };
+  Object.defineProperty(api, 'panel', { get: () => cur.bricksPanel, set: (v) => { cur.bricksPanel = v; } });
+  if (cur.kind === 'stateb') {
+    const names = cur.doc.states.map((x) => x.name);
+    datalist('ailStates', names.concat(names.map((n) => `"${n}"`)));
+    datalist('ailActions', cur.actions.map((a) => `"${a}"`));
+  }
+  if (cur.kind === 'actb' && META) datalist('ailOps', (META.ops || []).map((o) => [String(o.op), o.name || '']));
+  return api;
 }
 
 function renderState(st, si) {
@@ -256,8 +490,23 @@ function lineFrame(st, ii, label, color) {
   return [row, tail];
 }
 
+function whoItems() {
+  return WHO_COMMON.map((w) => { const wi = whoInfo(w); return { v: w, label: w, hint: wi ? wi[0] : '' }; });
+}
+
+function whoTitle(text) {
+  // the whos in a condition, spelled out (for its tooltip)
+  const seen = [];
+  for (const m of String(text || '').matchAll(/who\d+\((?:[^()"]|"[^"]*")*\)/g)) {
+    if (seen.includes(m[0])) continue;
+    seen.push(m[0]);
+  }
+  const lines = seen.map((w) => { const wi = whoInfo(w); return `${w} = ${wi ? wi[0] : '(meaning not known yet)'}`; });
+  return lines.length ? '\n\nWho is who here:\n' + lines.join('\n') : '';
+}
+
 function condInput(obj, key) {
-  const i = input(obj[key], '100%', (v) => { obj[key] = v; }, COND_HELP);
+  const i = input(obj[key], '100%', (v) => { obj[key] = v; i.title = COND_HELP + whoTitle(v); }, COND_HELP + whoTitle(obj[key]));
   i.style.flex = '1 1 360px';
   i.style.minWidth = '260px';
   return i;
@@ -274,8 +523,9 @@ function renderItem(st, it, ii) {
   }
   if (it.kind === 'do') {
     const [row, tail] = lineFrame(st, ii, 'RUN', '#9be29b');
-    const a = input(it.action, '200px', (v) => { it.action = v; }, 'The action to run: an .actb (or .acttbl) by name, in quotes as the game writes it');
-    a.setAttribute('list', 'ailActions');
+    const a = combo(it.action, () => actionItems(true), '220px', (v) => { it.action = v.trim(); markDirty(); },
+      'The action to run, by name in quotes as the game writes it: type it, or pick from the list (▾) -- every action file '
+      + '(.actb), weighted table (.acttbl) and choice table (.csv) this file can reach');
     const open = smallBtn('Open', 'Open this action file (.actb) in the editor', () => openAction(it.action));
     row.append(a, open, el('span', 'muted', 'when'), condInput(it, 'when'),
       el('span', 'muted', 'value'), num(it.value, (v) => { it.value = v; }, 'The line\'s number (its order / weight)'), tail);
@@ -336,14 +586,15 @@ function opTitle(op) {
   const o = opInfo(op);
   if (!o) return `Opcode ${op}: the game has no handler for it -- it reads nothing more and does nothing`;
   const lay = o.layout ? (o.layout.join(', ') || 'nothing') : o.special;
-  let t = `Opcode ${op}: takes ${lay}.\nUsed ${o.uses.toLocaleString()} times in ${o.files.toLocaleString()} shipped files`;
+  let t = (o.name ? `${o.name} (opcode ${op}) -- ${o.about}\n` : '')
+    + `Opcode ${op}: takes ${lay}.\nUsed ${o.uses.toLocaleString()} times in ${o.files.toLocaleString()} shipped files`;
   if (o.examples && o.examples.length) t += ` (e.g. ${o.examples.join(', ')})`;
   (o.args || []).forEach((vals, i) => { if (vals.length) t += `\n  argument ${i + 1} is often: ${vals.join('  |  ')}`; });
-  return t + '\nThe opcodes have no names anywhere on the disc: these hints come from how the shipped files use them.';
+  return t + (o.name ? '' : '\nThis opcode\'s job is not known yet: these hints come from how the shipped files use it.');
 }
 
 function renderActb(body) {
-  datalist('ailOps', (META.ops || []).map((o) => String(o.op)));
+  datalist('ailOps', (META.ops || []).map((o) => [String(o.op), o.name || '']));
   cur.doc.actions.forEach((a, ai) => body.append(renderAction(a, ai)));
   const help = el('pre', 'muted', 'An action file is a list of ACTIONS. Each one runs its commands, in order, while its '
     + 'condition holds (acttime is how long the action has run).\nA command is an opcode number and its arguments; hover '
@@ -411,17 +662,20 @@ function renderCommand(a, c, ci) {
   const row = el('div');
   row.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:3px 0;border-bottom:1px dashed var(--line)';
   const o = opInfo(c.op);
-  const opi = input(c.op, '64px', (v) => {
-    const n = parseInt(v, 10);
-    if (!n) return;
-    c.op = n;
-    const info = opInfo(n);
-    if (info && info.layout) c.args = info.layout.map((k) => ({ k, v: ARG_DEFAULT[k] }));
-    else if (!info) c.args = [];
-    render();
-  }, opTitle(c.op));
-  opi.setAttribute('list', 'ailOps');
-  const tag = el('span', null, 'op');
+  // the command by name (its opcode beside it); type a name or a number, or pick from the list
+  const opi = combo(opLabel(c.op), opItems, '190px', (v) => {
+    const n = parseOp(v);
+    if (!n) { render(); return; }
+    if (n !== c.op) {
+      c.op = n;
+      const info = opInfo(n);
+      if (info && info.layout) c.args = info.layout.map((k) => ({ k, v: ARG_DEFAULT[k] }));
+      else if (!info) c.args = [];
+    }
+    render(); markDirty();
+  }, opTitle(c.op) + '\n\nType a command\'s name or number, or pick from the list (▾).');
+  if (o && o.name) opi.querySelector('input').style.color = '#e0b25b';
+  const tag = el('span', null, 'cmd');
   tag.style.cssText = 'font-size:11px;font-weight:600;color:#9be29b';
   row.append(tag, opi);
   if (!o) row.append(el('span', 'bad', 'no handler: does nothing'));
@@ -440,8 +694,27 @@ function renderCommand(a, c, ci) {
       box.append(el('span', 'muted', g.k.toLowerCase()));
     }
     const wide = { COND: '320px', OPERAND: '180px', SUBJECT: '130px', str: '170px', vec3: '150px' }[g.k] || '70px';
-    const inp = input(g.v, wide, (v) => { g.v = v; }, ARG_HELP[g.k]);
+    let inp;
+    if (c.op === 1015 && g.k === 'str') {
+      // Go to action: the actions of this file that have a name
+      inp = combo(g.v, () => (cur.doc.actions || []).filter((x) => x.name).map((x, k) => ({ v: `"${x.name}"`, label: x.name,
+        hint: `action ${cur.doc.actions.indexOf(x) + 1}` })), '170px', (v) => { g.v = v.trim(); markDirty(); },
+        'The action of this file to go to, by its name (in quotes)');
+    } else if (g.k === 'SUBJECT') {
+      // who: type it, or pick a common one; what it means is shown beside it
+      inp = combo(g.v, whoItems, '130px', (v) => { g.v = v.trim(); render(); markDirty(); },
+        ARG_HELP.SUBJECT + '\nPick a common one from the list (▾), or type any who.');
+    } else {
+      inp = input(g.v, wide, (v) => { g.v = v; }, ARG_HELP[g.k]);
+    }
     box.append(inp);
+    if (g.k === 'SUBJECT') {
+      const wi = whoInfo(g.v);
+      const lab = el('span', null, wi ? wi[0] : 'meaning not known yet');
+      lab.style.cssText = 'font-size:11px;' + (wi ? 'color:#8fc7ff' : 'color:#777');
+      lab.title = wi ? wi[1] : 'Nobody has worked out this who yet';
+      box.append(lab);
+    }
     if (c.op === 1560 && g.k === 'int' && META.hud_commands && META.hud_commands[parseInt(g.v, 10)]) {
       box.append(el('span', 'muted', META.hud_commands[parseInt(g.v, 10)]));
     }
@@ -531,13 +804,14 @@ function renderActtbl(body) {
   const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!d.same;
   cb.onchange = () => {
     if (cb.checked && !d.rows.every((r) => JSON.stringify(r) === JSON.stringify(d.rows[0]))
-        && !confirm('Use row 1 for all 16 rows? The other rows\' names are replaced.')) { cb.checked = false; return; }
+        && !confirm('Use the level 0 row for all 16 difficulty levels? The other rows\' names are replaced.')) { cb.checked = false; return; }
     d.same = cb.checked;
     if (d.same) d.rows = d.rows.map(() => d.rows[0].slice());
     render(); markDirty();
   };
-  same.append(cb, document.createTextNode(' The same choices for every row'));
-  same.title = 'The game picks one of 16 rows (likely by the character\'s difficulty level); 796 of the 832 shipped tables use one row for all 16';
+  same.append(cb, document.createTextNode(' The same choices at every difficulty level'));
+  same.title = 'The game picks one of the 16 rows by the difficulty level (0-15); Showdown always uses level 7, Bounty Hunter mode level 5. '
+    + '796 of the 832 shipped tables use one row for all 16';
   top.append(same);
   const tot = d.weights.reduce((a, w) => a + (parseFloat(w) || 0), 0);
   const sum = el('span', Math.abs(tot - 1) > 0.01 ? 'bad' : 'muted', `weights add up to ${Math.round(tot * 1000) / 1000}`
@@ -564,17 +838,21 @@ function renderActtbl(body) {
   const rows = d.same ? [0] : [...Array(16).keys()];
   for (const ri of rows) {
     const tr = el('tr');
-    const lab = el('td', 'muted', d.same ? 'every row' : `row ${ri + 1}`);
+    const lab = el('td', 'muted', d.same ? 'every level' : `level ${ri}` + (ri === 7 ? ' (Showdown)' : ri === 5 ? ' (Bounty Hunter)' : ''));
     lab.style.cssText = 'padding:3px 6px;white-space:nowrap';
+    lab.title = d.same ? 'One row used at every difficulty level'
+      : `Used at difficulty level ${ri}` + (ri === 7 ? '. Showdown always uses this row' : '')
+        + (ri === 5 ? '. Bounty Hunter mode always uses this row' : '');
     tr.append(lab);
     for (let c = 0; c < n; c++) {
       const td = el('td');
       td.style.padding = '2px';
-      const i = input(d.rows[ri][c], '150px', (v) => {
+      const i = combo(d.rows[ri][c], () => actionItems(false), '150px', (v) => {
+        v = v.trim();
         d.rows[ri][c] = v;
         if (d.same) d.rows.forEach((r, k) => { if (k) r[c] = v; });
-      }, 'An action (.actb) by name');
-      i.setAttribute('list', 'ailActNames');
+        markDirty();
+      }, 'An action by name: type it, or pick from the list (▾)');
       td.append(i);
       const op = smallBtn('↗', 'Open this action', () => openAction(d.rows[ri][c]));
       td.append(op);
@@ -590,16 +868,79 @@ function renderActtbl(body) {
   body.append(help);
 }
 
+// ------------------------------------------------------------------ choice tables (.csv: 16 levels x 32 equal picks)
+function renderCsv(body) {
+  const d = cur.doc;
+  datalist('ailActNames', cur.actions || []);
+  const top = el('div');
+  top.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap';
+  const same = el('label');
+  const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!d.same;
+  cb.onchange = () => {
+    if (cb.checked && !d.levels.every((r) => JSON.stringify(r) === JSON.stringify(d.levels[0]))
+        && !confirm('Use the level 0 names for all 16 difficulty levels? The other levels\' names are replaced.')) { cb.checked = false; return; }
+    d.same = cb.checked;
+    if (d.same) d.levels = d.levels.map(() => JSON.parse(JSON.stringify(d.levels[0])));
+    render(); markDirty();
+  };
+  same.append(cb, document.createTextNode(' The same names at every difficulty level'));
+  same.title = 'The game reads the row of the difficulty level (0-15; Showdown always uses level 7, Bounty Hunter mode level 5)';
+  top.append(same);
+  if (d.extra_lines) top.append(el('span', 'muted', `${d.extra_lines} more lines after the 16th: the game never reads them (kept as they are)`));
+  body.append(top);
+  const levels = d.same ? [0] : [...Array(16).keys()];
+  for (const li of levels) {
+    const lv = d.levels[li];
+    const card = el('div');
+    card.style.cssText = 'display:flex;align-items:flex-start;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line)';
+    const tot = lv.reduce((a, e) => a + (parseInt(e.count, 10) || 0), 0);
+    const lab = el('div', null, d.same ? 'every level' : `level ${li}` + (li === 7 ? ' (Showdown)' : li === 5 ? ' (Bounty Hunter)' : ''));
+    lab.style.cssText = 'min-width:120px;font-size:12px;padding-top:4px';
+    const tt = el('div', tot === 32 ? 'muted' : null, `${tot} / 32` + (tot === 32 ? '' : ' (must be 32)'));
+    tt.style.cssText = 'font-size:11px' + (tot === 32 ? '' : ';color:#e5534b;font-weight:600');
+    tt.title = 'The counts of a level add up to 32 (the game picks one of 32 cells, each the same chance)';
+    lab.append(tt);
+    card.append(lab);
+    const list = el('div');
+    list.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;flex:1';
+    lv.forEach((ent, ei) => {
+      const box = el('span');
+      box.style.cssText = 'display:inline-flex;align-items:center;gap:3px;border:1px solid var(--line);border-radius:5px;padding:2px 4px;background:var(--bg2)';
+      const nm = combo(ent.name, () => actionItems(false), '150px', (v) => { ent.name = v.trim(); markDirty(); },
+        'An action by name (.actb, .acttbl or another .csv table): type it, or pick from the list (▾)');
+      const cnt = input(ent.count, '44px', (v) => { ent.count = parseInt(v, 10) || 0; }, 'How many of the 32 cells give this name');
+      cnt.type = 'number'; cnt.min = '0'; cnt.max = '32';
+      cnt.onblur = () => render();
+      const pct = el('span', 'muted', `${Math.round((parseInt(ent.count, 10) || 0) / 32 * 1000) / 10}%`);
+      pct.style.fontSize = '11px';
+      box.append(nm, el('span', 'muted', '×'), cnt, pct,
+        smallBtn('↗', 'Open this action', () => openAction(ent.name)),
+        smallBtn('✕', 'Take this name out of the level', () => { lv.splice(ei, 1); render(); markDirty(); }));
+      list.append(box);
+    });
+    list.append(smallBtn('+ name', 'Add a name to this level (give it a count; the level must add up to 32)', () => {
+      lv.push({ name: 'DoNothing', count: Math.max(0, 32 - tot) }); render(); markDirty(); }));
+    card.append(list);
+    body.append(card);
+  }
+  const help = el('pre', 'muted', 'A choice table (.csv): when a state runs it, the game takes the row of the difficulty level and picks '
+    + 'one of its 32 cells at random, each the same chance, and runs that action. A name\'s chance is its count out of 32.\n'
+    + 'When a state runs a name, the game looks for <name>.csv first, then <name>.acttbl, then <name>.actb.');
+  help.style.cssText = 'font-size:11px;margin-top:14px;white-space:pre-wrap';
+  body.append(help);
+}
+
 async function openAction(ref) {
   const stem = String(ref || '').replace(/^"|"$/g, '').trim();
   if (!stem) return;
   const want = stem.toLowerCase() + '.actb';
   for (const arc of [cur && cur.archive, 'SWAT.DAT']) {
     if (!arc) continue;
-    // the game's order: <name>.acttbl before <name>.actb (a <name>.csv table first of all: Text > Tables)
+    // the game's order: <name>.csv, then <name>.acttbl (both listed in Action Tables), then <name>.actb
     const q = '&q=' + encodeURIComponent(stem.toLowerCase());
     const t = await get('ai_logic_list?archive=' + encodeURIComponent(arc) + q + '&ext=acttbl');
-    const tt = (t.rows || []).find((x) => x.name.toLowerCase() === stem.toLowerCase() + '.acttbl');
+    const tt = (t.rows || []).find((x) => x.name.toLowerCase() === stem.toLowerCase() + '.csv')
+      || (t.rows || []).find((x) => x.name.toLowerCase() === stem.toLowerCase() + '.acttbl');
     if (tt) {
       if (A.showTab) A.showTab('aiacttbl');
       return EDITORS.acttbl.show(arc, tt.name);
@@ -611,7 +952,7 @@ async function openAction(ref) {
       return EDITORS.action.show(arc, hit.name);
     }
   }
-  A.toast(`No ${stem}.acttbl or ${want} in ${cur ? cur.archive + ' or ' : ''}SWAT.DAT (a ${stem}.csv table, if there is one, is in Text > Tables).`, 'bad');
+  A.toast(`No ${stem}.csv, ${stem}.acttbl or ${want} in ${cur ? cur.archive + ' or ' : ''}SWAT.DAT.`, 'bad');
 }
 
 async function show(arc, name) {
@@ -643,7 +984,7 @@ async function save() {
   markDirty();
   A.toast(`${cur.name} saved (${r.side === 'xbox' ? 'Xbox side' : 'PS2 working disc'}).`
     + ((r.warnings || []).length ? '\n\u26A0 ' + r.warnings.join('\n\u26A0 ') : ''), 'good');
-  if (cur.kind === 'acttbl') { cur.warnings = r.warnings || []; renderInfo(); }
+  if (cur.kind === 'acttbl' || cur.kind === 'csv') { cur.warnings = r.warnings || []; renderInfo(); }
   if (window.rdrRefreshSides) window.rdrRefreshSides();
   const f = await get('ai_logic_file?archive=' + encodeURIComponent(cur.archive) + '&name=' + encodeURIComponent(cur.name));
   if (f.ok) { cur.text = f.text; cur.used_by = f.used_by || []; renderInfo(); }
@@ -655,10 +996,13 @@ async function newFile() {
   const ext = kind();
   const what = { actb: ['action file', 'mybot_action.actb'], acttbl: ['action table', 'mybot_choices.acttbl'],
                  tbl: ['logic table', 'mybot.tbl'], stateb: ['state file', 'mybot_start.stateb'] }[ext];
-  let name = prompt(`New ${what[0]} in ${arc} (a name ending .${ext}):`, what[1]);
-  if (name && !name.toLowerCase().endsWith('.' + ext)) name = name.replace(/\.[a-z]+$/i, '') + '.' + ext;
+  const ask = ext === 'acttbl' ? `New action table in ${arc}: a name ending .acttbl (weighted choices) or .csv (32 equal picks per level):`
+    : `New ${what[0]} in ${arc} (a name ending .${ext}):`;
+  let name = prompt(ask, what[1]);
+  const okExt = ext === 'acttbl' ? ['.acttbl', '.csv'] : ['.' + ext];
+  if (name && !okExt.some((x) => name.toLowerCase().endsWith(x))) name = name.replace(/\.[a-z]+$/i, '') + '.' + ext;
   if (!name) return;
-  const newKind = ext;
+  const newKind = name.toLowerCase().endsWith('.csv') ? 'csv' : ext;
   const copy = cur && cur.kind === newKind && confirm(`Start it as a copy of ${cur.name}? (Cancel: a blank file)`);
   const r = await post('ai_logic_new', { archive: arc, name, copy_of: copy ? cur.name : null });
   if (!r.ok) return A.toast(r.error_text || 'Not made', 'bad');
@@ -685,10 +1029,32 @@ function wire() {
     $('#' + PFX + 'View').textContent = cur.textView ? 'Editor view' : 'Text view';
     render();
   };
+  const bb = $('#' + PFX + 'Bricks');
+  if (bb) {
+    bb.onclick = () => {
+      bricksMode = !bricksMode;
+      for (const id of ['ailBricks', 'aitbBricks', 'aiaBricks', 'aiatBricks']) {
+        const x = document.getElementById(id);
+        if (x) x.textContent = bricksMode ? 'List view' : 'Bricks';
+      }
+      bb.classList.toggle('primary', false);
+      if (!cur) return;
+      cur.bricks = bricksMode;
+      cur.textView = false;
+      $('#' + PFX + 'View').textContent = 'Text view';
+      render();
+    };
+  }
   $('#' + PFX + 'AddState').onclick = () => {
     if (!cur) return;
     if (cur.kind === 'tbl') {
       cur.doc.lines.push({ kind: 'slot', pre: '', key: 'UniversalState', sep: ':     ', value: 'completely_inactive_start', rest: '' });
+      render(); markDirty(); return;
+    }
+    if (cur.kind === 'csv') {
+      const lv = cur.doc.same ? [cur.doc.levels[0]] : cur.doc.levels;
+      lv.forEach((l) => l.push({ name: 'DoNothing', count: 0 }));
+      if (cur.doc.same) cur.doc.levels = cur.doc.levels.map(() => JSON.parse(JSON.stringify(cur.doc.levels[0])));
       render(); markDirty(); return;
     }
     if (cur.kind === 'acttbl') {

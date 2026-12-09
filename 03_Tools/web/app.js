@@ -11455,7 +11455,9 @@ async function copyPartDialog(entry, part, done) {
         + '\n\nOne Ctrl+Z undoes it.')) { go.disabled = false; return; }
       const r = await post('character_part_copy', b);
       if (r.ok === false) { toast(r.error_text, 'bad'); go.disabled = false; return; }
-      toast(`${part.name}: now ${c.stem}'s, in ${r.copies.length} archive(s)` + (r.rebuilds ? `, ${r.rebuilds} rebuilt on the next launch` : '') + '. Ctrl+Z undoes it.', 'good');
+      toast(`${part.name}: now ${c.stem}'s, in ${r.copies.length} archive(s)` + (r.rebuilds ? `, ${r.rebuilds} rebuilt on the next launch` : '')
+        + (r.dropped ? `. ${r.dropped} texture${r.dropped > 1 ? 's' : ''} of the old ${kind} that nothing uses now taken out (${Math.round(r.freed / 1024)} KB)` : '')
+        + '. Ctrl+Z undoes it.', 'good');
       await refreshHistory();
       close();
       if (done) done();
@@ -16022,15 +16024,6 @@ function renderRules() {
 
   const facts = $('#rulesFacts');
   facts.innerHTML = '';
-  facts.append(el('div', '', 'What this screen found'));
-  for (const h of rules.sum.highlights || []) {
-    const d = el('div');
-    d.style.marginTop = '10px';
-    const t = el('div');
-    t.append(el('b', '', h.title), confBadge(h.confidence));
-    d.append(t, el('div', 'muted', h.detail));
-    facts.append(d);
-  }
   // A file whose header drifted from what the module expects is the one thing
   // that must never be swallowed -- every column index below would be wrong.
   const notes = (rules.lf.notes || []).concat(rules.un.notes || []);
@@ -16040,6 +16033,7 @@ function renderRules() {
     d.textContent = typeof n === 'string' ? n : JSON.stringify(n);
     facts.append(d);
   }
+  facts.style.display = facts.childElementCount ? '' : 'none';
 }
 
 // Every write in this tab is two steps. Both CSVs are stored compressed in a
@@ -16141,23 +16135,6 @@ function rulesKnobs() {
   }
   s.append(wrap);
 
-  // The same kind of find, one file over: knobs the parser knows and no
-  // shipped row uses. Worth the same treatment, not a footnote.
-  const un = rules.un.criteria || {};
-  const unused = un.recognised_but_unused || [];
-  if (unused.length) {
-    const box2 = el('div', 'hilite');
-    box2.style.marginTop = '16px';
-    const t = el('div');
-    t.append(el('b', '', `${unused.length} unlock conditions the game knows and never uses`),
-             confBadge('measured',
-               'the table at 0x' + Number(un.table_address || 0).toString(16)
-               + ' holds ' + (un.recognised_by_game || []).length
-               + ' names; the file uses ' + (un.used_in_file || []).length));
-    box2.append(t, el('div', 'muted', unused.join(', ')),
-      el('div', 'muted', 'Parse but unverified in game.'));
-    s.append(box2);
-  }
   return s;
 }
 
@@ -16167,13 +16144,6 @@ function rulesBHunter() {
   const s = rulesSection('bhunter', 'Missions & Bounty Hunter',
     `${lf.count} missions in play order. ${lf.bhunter_count} of them are `
     + 'whitelisted for Bounty Hunter.');
-
-  const box = el('div', 'hilite');
-  const t = el('div');
-  t.append(el('b', '', 'Bounty Hunter is a mode flag, not a fifth difficulty'),
-           confBadge(bh.confidence || 'established', bh.note));
-  box.append(t, el('div', 'muted', bh.note || ''));
-  s.append(box);
 
   const [wrap, tb] = rtable(
     ['#', 'Mission', 'In Bounty Hunter', 'Weapons it gives you', 'Boss',
@@ -16230,18 +16200,6 @@ function rulesUnlocks() {
     chips.append(c);
   }
   s.append(chips);
-
-  // The two '???' columns are DEAD and are not offered as inputs. Saying so
-  // out loud beats leaving two nameless boxes on screen for someone to try.
-  for (const dc of un.dead_columns || []) {
-    const d = el('div', 'hilite');
-    d.style.opacity = '.75';
-    const t = el('div');
-    t.append(el('b', '', `Column ${dc.column} "${dc.header}" — dead`),
-             confBadge('dead', dc.note));
-    d.append(t, el('div', 'muted', dc.note));
-    s.append(d);
-  }
 
   const bulk = el('div');
   bulk.style.margin = '10px 0';
@@ -16377,21 +16335,6 @@ function rulesDifficulty() {
     lad.append(b);
   }
   s.append(lad);
-
-  const u = rules.unlock || {};
-  const note = el('div', 'hilite');
-  note.style.marginTop = '14px';
-  const nt = el('div');
-  nt.append(el('b', '', 'Can this tool just unlock Hard for you? No.'),
-            confBadge(u.confidence || 'established'));
-  note.append(nt, el('div', 'muted', u.reason || ''));
-  if ((u.alternatives || []).length) {
-    const alts = el('ul');
-    alts.style.cssText = 'margin:6px 0 0; padding-left:18px; font-size:12px';
-    for (const a of u.alternatives) alts.append(el('li', 'muted', a));
-    note.append(alts);
-  }
-  s.append(note);
 
   const ct = el('div');
   ct.style.marginTop = '20px';

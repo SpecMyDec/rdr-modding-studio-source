@@ -99,8 +99,6 @@ DEFAULTS = [
          workspace='DISC', rung='untested', build='internal'),
     dict(id='rotate', label='Rotate a box, zone, bound or line',
          workspace='LEVEL', rung='measured', build='both'),
-    dict(id='scripting_browser', label='Browse mission scripting',
-         workspace='LOGIC', rung='inferred', build='internal'),
     dict(id='strings_editor', label="Rewrite the game's text",
          workspace='BALANCE', rung='measured', build='internal'),
     dict(id='surface_move', label='Move a baked world surface',

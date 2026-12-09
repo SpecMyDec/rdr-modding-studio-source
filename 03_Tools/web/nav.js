@@ -548,7 +548,6 @@ function extendPalette() {
     ['LOGIC ▸ AI Logic ▸ Logic Tables', 'Behaviour tables (.tbl): the state file of each slot', 'ailtables'],
     ['LOGIC ▸ AI Action ▸ Action Tables', 'Weighted action tables (.acttbl)', 'aiacttbl'],
     ['LOGIC ▸ Sub Area Links', 'Doors between levels', 'links'],
-    ['LOGIC ▸ Scripting', 'Mission scripts, read-only', 'scripting'],
     ['STATS ▸ Weapons & stats', 'Weapon numbers', 'weapons'],
     ['STATS ▸ Weapons & stats ▸ Creatures', 'Enemy and animal stats', 'creatures'],
     ['STATS ▸ Weapons & stats ▸ Body & Rig',

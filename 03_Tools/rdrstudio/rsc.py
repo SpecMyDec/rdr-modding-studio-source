@@ -719,6 +719,71 @@ def _mod0_refs(payload):
     return list(table), refs
 
 
+def _xmod0_refs(payload):
+    """(offsets, 1-based TEX0 refs) of an Xbox MOD0's material table, or (None, None).
+
+    Xbox MOD0 (rscwrite.mod0): byte 0 material count, u16 0x7530 at 2, u32 0x2C at 4 = the material offset
+    table; each material record is u32 texture, u32 second texture (0 = none), u32 colour block. All 989 MOD0s
+    of the Xbox SWAT.DAT have this header and every non-zero ref names a TEX0 (2026-12-08).
+    """
+    if len(payload) < 0x30:
+        return None, None
+    n = payload[0]
+    if n < 1 or struct.unpack_from("<H", payload, 2)[0] != 0x7530 or struct.unpack_from("<I", payload, 4)[0] != 0x2C:
+        return None, None
+    if 0x2C + 4 * n > len(payload):
+        return None, None
+    offs, refs = [], []
+    for o in struct.unpack_from("<%dI" % n, payload, 0x2C):
+        if o + 8 > len(payload):
+            return None, None
+        for at in (o, o + 4):
+            offs.append(at)
+            refs.append(struct.unpack_from("<I", payload, at)[0])
+    return offs, refs
+
+
+def _model_refs(payload):
+    """A model's texture references on either console: PS2 container part table, else Xbox material table."""
+    t, r = _mod0_refs(payload)
+    if r is None:
+        t, r = _xmod0_refs(payload)
+    return t, r
+
+
+def _tex_pair_at(payload):
+    """Where a TEX0 keeps its 1-based (palette, pixels) chunk numbers: PS2 0x90; Xbox 0x14 (header 0x24 at +8)
+    or 0x10 (header 0x20 at +4). None when it is neither."""
+    if len(payload) >= 0x98 and len(payload) != 0x80:
+        return 0x90
+    if len(payload) >= 0x20:
+        if struct.unpack_from("<I", payload, 8)[0] == 0x24:
+            return 0x14
+        if struct.unpack_from("<I", payload, 4)[0] == 0x20:
+            return 0x10
+    return None
+
+
+def _tex_pair(r, index):
+    """(palette chunk index or None, pixels chunk index, field offset) of TEX0 `index`, or None.
+
+    A palette of 0 is a texture with no palette (the Xbox's compressed ones)."""
+    c = r.chunks[index]
+    if c.tag != "TEX0":
+        return None
+    p = r.raw(index)
+    at = _tex_pair_at(p)
+    if at is None:
+        return None
+    pal, mip = struct.unpack_from("<II", p, at)
+    n = len(r.chunks)
+    if not (1 <= mip <= n and r.chunks[mip - 1].tag == "MIP0"):
+        return None
+    if pal and not (1 <= pal <= n and r.chunks[pal - 1].tag == "PAL0"):
+        return None
+    return (pal - 1 if pal else None), mip - 1, at
+
+
 def add_model(dst, src, src_index, label="", allow_rig_mismatch=False, into=None):
     """Copy the MOD0 at `src_index` of bundle `src` into `dst`, textures and
     all. -> (new dst bytes, report dict).
@@ -776,7 +841,10 @@ def add_model(dst, src, src_index, label="", allow_rig_mismatch=False, into=None
                          % (src_index, sr.chunks[src_index].tag))
 
     payload = bytearray(sr.raw(src_index))
-    table, refs = _mod0_refs(payload)
+    # PS2 container part table, or (2026-12-08) the Xbox material table, so this also copies between Xbox
+    # bundles correctly. (The Studio's hat tool edits PS2-format bundles with either game picked; the Xbox build
+    # converts them by texture name, which keeps a copied hat's own texture -- checked 2026-12-08.)
+    table, refs = _model_refs(payload)
     same_bundle = bytes(src) == bytes(dst)
 
     bones = sr.bone_count(src_index)
@@ -808,12 +876,12 @@ def add_model(dst, src, src_index, label="", allow_rig_mismatch=False, into=None
             for c in dr0.chunks:
                 if c.tag != "TEX0":
                     continue
-                pr = dr0.tex_sources(c.index)
+                pr = _tex_pair(dr0, c.index)
                 if pr is None:
                     continue
                 t = bytearray(dr0.raw(c.index))
-                t[0x90:0x98] = bytes(8)
-                have.setdefault((bytes(t), dr0.raw(pr[0].index), dr0.raw(pr[1].index)), c.index)
+                t[pr[2]:pr[2] + 8] = bytes(8)
+                have.setdefault((bytes(t), dr0.raw(pr[0]) if pr[0] is not None else b"", dr0.raw(pr[1])), c.index)
         except Exception:                                       # noqa: BLE001
             have = {}
         for r in sorted({r for r in refs if r}):
@@ -827,24 +895,26 @@ def add_model(dst, src, src_index, label="", allow_rig_mismatch=False, into=None
                     "a part references chunk %d which is %s, not a TEX0 -- "
                     "refusing to copy a binding this module cannot follow"
                     % (r - 1, tex.tag))
-            pair = sr.tex_sources(r - 1)
+            pair = _tex_pair(sr, r - 1)
             if pair is None:
                 raise ValueError(
-                    "TEX0 chunk %d does not carry its own palette/pixel pair "
-                    "at 0x90, so its MIP0 and PAL0 cannot be identified "
+                    "TEX0 chunk %d does not carry its own palette/pixel pair, "
+                    "so its MIP0 and PAL0 cannot be identified "
                     "without guessing disc order" % (r - 1))
-            pal, mip = pair
+            pal, mip, at = pair
             key_t = bytearray(sr.raw(r - 1))
-            key_t[0x90:0x98] = bytes(8)
-            known = have.get((bytes(key_t), sr.raw(pal.index), sr.raw(mip.index)))
+            key_t[at:at + 8] = bytes(8)
+            known = have.get((bytes(key_t), sr.raw(pal) if pal is not None else b"", sr.raw(mip)))
             if known is not None:
                 remap[r] = known + 1
                 report.setdefault("textures_shared", []).append({"source": r - 1, "tex0": known})
                 continue
-            out, mi = append_chunk(out, "MIP0", sr.raw(mip.index), label=label)
-            out, pi = append_chunk(out, "PAL0", sr.raw(pal.index), label=label)
+            out, mi = append_chunk(out, "MIP0", sr.raw(mip), label=label)
+            pi = None
+            if pal is not None:
+                out, pi = append_chunk(out, "PAL0", sr.raw(pal), label=label)
             tex_payload = bytearray(sr.raw(r - 1))
-            struct.pack_into("<II", tex_payload, 0x90, pi + 1, mi + 1)
+            struct.pack_into("<II", tex_payload, at, pi + 1 if pi is not None else 0, mi + 1)
             out, ti = append_chunk(out, "TEX0", bytes(tex_payload), label=label)
             remap[r] = ti + 1
             report["textures"].append(
@@ -865,6 +935,90 @@ def add_model(dst, src, src_index, label="", allow_rig_mismatch=False, into=None
     report["model"] = model_index
     report["resource_index"] = model_index + 1
     return out, report
+
+
+def drop_unused_textures(data, named=(), label=""):
+    """The bundle without the added textures nothing uses any more. -> (bytes, report).
+
+    A hat changed for another one (character_part_copy -> add_model(into=...)) leaves the old hat's texture
+    behind: its TEX0 + MIP0 + PAL0 stay in the file, every one still sent to the console's video memory
+    (young Red with five spare textures overflowed the PS2's, 2026-12-02). This takes out exactly those:
+
+      * a TEX0 no model's part table points at, that the .rnt does not name (`named`: chunk indices the .rnt
+        names -- a named texture may be looked up by name, e.g. the alternate looks <code>02..04),
+      * with its own MIP0 / PAL0 when no kept TEX0 shares them,
+      * and only from the bundle's TAIL of added textures: every chunk from the first one removed to the end
+        is a MIP0 / PAL0 / TEX0 (what add_model appends). So no model, face morph (MPH0) or .rnt entry
+        changes number; only the added textures after a removed one move up, and their TEX0 0x90 pairs and
+        the part tables that point at them are rewritten.
+
+    Leaves the bundle as it is (report removed = []) when a model is not the container form (its texture
+    is chosen by disc order, which removing would change) or when nothing qualifies.
+    """
+    r = Rsc(data, label=label)
+    rep = {"removed": [], "freed": 0, "textures": 0}
+    named = set(named or ())
+    used = set()
+    mods = []
+    for c in r.chunks:
+        if c.tag == "MOD0":
+            table, refs = _model_refs(bytearray(r.raw(c.index)))
+            if refs is None:
+                return data, rep
+            mods.append((c.index, table, refs))
+            used |= {x - 1 for x in refs if x}
+    n = len(r.chunks)
+    tail = n
+    while tail > 0 and r.chunks[tail - 1].tag in ("MIP0", "PAL0", "TEX0"):
+        tail -= 1
+    drop = set()
+    for c in r.chunks[tail:]:
+        if c.tag == "TEX0" and c.index not in used and c.index not in named:
+            drop.add(c.index)
+    if not drop:
+        return data, rep
+    pairs = {c.index: _tex_pair(r, c.index) for c in r.chunks if c.tag == "TEX0"}
+    if any(pairs[i] is None for i in pairs if i >= tail):
+        return data, rep                                        # a tail texture whose pixels cannot be told: leave it
+    keep_src = set()
+    for i, pr in pairs.items():
+        if i not in drop and pr is not None:
+            keep_src |= {x for x in pr[:2] if x is not None}
+    for t in sorted(i for i in drop if r.chunks[i].tag == "TEX0"):
+        for x in pairs[t][:2]:
+            if x is not None and x >= tail and x not in keep_src and x not in named:
+                drop.add(x)
+    order = [i for i in range(n) if i not in drop]
+    new_of = {old: new for new, old in enumerate(order)}
+    payloads = {}
+    for i in order:
+        p = bytearray(r.raw(i))
+        pr = pairs.get(i)
+        if pr is not None:
+            pal, mip, at = pr
+            struct.pack_into("<II", p, at, new_of[pal] + 1 if pal is not None else 0, new_of[mip] + 1)
+        payloads[i] = p
+    for mi, table, refs in mods:
+        p = payloads[mi]
+        for off, x in zip(table, refs):
+            if x:
+                struct.pack_into("<I", p, off, new_of[x - 1] + 1)
+    _count, hsize = struct.unpack_from("<II", data, 4)
+    out = bytearray(MAGIC + struct.pack("<II", len(order), hsize))
+    body = bytearray()
+    for i in order:
+        body += payloads[i]
+        out += data[12 + 8 * i:12 + 8 * i + 4] + struct.pack("<I", hsize + len(body))
+    out += b"\x00" * (hsize - len(out))
+    out += body
+    result = bytes(out)
+    problems = check_bundle(result, label)
+    if problems:
+        raise AssertionError("drop_unused_textures produced a bundle that does not verify -- " + "; ".join(problems))
+    rep["removed"] = sorted(drop)
+    rep["freed"] = len(data) - len(result)
+    rep["textures"] = sum(1 for i in drop if r.chunks[i].tag == "TEX0")
+    return result, rep
 
 
 def _merge_parts(vif, raw, parts, bone_count=0):

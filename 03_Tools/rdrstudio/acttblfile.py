@@ -10,8 +10,8 @@ A plain text file, read word by word (any spaces, tabs or line breaks between wo
 
 When a state runs an action by name, the game looks for <name>.csv (a plain 16 x 32 table of names), then
 <name>.acttbl, then <name>.actb. An .acttbl picks a column by weight (a random number, less each weight in turn) from
-one of its 16 rows; the row comes from the character (the shipped "difficulty_test_table" suggests its difficulty
-level). 796 of the disc's 832 .acttbl files repeat one row 16 times. A 17th row (22 shipped files have one) is never
+one of its 16 rows. The row is the game's difficulty level 0-15 (0x2E27C8 -> 0x181898: Showdown always level 7,
+Bounty Hunter mode 5 (flag 0x79E21C, set by the BHUNTER menu choice), else the global level at 0x7424F4; traced 2026-12-08). 796 of the disc's 832 .acttbl files repeat one row 16 times. A 17th row (22 shipped files have one) is never
 read. A name the game cannot find gives no action.
 """
 from __future__ import annotations
@@ -95,11 +95,11 @@ def from_edit(ed, known=None):
     rows = rows[:ROWS]
     for ri, r in enumerate(rows):
         if len(r) != n:
-            probs.append('row %d has %d names, not %d' % (ri + 1, len(r), n))
+            probs.append('level %d row has %d names, not %d' % (ri, len(r), n))
         for ci, name in enumerate(r):
             name = str(name).strip()
             if not name or any(c.isspace() for c in name):
-                probs.append('row %d, column %d: a name is one word (no spaces)' % (ri + 1, ci + 1))
+                probs.append('level %d row, choice %d: a name is one word (no spaces)' % (ri, ci + 1))
             r[ci] = name
     if weights and not probs:
         tot = sum(weights)
@@ -117,8 +117,8 @@ def text(doc):
     out = ['%d choices, weights %s' % (len(doc['weights']), ', '.join(_fnum(x) for x in doc['weights']))]
     rows = doc['rows']
     if all([x.lower() for x in r] == [x.lower() for x in rows[0]] for r in rows):
-        out.append('every row: ' + ', '.join(rows[0]))
+        out.append('every level: ' + ', '.join(rows[0]))
     else:
         for i, r in enumerate(rows):
-            out.append('row %2d: %s' % (i, ', '.join(r)))
+            out.append('level %2d: %s' % (i, ', '.join(r)))
     return '\n'.join(out)

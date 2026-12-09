@@ -4261,6 +4261,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, dict(rows=_ai.files(s, one("archive"), one("q") or "", one("ext") or "stateb")))
             if route == "ai_logic_file":
                 return self._send(200, _ai.read(s, one("archive"), one("name")))
+            if route == "ai_logic_machine":
+                # Logic Bricks: a behaviour table with every state file it names (2026-12-08)
+                return self._send(200, _ai.machine(s, one("archive"), one("name")))
         if route == "side_sync":
             # the header's Sync to PS2 / to Xbox, before its build: the Xbox layer's edits handed across (2026-12-06)
             return self._send(200, s.side_sync(one("target") or "xbox"))
@@ -8195,6 +8198,20 @@ class Handler(BaseHTTPRequestHandler):
                         from .rsc import replace_chunk as _replace_chunk
                         out = _replace_chunk(out, tm[0].index, _Rsc(src, src_name).raw(sm[0].index), label=name)
                         rep["morphs"] = True
+                    # the replaced part's own added textures, now used by nothing, out of the file (2026-12-08: each
+                    # hat tried left its texture behind -- PS2 video memory); .rnt-named textures are always kept
+                    from .rsc import drop_unused_textures as _drop_unused
+                    named = None
+                    for ext in ((".xrnt", ".rnt") if name.endswith(".xrsc") else (".rnt",)):
+                        try:
+                            named = (_parse_rnt(s.disc.archive(a).read(name.rsplit(".", 1)[0] + ext)) or {}).keys()
+                            break
+                        except Exception:                      # noqa: BLE001
+                            pass
+                    if named is not None:                      # no manifest to check names against: leave it all
+                        out, drep = _drop_unused(out, named, label=name)
+                        rep["dropped"] = drep.get("textures", 0)
+                        rep["freed"] = drep.get("freed", 0)
                 except Exception as ex:                        # noqa: BLE001
                     return self._send(200, dict(ok=False, error_text="%s in %s: %s. Nothing was changed." % (name, a, ex)))
                 fit = s.disc.archive(a).would_fit(name, out)
@@ -8209,7 +8226,8 @@ class Handler(BaseHTTPRequestHandler):
                 s.write(a, name, out, "%s from %s" % (want or "part %d" % chunk, src_name), group)
             s.note("%s :: %s replaced by %s's chunk %d in %d archive(s)" % (name, want or chunk, src_name, src_chunk,
                                                                              len(outs)))
-            return self._send(200, dict(ok=True, copies=plan, part=want, rebuilds=sum(1 for p in plan if not p["fits"])))
+            return self._send(200, dict(ok=True, copies=plan, part=want, rebuilds=sum(1 for p in plan if not p["fits"]),
+                                        dropped=rep.get("dropped", 0), freed=rep.get("freed", 0)))
 
         if route == "character_model_import":
             # EXPERIMENTAL: an OBJ with ANY vertex count replaces a character
