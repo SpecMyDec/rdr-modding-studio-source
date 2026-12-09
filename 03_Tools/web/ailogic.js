@@ -72,6 +72,41 @@ export function whoInfo(text) {
 const WHO_COMMON = ['who1(0)', 'who2(3,1)', 'who1(11)', 'who0(17)', 'who0(18)', 'who2(6,1)', 'who1(9)', 'who1(10)', 'who1(12)',
   'who1(5)', 'who2(0,1)', 'who2(9,1)', 'who2(5,1)', 'who2(10,1)', 'who2(8,1)', 'who10(1,1)', 'who1(4,"\\"Name\\"")'];
 
+// ------------------------------------------------------------------ Back (2026-12-08)
+// Following a link between AI files (Open on a Run line, a table cell's open, a Logic Table's Open, a double-click in
+// Bricks) remembers where you were; ← Back (or the mouse's back button / Alt+←) returns there, scroll and all.
+const NAV = [];
+const EDITOR_OF = { ail: 'logic', aitb: 'tbl', aia: 'action', aiat: 'acttbl' };
+const PANEL_OF = { logic: 'ailogic', tbl: 'ailtables', action: 'aiaction', acttbl: 'aiacttbl' };
+let CUR_PANEL = null;
+
+function navPush(loc) {
+  if (!loc || !loc.name) return;
+  const top = NAV[NAV.length - 1];
+  if (top && top.key === loc.key && top.archive === loc.archive && top.name === loc.name) top.scroll = loc.scroll;
+  else NAV.push(loc);
+  if (NAV.length > 60) NAV.shift();
+  navButtons();
+}
+
+function navButtons() {
+  const top = NAV[NAV.length - 1];
+  for (const pfx of Object.keys(EDITOR_OF)) {
+    const b = document.getElementById(pfx + 'Back');
+    if (!b) continue;
+    b.disabled = !top;
+    b.title = top ? `Back to ${top.name} (${top.archive}) -- also the mouse's back button or Alt+Left` : 'Nothing to go back to yet: follow a link (Open, ↗) first';
+  }
+}
+
+async function navBack() {
+  const loc = NAV.pop();
+  navButtons();
+  if (!loc) return;
+  if (A.showTab) A.showTab(PANEL_OF[loc.key]);
+  await EDITORS[loc.key].show(loc.archive, loc.name, loc.scroll);
+}
+
 function createEditor(PFX, KIND) {
 const kind = () => KIND;
 let wired = false;
@@ -138,16 +173,63 @@ async function loadList() {
   const r = await get('ai_logic_list?archive=' + encodeURIComponent(arc) + '&q=' + encodeURIComponent(q)
     + '&ext=' + kind());
   const rows = r.rows || [];
-  const hint = el('p', 'muted', `${rows.length.toLocaleString()} ${{ actb: 'action files', acttbl: 'action tables', tbl: 'logic tables' }[kind()] || 'state files'}` + (rows.length > 600 ? ' (first 600 shown: type in the filter)' : ''));
+  const hint = el('p', 'muted', `${rows.length.toLocaleString()} ${{ actb: 'action files', acttbl: 'action tables', tbl: 'logic tables' }[kind()] || 'state files'}`);
   hint.style.cssText = 'font-size:11px;padding:4px 8px';
   host.append(hint);
-  for (const row of rows.slice(0, 600)) {
+  // every file is listed, all drawn at once (2026-12-09: it used to stop at 600; drawing in batches as the list was
+  // scrolled left a letter jump to a far file unreliable in the app's window -- 9,000 short rows draw in a moment)
+  const frag = document.createDocumentFragment();
+  const rowEls = rows.map((row) => {
     const d = el('div', 'row');
     d.append(el('span', 'nm', row.name));
     if (cur && cur.archive === arc && cur.name === row.name) d.classList.add('sel');
     d.onclick = () => openFile(arc, row.name);
-    host.append(d);
-  }
+    frag.append(d);
+    return d;
+  });
+  host.append(frag);
+  host.onscroll = null;
+  // keys on the list (2026-12-09, asked): a letter jumps to the first file starting with it (again: the next one),
+  // letters typed quickly jump to that start, arrows / Page Up / Down move, Enter opens. Jumping only highlights.
+  host.tabIndex = 0;
+  host.style.outline = 'none';
+  let kh = -1, buf = '', bufT = null;
+  const mark = (k) => {
+    if (rowEls[kh]) rowEls[kh].style.boxShadow = '';
+    kh = Math.max(0, Math.min(rows.length - 1, k));
+    const r = rowEls[kh];
+    if (r) { r.style.boxShadow = 'inset 3px 0 0 #e0b25b, inset 0 0 0 1px #4a505c'; r.scrollIntoView({ block: 'nearest' }); }
+  };
+  const find = (prefix, start) => {
+    for (let n = 0; n < rows.length; n++) {
+      const idx = (start + n) % rows.length;
+      if (rows[idx].name.toLowerCase().startsWith(prefix)) return idx;
+    }
+    return -1;
+  };
+  host.onmousedown = () => { setTimeout(() => host.focus(), 0); };
+  host.onkeydown = (e) => {
+    if (e.target !== host) return;
+    if (kh < 0) {
+      const sel = cur && cur.archive === arc ? rows.findIndex((x) => x.name === cur.name) : -1;
+      kh = sel;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); mark(kh + (e.key === 'ArrowDown' ? 1 : -1)); }
+    else if (e.key === 'PageDown' || e.key === 'PageUp') { e.preventDefault(); mark(kh + (e.key === 'PageDown' ? 15 : -15)); }
+    else if (e.key === 'Home' || e.key === 'End') { e.preventDefault(); mark(e.key === 'Home' ? 0 : rows.length - 1); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (rows[kh]) openFile(arc, rows[kh].name); }
+    else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      clearTimeout(bufT);
+      bufT = setTimeout(() => { buf = ''; }, 800);
+      const k = e.key.toLowerCase();
+      const repeat = buf === k;
+      buf = repeat ? k : buf + k;
+      let at = find(buf, repeat ? kh + 1 : 0);
+      if (at < 0 && buf.length > 1) { buf = k; at = find(k, 0); }      // no file starts so: the new letter alone
+      if (at >= 0) mark(at);
+    }
+  };
 }
 
 function sel_remember() { $('#' + PFX + 'Arc').dataset.last = $('#' + PFX + 'Arc').value; }
@@ -269,11 +351,12 @@ function combo(value, items, width, onCommit, title) {
   const outside = (e) => { if (pop && !pop.contains(e.target) && e.target !== i && e.target !== btn) close(); };
   function close() { if (pop) { pop.remove(); pop = null; document.removeEventListener('mousedown', outside, true); } }
   const pick = (k) => { const it = shown[k]; if (!it) return; i.value = it.v; close(); commit(); };
-  // every match is in the list: rows are added 300 at a time as the list is scrolled (or the keys move down), so a
-  // list of 9,000 names still opens at once (2026-12-08: it used to stop at the first 400)
+  // every match is in the list, all drawn at once (2026-12-09: batches drawn as the list scrolled left a letter jump to
+  // a far name unreliable in the app's window; it used to stop at the first 400 before that)
   let drawn = 0;
-  const more = (upto) => {
-    const end = Math.min(shown.length, Math.max(drawn + 300, upto || 0));
+  const more = () => {
+    const end = shown.length;
+    const frag = document.createDocumentFragment();
     for (let k = drawn; k < end; k++) {
       const it = shown[k];
       const r = el('div');
@@ -283,8 +366,9 @@ function combo(value, items, width, onCommit, title) {
       r.onmouseenter = () => { r.style.background = '#3a4252'; };
       r.onmouseleave = () => { if (k !== hi) r.style.background = ''; };
       r.onmousedown = (e) => { e.preventDefault(); pick(k); };
-      pop.append(r);
+      frag.append(r);
     }
+    pop.append(frag);
     drawn = end;
   };
   const paint = (filter) => {
@@ -296,7 +380,7 @@ function combo(value, items, width, onCommit, title) {
     head.style.cssText = 'font-size:10.5px;padding:3px 8px;border-bottom:1px solid var(--line);position:sticky;top:0;background:#23262e';
     pop.append(head);
     drawn = 0;
-    more(hi + 1);
+    more();
   };
   const open = (filter) => {
     if (!pop) {
@@ -308,9 +392,6 @@ function combo(value, items, width, onCommit, title) {
         + 'border:1px solid #4a505c;border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.55);font-size:12px';
       document.body.append(pop);
       document.addEventListener('mousedown', outside, true);
-      pop.addEventListener('scroll', () => {
-        if (drawn < shown.length && pop.scrollTop + pop.clientHeight > pop.scrollHeight - 200) more();
-      });
     }
     hi = -1;
     paint(filter);
@@ -319,15 +400,57 @@ function combo(value, items, width, onCommit, title) {
     const old = pop.children[hi + 1];
     if (old) old.style.background = '';
     hi = k;
-    if (hi >= drawn) more(hi + 1);
     const row = pop.children[hi + 1];
     if (row) { row.style.background = '#3a4252'; row.scrollIntoView({ block: 'nearest' }); }
+  };
+  // ▾ opens the whole list with the keys on the LIST, not the box (2026-12-08, asked): a letter jumps to the first
+  // name starting with it (the same letter again: the next one), letters typed quickly jump to that start ("sur"),
+  // arrows move, Enter picks, Esc closes. Only clicking into the box types a name.
+  let buf = '', bufT = null;
+  const jump = (key) => {
+    clearTimeout(bufT);
+    bufT = setTimeout(() => { buf = ''; }, 800);
+    const k = key.toLowerCase();
+    const repeat = buf === k;
+    buf = repeat ? k : buf + k;
+    const lab = (it) => String(it.label).toLowerCase().replace(/^"/, '');
+    const find = (want, start) => {
+      for (let n = 0; n < shown.length; n++) {
+        const idx = (start + n) % shown.length;
+        if (lab(shown[idx]).startsWith(want)) return idx;
+      }
+      return -1;
+    };
+    let at = find(buf, repeat ? hi + 1 : 0);
+    if (at < 0 && buf.length > 1) { buf = k; at = find(k, 0); }      // nothing starts so: the new letter alone
+    if (at >= 0) highlight(at);
   };
   btn.onmousedown = (e) => e.preventDefault();
   btn.onclick = () => {
     if (pop) { close(); return; }
-    i.focus();
     open('');
+    pop.tabIndex = -1;
+    pop.style.outline = 'none';
+    pop.focus();
+    pop.onkeydown = (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        highlight(Math.max(0, Math.min(shown.length - 1, hi + (e.key === 'ArrowDown' ? 1 : -1))));
+      } else if (e.key === 'PageDown' || e.key === 'PageUp') {
+        e.preventDefault();
+        highlight(Math.max(0, Math.min(shown.length - 1, hi + (e.key === 'PageDown' ? 12 : -12))));
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (hi >= 0) pick(hi);
+      } else if (e.key === 'Escape' || e.key === 'Tab') {
+        e.preventDefault();
+        close();
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        jump(e.key);
+      }
+    };
+    pop.onblur = () => { setTimeout(() => { if (pop && document.activeElement !== pop && document.activeElement !== i) close(); }, 150); };
     // the whole list, at the value the box holds now
     const at = shown.findIndex((it) => it.v === i.value);
     if (at >= 0) { highlight(at); const row = pop.children[at + 1]; if (row) row.scrollIntoView({ block: 'center' }); }
@@ -345,7 +468,7 @@ function combo(value, items, width, onCommit, title) {
       close();
     }
   };
-  i.onblur = () => { setTimeout(() => { close(); commit(); }, 150); };
+  i.onblur = () => { setTimeout(() => { if (!pop || document.activeElement !== pop) close(); commit(); }, 150); };
   return wrap;
 }
 
@@ -433,7 +556,7 @@ function bricksApi() {
     cur, get,
     changed: () => { render(); markDirty(); },
     openAction: (ref) => openAction(ref),
-    openStateFile: async (arc, name) => { if (A.showTab) A.showTab('ailogic'); await EDITORS.logic.show(arc, name); },
+    openStateFile: async (arc, name) => { navPush(here()); if (A.showTab) A.showTab('ailogic'); await EDITORS.logic.show(arc, name); },
     opName: (op) => { const o = opInfo(op); return o && o.name; },
     whoInfo,
     stateCard: (si) => (cur.doc.states && cur.doc.states[si] ? renderState(cur.doc.states[si], si) : null),
@@ -786,6 +909,7 @@ async function openState(ref) {
     const r = await get('ai_logic_list?archive=' + encodeURIComponent(arc) + '&q=' + encodeURIComponent(stem) + '&ext=stateb');
     const hit = (r.rows || []).find((x) => x.name.toLowerCase() === stem + '.stateb');
     if (hit) {
+      navPush(here());
       if (A.showTab) A.showTab('ailogic');
       return EDITORS.logic.show(arc, hit.name);
     }
@@ -942,12 +1066,14 @@ async function openAction(ref) {
     const tt = (t.rows || []).find((x) => x.name.toLowerCase() === stem.toLowerCase() + '.csv')
       || (t.rows || []).find((x) => x.name.toLowerCase() === stem.toLowerCase() + '.acttbl');
     if (tt) {
+      navPush(here());
       if (A.showTab) A.showTab('aiacttbl');
       return EDITORS.acttbl.show(arc, tt.name);
     }
     const r = await get('ai_logic_list?archive=' + encodeURIComponent(arc) + q + '&ext=actb');
     const hit = (r.rows || []).find((x) => x.name.toLowerCase() === want);
     if (hit) {
+      navPush(here());
       if (A.showTab) A.showTab('aiaction');
       return EDITORS.action.show(arc, hit.name);
     }
@@ -955,11 +1081,23 @@ async function openAction(ref) {
   A.toast(`No ${stem}.csv, ${stem}.acttbl or ${want} in ${cur ? cur.archive + ' or ' : ''}SWAT.DAT.`, 'bad');
 }
 
-async function show(arc, name) {
+async function show(arc, name, scroll) {
   await initPanel();
   $('#' + PFX + 'Arc').value = arc;
   await loadList();
-  return openFile(arc, name);
+  await openFile(arc, name);
+  if (scroll != null) {
+    const body = $('#' + PFX + 'Body');
+    requestAnimationFrame(() => { body.scrollTop = scroll; const sc = body.closest('.scroll') || body.parentElement; if (sc) sc.scrollTop = scroll; });
+  }
+}
+
+function here() {
+  // where this editor is now, for Back
+  if (!cur) return null;
+  const body = $('#' + PFX + 'Body');
+  const sc = body.scrollTop || (body.parentElement && body.parentElement.scrollTop) || 0;
+  return { key: EDITOR_OF[PFX], archive: cur.archive, name: cur.name, scroll: sc };
 }
 
 // ------------------------------------------------------------------ actions
@@ -1029,6 +1167,9 @@ function wire() {
     $('#' + PFX + 'View').textContent = cur.textView ? 'Editor view' : 'Text view';
     render();
   };
+  const back = $('#' + PFX + 'Back');
+  if (back) back.onclick = () => navBack();
+  navButtons();
   const bb = $('#' + PFX + 'Bricks');
   if (bb) {
     bb.onclick = () => {
@@ -1085,7 +1226,14 @@ export function init(bridge) {
   A = bridge;
   EDITORS = { logic: createEditor('ail', 'stateb'), tbl: createEditor('aitb', 'tbl'),
               action: createEditor('aia', 'actb'), acttbl: createEditor('aiat', 'acttbl') };
+  const inAi = () => Object.values(PANEL_OF).includes(CUR_PANEL);
+  window.addEventListener('mouseup', (e) => { if (e.button === 3 && inAi()) { e.preventDefault(); navBack(); } });
+  window.addEventListener('mousedown', (e) => { if (e.button === 3 && inAi()) e.preventDefault(); });
+  window.addEventListener('keydown', (e) => {
+    if (e.altKey && e.key === 'ArrowLeft' && inAi()) { e.preventDefault(); navBack(); }
+  });
   onPanel((panel) => {
+    CUR_PANEL = panel;
     if (panel === 'ailogic') EDITORS.logic.initPanel();
     if (panel === 'ailtables') EDITORS.tbl.initPanel();
     if (panel === 'aiaction') EDITORS.action.initPanel();

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.4.10 -- 2026-12-09
+
+- **Press a letter in the AI file lists.** Click a file (or anywhere in the list) and the keys go to the list: a letter jumps to the first file starting with it (the same letter again: the next one), letters typed quickly jump to that start ("defaultbot_s"; a letter that would make a start no file has begins a new jump), arrows / Page Up / Page Down / Home / End move, and Enter opens the highlighted file. Jumping only highlights, so nothing is opened (or asks about unsaved changes) until you press Enter or click.
+- **The AI file lists and the ▾ lists show every name**, all drawn when they open (so a letter jumps straight to any of them): all 5,778 state files, 2,706 logic tables, 8,611 action files and 619 action tables in SWAT.DAT (they used to stop at the first 600).
+- **← Back in the AI editors.** Following a link from one AI file to another (Open on a Run line, ↗ in an Action Table, Open in a Logic Table, a double-click in the Bricks view) remembers where you were; **← Back** (beside the file name, in all four editors) returns to that file in its own tab, scrolled to where you were. Several jumps go back one at a time. The mouse's back button and Alt+← work too.
+- **Drop-down lists: press a letter to jump.** Clicking **▾** opens the list with the keyboard on the list: a letter jumps to the first name starting with it (the same letter again goes to the next one), and letters typed quickly jump to that start ("sur"). Arrows, Page Up/Down, Enter to pick, Esc to close. The box itself doesn't change until you pick; to type a name, click into the box.
+
 ## 2.4.9 -- 2026-12-08
 
 - **"Who" spelled out in the AI editors.** Every who box in Action Files (the subject of Target, Face toward, Duel target …) shows who it means beside it, and has a **▾** list of the common ones; conditions list their whos on hover ("Who is who here"). Read from the game's code where it decides who a who is, and from how the shipped files use each one, e.g. `who1(0)` itself, `who2(3,1)` its target, `who1(11)` the player, `who1(9)` whoever hurt it last, `who1(10)` its duel opponent, `who1(12)` its partner, `who1(5)` its leader, `who1(4,"Name")` the character named Name, `who0(17)` where it is heading, `who0(18)` what it is facing, `who0(25/26/36,…)` a local value / a global value / a timer, `who12(n)` controller button n, and the `who2(category, …)` searches (an enemy, its own group, a dead body, a horse …). Ones nobody has worked out yet say so. The Bricks view shows them too.
