@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import { OrbitControls } from './OrbitControls.js';
 import { TransformControls } from './TransformControls.js';
 import { createAnimPlayer, parseSkeleton } from './anim3d.js';
+import { PupLayer, loadShow } from './pupscene.js';
+import { flyCam } from './flycam.js';
+import { startLoadPreview } from './loadpreview.js';
 
 // ---------------------------------------------------------------- utilities
 
@@ -271,6 +274,13 @@ function characterMaterials(geo, groups, urlFor) {
 }
 
 let toastTimer = null;
+function recompToast(r) {
+  // attaching to the recomp puts the Studio's recomp files in when it lacks them (rdrstudio/recomppatch.py)
+  const m = r && r.recomp;
+  if (!m || m.state === 'dev' || (m.state === 'ok' && !m.installed)) return;
+  toast(m.message, m.state === 'ok' ? 'good' : 'bad');
+}
+window.recompToast = recompToast;
 function toast(msg, kind) {
   const t = $('#toast');
   t.textContent = msg;
@@ -471,6 +481,11 @@ const BOUND_FLAG_ORDER = [
 // What a node's own name says it is. Returns a stable key plus display info.
 function typeInfo(n) {
   const parts = n.name.split('_');
+  // a level exit's room (the level's level_exits, doorwork.list_exits): its own type, colour and prompt
+  if (n.kind === 'box' && level && level.level_exits && level.level_exits[n.name]) {
+    return { key: 'LEVELEXIT', label: 'Level exit', color: 0xffc23d,
+             gloss: level.level_exits[n.name] + ' (Square there ends the level). Move it like any volume.' };
+  }
   if (n.kind === 'box') {
     // A few are prefixed (`box_rec_TRIGGER_...`, `box_sph_TRIGGER_...`), so
     // look at the first two segments rather than assuming position.
@@ -727,8 +742,10 @@ function texKey(archive, i) {
   return `${archive}|${level?.area || ''}|${i}`;
 }
 
-function textureFor(archive, i) {
-  const key = texKey(archive, i);
+function textureFor(archive, i, raw) {
+  // raw: the texel values as they are (no sRGB decode) -- a shadow pass's grey is a multiplier, 128 = x1 under the
+  // PS2's 2x modulate; decoded as sRGB it became 0.22 and every shadow decal blacked the ground (2026-12-13)
+  const key = texKey(archive, i) + (raw ? '|raw' : '');
   if (texCache.has(key)) return texCache.get(key);
   const url = `/api/texture.png?archive=${encodeURIComponent(archive)}`
     + (level?.area ? `&area=${encodeURIComponent(level.area)}` : '')
@@ -736,7 +753,7 @@ function textureFor(archive, i) {
   const t = new THREE.TextureLoader().load(url);
   // PS2 art is authored for wrapping and nearest-ish sampling at this scale.
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.colorSpace = THREE.SRGBColorSpace;
+  t.colorSpace = raw ? THREE.NoColorSpace : THREE.SRGBColorSpace;
   t.flipY = false;
   texCache.set(key, t);
   return t;
@@ -750,6 +767,9 @@ function textureFor(archive, i) {
 // surface it is decorating.
 function materialFor(archive, i, variant, tint) {
   const v = variant || '';
+  // A second pass's material colour of transparent black (0,0,0,0 -- 117 on the disc, Ranch's and Perfect's ground
+  // shadows among them) carries no colour: as a tint it multiplied the ground to black (2026-12-13).
+  if (v.includes('2p') && tint && !(tint[3] > 0)) tint = null;
   // The game's own per-surface material colour multiplies the texture. It is
   // white on 97% of surfaces, so it only shows up where it matters: 0.8 grey
   // on shadow decals, transparent black on 117 records disc-wide. Every
@@ -771,12 +791,19 @@ function materialFor(archive, i, variant, tint) {
   if (texMats.has(key)) return texMats.get(key);
   const second = v.includes('2p');
   const m = new THREE.MeshBasicMaterial({
-    map: textureFor(archive, i), side: THREE.DoubleSide,
+    map: textureFor(archive, i, second), side: THREE.DoubleSide,
     transparent: true, alphaTest: second ? 0 : 0.35,
     vertexColors: v.includes('lit'),
   });
   if (second) {
-    m.blending = THREE.MultiplyBlending;
+    // the PS2's 2x modulate: ground x shadow x 2, so mid grey (128) leaves the ground as it is and only darker texels
+    // shade it. The shadow textures are opaque grey (Ranch's ground shadow averages 91, Bridge's 128, alpha all full).
+    // Plain MultiplyBlending halved everything under every shadow decal: blotchy dark patches on Bridge, Woods,
+    // Train, the Mansion -- in the editor only (2026-12-13). src x dst + dst x src = 2 x src x dst.
+    m.blending = THREE.CustomBlending;
+    m.blendEquation = THREE.AddEquation;
+    m.blendSrc = THREE.DstColorFactor;
+    m.blendDst = THREE.SrcColorFactor;
     m.depthWrite = false;
     m.polygonOffset = true;
     m.polygonOffsetFactor = -1;
@@ -830,6 +857,8 @@ function plainTinted(key, tint) {
 function dropTexture(archive, i) {
   const key = texKey(archive, i);
   texCache.get(key)?.dispose?.();
+  texCache.get(key + '|raw')?.dispose?.();
+  texCache.delete(key + '|raw');
   texMats.get(key)?.dispose?.();
   texCache.delete(key);
   texMats.delete(key);
@@ -1193,6 +1222,8 @@ function draw() {
   else { stepFly(); controls.update(); }
   if (gridOn && uiReady) updateGrid();
   ccTick();
+  motionTick();
+  try { particleTick(); } catch (e) { /* the view goes on without the particles */ }
   renderer.render(scene, camera);
 }
 
@@ -1282,7 +1313,7 @@ let builtLevelKey = null;
 // switched levels and it didn't really work" bug.
 let loadGen = 0;
 
-function buildLevel(data, keepView) {
+function buildLevel(data, keepView, keepCamera) {
   // uids are per-level, so carrying hidden ones across would hide arbitrary
   // objects in the next map. SAME level, any reload -- light or heavy --
   // keeps them: a reshape triggers a heavy reload, and losing every hide on
@@ -1291,11 +1322,9 @@ function buildLevel(data, keepView) {
   const key = (data.archive || '') + '|' + (data.area || '');
   if (!keepView && key !== builtLevelKey) {
     hiddenUids.clear(); hiddenChunks.clear();
-    // Per-level modes do not follow you to the next level. Track layout in
-    // particular detaches the gizmo and disables nudging -- and its checkbox
-    // only renders on train levels, so carried anywhere else it was a dead
-    // editor with no visible cause.
-    trackLayout = false;
+    // A train / tile level opens laid out as the game plays it (2026-12-13, the user: Railroaded's pieces "all
+    // overlapping itself"). Editing works laid out now, and on any other level the layout moves nothing.
+    trackLayout = true;
   }
   builtLevelKey = key;
   loadGen += 1;
@@ -1463,8 +1492,11 @@ function buildLevel(data, keepView) {
     // box is a constant 218 x 187 x 196 m on nearly every level because one
     // template spline, line_room_newgrnd, reaches 137 m in all of them -- so
     // framing to it opened every interior zoomed 3x too far out.
-    frameLevel(data.content_bounds || data.bounds);
-    userMovedCamera = false;
+    // keepCamera (Game: PS2 / Xbox switched, 2026-12-09): the world read again, the camera left where it is
+    if (!keepCamera) {
+      frameLevel(data.content_bounds || data.bounds);
+      userMovedCamera = false;
+    }
     renderAssetDock();
     loadGeometry(data.archive);
     loadRenderGeometry(data.archive);
@@ -1515,6 +1547,7 @@ async function loadLevelEvents(archive, area) {
     if (!level || level.archive !== archive
         || gen !== loadGen) return;   // level or area changed under us
     buildEventMarkers(levelEvents);
+    applyHidden();   // the markers just made obey the layer switches too (Only this sub area's objects: cameras, doors)
     assignFrames();
     applyTrackLayout();
     renderObjectList();
@@ -1549,7 +1582,257 @@ function addEventNode(kind, name, pos, extra) {
   return n;
 }
 
+// ---- where each door stands (buildEventMarkers, Sub Area Links > Show in the level editor)
+function doorAreaName(s) {
+  return String(s || '').toLowerCase().replace(/^.*[\\/]/, '').replace(/^lvl_/, '').replace(/\.(x?rsc|sub)$/, '');
+}
+function doorFar(p) { return !p || p.every((v) => v <= -800); }
+function doorPlaces(ev) {
+  const trs = (ev && ev.transitions) || [], sds = (ev && ev.subdoors) || [];
+  const master = doorAreaName((trs[0] || {}).source);
+  const out = [];
+  for (const t of trs) {
+    if (!t.enter || doorFar(t.enter)) continue;          // reached through a chain door: drawn with it
+    let area = master;
+    for (const u of trs) {
+      if (u === t || !u.leave || doorFar(u.leave)) continue;
+      if (Math.hypot(u.leave[0] - t.enter[0], u.leave[2] - t.enter[2]) < 3) { area = doorAreaName(u.level); break; }
+    }
+    out.push({ area, at: t.enter, heading: t.leave_heading, label: `→ ${t.display || t.level}`, level: t.level,
+               event: { source: t.source, kind: 'transition', data: t, outbound: true } });
+  }
+  sds.forEach((d, i) => {
+    if (!d || !d.pos) return;
+    out.push({ area: doorAreaName(d.from), at: d.pos, label: `→ ${doorAreaName(d.to)} (sub area door)`, level: d.to,
+               event: { source: 'subarea_subdoors.json', kind: 'subdoor', data: { ...d, index: i }, outbound: true } });
+  });
+  return out;
+}
+// the area a .sub door (its level, its index) stands in: {area, kind}; null before the level's events are in
+function doorPlaceFor(levelName, index) {
+  const ev = levelEvents;
+  if (!ev || ev.error) return null;
+  const places = doorPlaces(ev);
+  const tr = (ev.transitions || []).find((t) => t.index === index);
+  if (tr && !doorFar(tr.enter)) {
+    const p = places.find((x) => x.event.kind === 'transition' && x.event.data.index === index);
+    if (p) return { area: p.area, kind: 'transition' };
+  }
+  const want = doorAreaName(levelName);
+  const c = places.find((x) => x.event.kind === 'subdoor' && doorAreaName(x.level) === want);
+  if (c) return { area: c.area, kind: 'subdoor' };
+  return { area: doorAreaName((ev.transitions || [])[0]?.source), kind: 'transition' };
+}
+
+// Wires the game draws itself from a .plat (DoWeDrawRope 1): Ghost Town's gondola cage hangs on one. A sagging
+// tube from PointA to PointB, its dip SagScale of the span (as the game's rope relaxes). 2026-12-13
+const ropeGroup = new THREE.Group();
+scene.add(ropeGroup);
+function buildRopes(ev) {
+  while (ropeGroup.children.length) {
+    const c = ropeGroup.children.pop();
+    c.geometry?.dispose?.();
+  }
+  for (const r of (ev && ev.ropes) || []) {
+    const a = new THREE.Vector3(...r.a), b = new THREE.Vector3(...r.b);
+    const span = a.distanceTo(b);
+    const dip = Math.max(0, r.sag) * span * 0.25;
+    const n = Math.max(4, r.lines * 2);
+    const pts = [];
+    for (let i = 0; i <= n; i++) {
+      const t = i / n;
+      const p = a.clone().lerp(b, t);
+      p.y -= dip * 4 * t * (1 - t);
+      pts.push(p);
+    }
+    const tube = new THREE.Mesh(
+      new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), n * 2, Math.max(0.02, r.radius), 6, false),
+      new THREE.MeshStandardMaterial({ color: 0x6b5338, roughness: 0.9 }));
+    tube.userData.rope = r.file;
+    ropeGroup.add(tube);
+  }
+}
+
+// Stand-in models (levelmeta stand_ins): a zone_gun* is drawn by the game with the gatling gun's own model; its
+// chunk in the level is a placeholder cube (Ghost Town, Coach, 2026-12-13). The cube goes to a layer the camera does
+// not draw; the gun is drawn at the zone's matrix and picks as that zone.
+const standInGroup = new THREE.Group();
+scene.add(standInGroup);
+const standInCache = new Map();
+async function buildStandIns(ev) {
+  while (standInGroup.children.length) standInGroup.remove(standInGroup.children[0]);
+  for (const st of (ev && ev.stand_ins) || []) {
+    const re = new RegExp(st.match, 'i');
+    const nodes = (level?.nodes || []).filter((n) => n.kind === 'zone' && re.test(n.name || ''));
+    if (!nodes.length) continue;
+    const key = level.archive + '|' + st.file;
+    let geo = standInCache.get(key);
+    if (!geo) {
+      try {
+        const d = await api(`textmod?archive=${encodeURIComponent(level.archive)}&name=${encodeURIComponent(st.file)}`);
+        geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(d.positions, 3));
+        geo.setIndex(d.indices);
+        geo.computeVertexNormals();
+        standInCache.set(key, geo);
+      } catch { continue; }
+    }
+    const byChunk = new Map();
+    for (const o of renderGroup.children) if (o.userData.render) byChunk.set(o.userData.render.chunk, o);
+    for (const n of nodes) {
+      const ri = n.props && n.props.resourceIndex;
+      const cube = ri != null && ri !== '' ? byChunk.get(Math.round(+ri) - 1) : null;
+      if (cube) cube.layers.set(31);
+      const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x5a5a5e, metalness: 0.4, roughness: 0.6 }));
+      applyMatrix(m, n.rot, n.pos || [0, 0, 0]);
+      m.userData.instanceOf = n.uid;
+      m.userData.pickRank = PICK_SURFACE;
+      m.userData.standIn = st.file;
+      m.userData.frame = n.frame || null;     // a car's or a rail vehicle's gun goes with it in the layout
+      standInGroup.add(m);
+    }
+  }
+  if (standInGroup.children.length) applyTrackLayout();
+}
+
+// Particle lines played as in game (levelmeta.particles: line_ptx_line_<name> plays <name>.ptx): Sheriff at night's
+// torches were purple boxes (2026-12-13). Points with the effect's sprite sheet, its rate, life, velocity (damped),
+// rise, size growth and birth-to-death colour; BlendSet 3 adds (flames), the others blend (smoke). `var` and lazy:
+// the draw loop calls particleTick while this module is still evaluating.
+var ptxGroup = null, ptxSystems = [], ptxLast = 0;
+const PTX_VS = `attribute vec4 aColor; attribute float aSize; attribute float aTile; uniform float uScale;
+varying vec4 vColor; varying float vTile;
+void main() { vColor = aColor; vTile = aTile; vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  gl_PointSize = aSize * uScale / max(0.1, -mv.z); gl_Position = projectionMatrix * mv; }`;
+const PTX_FS = `uniform sampler2D map; uniform vec2 tiles; varying vec4 vColor; varying float vTile;
+void main() { float t = floor(vTile + 0.5); vec2 cell = vec2(mod(t, tiles.x), floor(t / tiles.x));
+  vec4 c = texture2D(map, (gl_PointCoord + cell) / tiles) * vColor; if (c.a < 0.01) discard; gl_FragColor = c; }`;
+function buildParticles(ev) {
+  if (!ptxGroup) { ptxGroup = new THREE.Group(); scene.add(ptxGroup); }
+  for (const sys of ptxSystems) { sys.points.geometry.dispose(); sys.points.material.dispose(); }
+  while (ptxGroup.children.length) ptxGroup.remove(ptxGroup.children[0]);
+  ptxSystems = [];
+  for (const p of (ev && ev.particles) || []) {
+    const q = p.params || {};
+    const v3 = (x, d) => (Array.isArray(x) ? [x[0] || 0, x[1] || 0, x[2] || 0] : d);
+    const max = Math.max(32, Math.min(400, Math.round((q.Rate || 10) * ((q.Life || 1) + (q.LifeVar || 0)) * 1.3) + 8));
+    const g = new THREE.BufferGeometry();
+    const pos = new Float32Array(max * 3), col = new Float32Array(max * 4), size = new Float32Array(max), tile = new Float32Array(max);
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aColor', new THREE.BufferAttribute(col, 4).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aSize', new THREE.BufferAttribute(size, 1).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aTile', new THREE.BufferAttribute(tile, 1).setUsage(THREE.DynamicDrawUsage));
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(...p.points[0]), 50);
+    const tex = new THREE.TextureLoader().load(`/api/load_show_tex.png?archive=${encodeURIComponent(level.archive)}`
+      + `&name=${encodeURIComponent((q.TextureName || 'ptx_01') + '.tex')}`);
+    tex.flipY = false;
+    const add = (q.BlendSet || 0) >= 3;
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { map: { value: tex }, tiles: { value: new THREE.Vector2(q.NumTextureTilesX || 1, q.NumTextureTilesY || 1) },
+                  uScale: { value: 400 } },
+      vertexShader: PTX_VS, fragmentShader: PTX_FS, transparent: true, depthWrite: false,
+      blending: add ? THREE.AdditiveBlending : THREE.NormalBlending });
+    const points = new THREE.Points(g, mat);
+    points.frustumCulled = false;
+    points.userData.particles = p.name;
+    ptxGroup.add(points);
+    const from = new THREE.Vector3(...p.points[0]);
+    const to = p.points.length > 1 ? new THREE.Vector3(...p.points[p.points.length - 1]) : from.clone();
+    ptxSystems.push({ points, q, max, from, to, acc: 0, n: 0,
+      age: new Float32Array(max), life: new Float32Array(max), vel: new Float32Array(max * 3),
+      birth: v3(q.RadiusBirth, [0.1, 0]), pv: v3(q.PositionVar, [0, 0, 0]), v0: v3(q.Velocity, [0, 0, 0]),
+      vv: v3(q.VelocityVar, [0, 0, 0]), damp: v3(q.VelocityDamping, [0, 0, 0]),
+      c0: Array.isArray(q.ColorBirth) ? q.ColorBirth : [1, 1, 1, 1], c1: Array.isArray(q.ColorDeath) ? q.ColorDeath : [1, 1, 1, 0] });
+  }
+}
+function particleTick() {
+  if (!ptxSystems.length || !ptxGroup || !ptxGroup.visible) return;
+  const now = performance.now() / 1000;
+  const dt = Math.min(0.1, ptxLast ? now - ptxLast : 0.016);
+  ptxLast = now;
+  const scale = (renderer.domElement.height || 600) / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov || 50) / 2));
+  const rnd = () => Math.random() * 2 - 1;
+  for (const s of ptxSystems) {
+    s.points.material.uniforms.uScale.value = scale;
+    const q = s.q, g = s.points.geometry;
+    const pos = g.attributes.position.array, col = g.attributes.aColor.array, size = g.attributes.aSize.array,
+      tile = g.attributes.aTile.array;
+    // spawn
+    s.acc += (q.Rate || 10) * dt;
+    while (s.acc >= 1 && s.n < s.max) {
+      s.acc -= 1;
+      const i = s.n++;
+      const t = Math.random();
+      pos[i * 3] = s.from.x + (s.to.x - s.from.x) * t + rnd() * s.pv[0];
+      pos[i * 3 + 1] = s.from.y + (s.to.y - s.from.y) * t + rnd() * s.pv[1];
+      pos[i * 3 + 2] = s.from.z + (s.to.z - s.from.z) * t + rnd() * s.pv[2];
+      for (let k = 0; k < 3; k++) s.vel[i * 3 + k] = s.v0[k] + rnd() * s.vv[k];
+      s.age[i] = 0;
+      s.life[i] = Math.max(0.05, (q.Life || 1) + rnd() * (q.LifeVar || 0));
+    }
+    if (s.acc > 1) s.acc = 1;
+    // move, age, and drop the dead (the last one takes its place)
+    for (let i = 0; i < s.n; i++) {
+      s.age[i] += dt;
+      if (s.age[i] >= s.life[i]) {
+        const j = --s.n;
+        for (let k = 0; k < 3; k++) { pos[i * 3 + k] = pos[j * 3 + k]; s.vel[i * 3 + k] = s.vel[j * 3 + k]; }
+        s.age[i] = s.age[j]; s.life[i] = s.life[j];
+        i--;
+        continue;
+      }
+      const u = s.age[i] / s.life[i];
+      s.vel[i * 3 + 1] += (q.Gravity || 0) * dt;           // the game's Gravity lifts flames and smoke
+      for (let k = 0; k < 3; k++) {
+        s.vel[i * 3 + k] *= Math.exp(-Math.max(0, s.damp[k]) * dt);
+        pos[i * 3 + k] += s.vel[i * 3 + k] * dt;
+      }
+      const r0 = s.birth[0] + Math.random() * 0 + (s.birth[1] || 0) * 0.5;
+      size[i] = 2 * r0 * (1 + ((q.RadiusDeathPercent || 1) - 1) * u);
+      for (let k = 0; k < 4; k++) col[i * 4 + k] = Math.max(0, s.c0[k] + (s.c1[k] - s.c0[k]) * u);
+      const t0 = q.StartTextureTile || 0, t1 = q.EndTextureTile != null ? q.EndTextureTile : t0;
+      tile[i] = t0 + Math.min(t1 - t0, Math.floor(u * (t1 - t0 + 1)));
+    }
+    g.setDrawRange(0, s.n);
+    g.attributes.position.needsUpdate = g.attributes.aColor.needsUpdate = true;
+    g.attributes.aSize.needsUpdate = g.attributes.aTile.needsUpdate = true;
+  }
+}
+
+// A rail vehicle's wheels (its .veh: NumAxles Model ..., on AxleLocLineName's points): separate models the game hangs on
+// the body -- the stagecoach stood without wheels (2026-12-13). Drawn in the vehicle's frame.
+const vehiclePartGroup = new THREE.Group();
+scene.add(vehiclePartGroup);
+async function buildVehicleParts(ev) {
+  while (vehiclePartGroup.children.length) vehiclePartGroup.remove(vehiclePartGroup.children[0]);
+  for (const f of (ev && ev.frames) || []) {
+    for (const w of f.wheels || []) {
+      let geo = standInCache.get(level.archive + '|' + w.model);
+      if (!geo) {
+        try {
+          const d = await api(`textmod?archive=${encodeURIComponent(level.archive)}&name=${encodeURIComponent(w.model + '.mod')}`);
+          geo = new THREE.BufferGeometry();
+          geo.setAttribute('position', new THREE.Float32BufferAttribute(d.positions, 3));
+          geo.setIndex(d.indices);
+          geo.computeVertexNormals();
+          standInCache.set(level.archive + '|' + w.model, geo);
+        } catch { continue; }
+      }
+      const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x4a3a2a, roughness: 0.8, side: THREE.DoubleSide }));
+      m.position.set(w.at[0], w.at[1], w.at[2]);
+      m.userData.frame = f.id;
+      m.userData.vehiclePart = w.model;
+      vehiclePartGroup.add(m);
+    }
+  }
+  if (vehiclePartGroup.children.length) applyTrackLayout();
+}
+
 function buildEventMarkers(ev) {
+  buildRopes(ev);
+  buildVehicleParts(ev);
+  buildParticles(ev);
+  buildStandIns(ev);
   // Doors into other areas. A `.sub` describes ONE master level and its
   // sub-levels, and both sets of coordinates are in that one file: `Enter` is
   // in the master's space, `Leave` is in the sub-level's. So which markers are
@@ -1559,19 +1842,19 @@ function buildEventMarkers(ev) {
   // you want the one way out -- drawing all six there would put the bank's
   // doorway inside the bar, at coordinates that mean nothing in that space.
   const stem = (level.area || '').replace(/\.rsc$/i, '').toLowerCase();
-  const inside = (ev.transitions || []).find(
-    (t) => (t.level || '').toLowerCase() === stem);
-
-  for (const t of (ev.transitions || [])) {
-    // Inside a sub-level, only that sub-level's exit is meaningful.
-    if (inside && t !== inside) continue;
-    const at = inside ? t.leave : t.enter;
-    if (!at) continue;
-    const n = addEventNode(
-      'door',
-      inside ? `↩ back to ${t.master || 'the main level'}` : `→ ${t.display || t.level}`,
-      at,
-      { source: t.source, kind: 'transition', data: t, outbound: !inside });
+  // Each door in the area it stands in (2026-12-11). A door hidden far away (-900, a level a chain door leads
+  // to) is drawn as that chain door instead; a door whose Enter is where another door lets the player out (the
+  // way back from a sub area) stands in that sub area; the rest stand in the main level. Inside a sub area its own
+  // way out is drawn too.
+  const cur = doorAreaName(level.area) || doorAreaName((ev.transitions || [])[0]?.source);
+  const master = doorAreaName((ev.transitions || [])[0]?.source);
+  const inside = cur !== master
+    ? (ev.transitions || []).find((t) => doorAreaName(t.level) === cur) : null;
+  const drawn = [];
+  const drawDoor = (label, at, extra, heading) => {
+    if (!at || drawn.some((p) => Math.hypot(p[0] - at[0], p[2] - at[2]) < 0.5)) return;
+    drawn.push(at);
+    const n = addEventNode('door', label, at, extra);
     const g = new THREE.Group();
     const frame = new THREE.Mesh(
       new THREE.PlaneGeometry(1.1, 2.1),
@@ -1582,10 +1865,18 @@ function buildEventMarkers(ev) {
     g.add(new THREE.LineSegments(
       new THREE.EdgesGeometry(new THREE.PlaneGeometry(1.1, 2.1)),
       new THREE.LineBasicMaterial({ color: KINDS.door.color })).translateY(1.05));
-    if (t.leave_heading != null) g.rotation.y = t.leave_heading;
+    if (heading != null) g.rotation.y = heading;
     g.position.set(at[0], at[1], at[2]);
     tagEvent(g, n, PICK_MARKER);
     groups.door.add(g);
+  };
+  if (inside && inside.leave && !doorFar(inside.leave)) {
+    drawDoor(`↩ back to ${inside.master || 'the main level'}`, inside.leave,
+      { source: inside.source, kind: 'transition', data: inside, outbound: false }, inside.leave_heading);
+  }
+  for (const p of doorPlaces(ev)) {
+    if (p.area !== cur) continue;
+    drawDoor(p.label, p.at, p.event, p.heading);
   }
 
   // A camera shot: a little frustum from the eye toward the look-at point.
@@ -1986,11 +2277,19 @@ function assignFrames() {
     const hit = keyed.find(([k]) => k && src.includes(k));
     n.frame = hit ? hit[1].id : null;
   }
-  // Surfaces join on the MESH name, and only for cars -- see above.
+  // Surfaces join on the MESH name for cars -- see above -- and otherwise through the node that names their chunk
+  // (a rail vehicle's pieces: Coach's and Hell Pass's stagecoach, 2026-12-13).
+  const chunkFrame = new Map();
+  for (const n of level.nodes) {
+    const ri = n.props && n.props.resourceIndex;
+    if (n.frame && ri != null && ri !== '') chunkFrame.set(Math.round(+ri) - 1, n.frame);
+  }
+  const vehicleIds = new Set(frames.filter((f) => f.kind === 'vehicle').map((f) => f.id));
   for (const o of renderGroup.children) {
     const nm = (o.userData.render?.name || '').toLowerCase();
     const hit = cars.find((f) => nm.includes(frameKey(f.module)));
-    o.userData.frame = hit ? hit.id : null;
+    const byNode = chunkFrame.get(o.userData.render?.chunk);
+    o.userData.frame = hit ? hit.id : (byNode && vehicleIds.has(byNode) ? byNode : null);
   }
   assignTileFrames(frames);
 }
@@ -2056,6 +2355,21 @@ function addInstanceCopies() {
     if (o.userData.render) byChunk.set(o.userData.render.chunk, o);
 
   let n = 0;
+  // A chunk no node draws where it was authored (every node that names it carries a matrix elsewhere): the game
+  // never shows it at its authored place -- the origin. Ranch's window glass, Bridge's cannons, Coach's stagecoach,
+  // building pieces in hng / Sheriff 1870 stood in a pile at 0,0 (2026-12-13). Its first node moves the original
+  // there; any more get copies as before.
+  const idOf = (node) => {
+    const ri = node.props && node.props.resourceIndex;
+    return ri == null || ri === '' ? null : Math.round(+ri) - 1;
+  };
+  const isMoved = (node) => { const p = node.pos || [0, 0, 0]; return Math.hypot(p[0], p[1], p[2]) > 1e-6; };
+  const authoredUse = new Set();
+  for (const node of level.nodes) {
+    const c = idOf(node);
+    if (c != null && !isMoved(node)) authoredUse.add(c);
+  }
+  const placedOriginal = new Set();
   for (const node of level.nodes) {
     const ri = node.props && node.props.resourceIndex;
     if (ri == null || ri === '') continue;
@@ -2064,6 +2378,15 @@ function addInstanceCopies() {
     const p = node.pos || [0, 0, 0];
     const moved = Math.hypot(p[0], p[1], p[2]) > 1e-6;
     if (!moved) continue;           // the authored instance; already drawn
+    const ch = src.userData.render.chunk;
+    if (!authoredUse.has(ch) && !placedOriginal.has(ch)) {
+      placedOriginal.add(ch);
+      applyMatrix(src, node.rot, node.pos);
+      src.userData.instanceOf = node.uid;
+      src.userData.base = undefined;      // the track layout takes its place from here
+      n++;
+      continue;
+    }
     const clone = new THREE.Mesh(src.geometry, src.material);
     applyMatrix(clone, node.rot, node.pos);
     clone.userData.render = src.userData.render;
@@ -2146,12 +2469,25 @@ function applyTrackLayout() {
     place(obj, n.frame);
   }
   for (const o of renderGroup.children) place(o, o.userData.frame);
+  for (const o of standInGroup.children) place(o, o.userData.frame);
+  for (const o of vehiclePartGroup.children) place(o, o.userData.frame);
   // Re-attaching by hand here would put the handle back on the node proxy at
   // the origin for a world surface. syncSelectionUI knows which of the two
   // anchors this selection wants; it is also the only place that knows.
-  if (trackLayout) { gizmo.detach(); worldSel = null; }
-  else if (selected != null) syncSelectionUI(false);
+  if (trackLayout) worldSel = null;
+  if (selected != null) syncSelectionUI(false);
   updateHud();
+}
+
+// The layout's shift for one node (0,0,0 with the layout off): where it is drawn = where the file has it + this.
+// Moves made while laid out take it off again, so the file keeps the game's own numbers (2026-12-13, the user wanted
+// to edit Railroaded laid out as in game: the layout was view only).
+function frameOffsetOf(uid) {
+  if (!trackLayout) return [0, 0, 0];
+  const n = nodeOf(uid);
+  const f = n && n.frame ? (levelEvents?.frames || []).find((x) => x.id === n.frame) : null;
+  const o = f && f.offset ? f.offset : [0, 0, 0];
+  return [o[0] || 0, o[1] || 0, o[2] || 0];
 }
 
 function setTrackLayout(on) {
@@ -2168,7 +2504,7 @@ function setTrackLayout(on) {
       + `${Math.max(...cars.map((f) => f.offset[0]), 0).toFixed(0)} m, `
       + `and the terrain unfolded into ${tiles.length} tiles`
       + (span ? ` over ${span.toFixed(0)} m` : '') + '.\n'
-      + 'View only. Editing is off until you switch back.', 'good');
+      + 'Objects move and save as usual (their layout shift is taken off in the file).', 'good');
   } else {
     toast('Back to authored positions — editing is on again.', 'good');
   }
@@ -2925,7 +3261,8 @@ function syncSelectionUI(scroll = true) {
   const obj = wt ? worldAnchor
                  : (selected != null ? meshes.get(selected) : null);
   if (wt) worldAnchor.position.copy(wt.centre);
-  if (obj && !trackLayout) gizmo.attach(obj); else gizmo.detach();
+  // laid out along the track: objects move too (their layout shift taken off when saved); whole surfaces do not
+  if (obj && (!trackLayout || !wt)) gizmo.attach(obj); else gizmo.detach();
   renderInspector();
   for (const row of document.querySelectorAll('#objList .row'))
     row.classList.toggle('sel', selection.has(+row.dataset.uid));
@@ -3017,7 +3354,9 @@ function onGizmoDrag() {
       // it back to. Seeded here rather than in rememberHome() because by now
       // the object has already moved.
       if (f && !homePos.has(u)) homePos.set(u, new THREE.Vector3(f[0], f[1], f[2]));
-      dirty.set(u, [o.position.x, o.position.y - off, o.position.z]);
+      const lo = frameOffsetOf(u);
+      dirty.set(u, [o.position.x - lo[0], o.position.y - off - lo[1], o.position.z - lo[2]]);
+      if (trackLayout) o.userData.base = [o.position.x - lo[0], o.position.y - lo[1], o.position.z - lo[2]];
     }
   }
 
@@ -3177,9 +3516,33 @@ async function commitGizmo() {
   if (worldDrag) return commitWorldDrag();
   dragFrom = null;
   const changes = [];
+  // A door marker dragged: its place in the .sub is written (it used to move on screen only and jump back on the
+  // next load -- switching Game: PS2 / Xbox showed it, 2026-12-10)
+  const doorMoves = [];
   for (const u of selection) {
     const n = nodeOf(u);
-    if (n && n.readonly) continue;   // event markers: display-only, no write
+    if (n && n.event && n.event.kind === 'transition' && dirty.has(u)) doorMoves.push([n, dirty.get(u)]);
+  }
+  if (doorMoves.length) {
+    for (const [n, pos] of doorMoves) {
+      const t = n.event.data || {};
+      const ch = n.event.outbound
+        ? { enter: { pos }, return_pos: pos }
+        : { leave: { pos } };
+      try {
+        const r = await post('link_set', { archive: level.archive, file: t.source, id: t.index, changes: ch, dry: false });
+        if (r && r.ok === false) throw new Error(r.problem?.message || r.error_text || 'not written');
+        // the marker's data follows, so the next drag starts from here
+        if (n.event.outbound) t.enter = pos.slice(); else t.leave = pos.slice();
+        toast(`Door ${n.name} moved (${pos.map((v) => v.toFixed(2)).join(', ')}). Ctrl+Z takes it back.`, 'good');
+      } catch (e) { toast(`The door could not be moved: ${e.message}`, 'bad'); }
+      dirty.delete(n.uid);
+    }
+    refreshHistory();
+  }
+  for (const u of selection) {
+    const n = nodeOf(u);
+    if (n && n.readonly) continue;   // other event markers: display-only, no write
     const change = { uid: u };
     if (dirty.has(u)) change.pos = dirty.get(u);
     if (dirtyAngle.has(u)) change.angle = dirtyAngle.get(u);
@@ -3677,6 +4040,33 @@ function renderLayers() {
     ml.title = 'The level\'s drawn models (buildings, props, ground)';
     box.append(ml);
   }
+  {
+    // a level with sub areas: the objects of the area open now only (otherArea above)
+    const stems = areaStems();
+    if (stems.length > 1) {
+      const al = el('label', 'row');
+      al.style.cursor = 'pointer';
+      const acb = el('input');
+      acb.type = 'checkbox';
+      acb.checked = onlyThisArea;
+      acb.onchange = () => {
+        onlyThisArea = acb.checked;
+        localStorage.setItem('rdr.onlyThisArea', onlyThisArea ? '1' : '0');
+        if (onlyThisArea && selected != null && otherArea(nodeOf(selected), areaStems(), currentAreaStem())) select(null);
+        applyHidden();
+        renderObjectList();
+        renderLayers();
+      };
+      const cur = currentAreaStem();
+      let others = 0;
+      for (const n of (level?.nodes || [])) if (otherArea(n, stems, cur)) others++;
+      al.append(acb, el('span', 'nm', 'Only this sub area\'s objects'),
+                el('span', 'tag', onlyThisArea && others ? others + ' hidden' : ''));
+      al.title = 'Cameras, volumes, spawns and lines of the other sub areas (' + (stems.length - 1)
+        + ') are hidden while you look at ' + (cur || 'this area') + '. Objects whose file names no area are shown everywhere.';
+      box.append(al);
+    }
+  }
   for (const [k, spec] of Object.entries(KINDS)) {
     const lab = el('label', 'row');
     lab.style.cursor = 'pointer';
@@ -3775,7 +4165,75 @@ try { outMode = localStorage.getItem('rdr.outmode') || 'file'; } catch {}
 const hiddenUids = new Set();
 const hiddenChunks = new Set();
 
+// Only this area's objects. A level with sub areas keeps every area's cameras, volumes, spawns and lines in one
+// archive, and they were all drawn over whichever area was open (a level with 26 brought in levels showed them all on
+// top of each other). The game names an area's files after it (lvl_hng_cams..., lvl_hng_rooms...), so a node's area
+// is the longest area name its file starts with; a file named after none (the level-wide ones) shows in every area.
+let onlyThisArea = localStorage.getItem('rdr.onlyThisArea') !== '0';
+// "lvl_hng.rsc", "lvl_hng", "hng" -> "hng"
+function areaName(s) {
+  return String(s || '').toLowerCase().replace(/^.*[\\/]/, '').replace(/^lvl_/, '').replace(/\.x?rsc$/, '');
+}
+function areaStems() {
+  const s = new Set();
+  for (const t of (levelEvents?.transitions || [])) if (t.level) s.add(areaName(t.level));
+  for (const a of (level?.areas || [])) if (a.name) s.add(areaName(a.name));
+  for (const k of Object.keys(level?.area_files || {})) if (k !== '__home__') s.add(k);
+  const cur = currentAreaStem();
+  if (cur) s.add(cur);
+  s.delete('');
+  return [...s].sort((a, b) => b.length - a.length);
+}
+function currentAreaStem() { return areaName(level?.area); }
+// the area a file names: lvl_bank_... or duelview_lvl_bank.cam -> bank (the longest area name that fits)
+function nodeArea(n, stems) {
+  const raw = String(n?.source || '').toLowerCase().replace(/^.*[\\/]/, '');
+  const src = areaName(raw);
+  for (const s of stems) {
+    if (src.startsWith(s + '_') || src.startsWith(s + '.')) return s;
+    const at = raw.indexOf('lvl_' + s);
+    if (at >= 0) {
+      const after = raw.charAt(at + 4 + s.length);
+      const before = at ? raw.charAt(at - 1) : '_';
+      if ((after === '_' || after === '.') && before === '_') return s;
+    }
+  }
+  return null;
+}
+// the server's list of whose file each is (doorwork.area_files): the archive's own ('__home__') and each brought-in
+// level's, kept as Sets and made again when another level is loaded
+let areaSets = null, areaSetsFor = null;
+function areaFileSets() {
+  const af = level?.area_files;
+  if (!af) return null;
+  if (areaSetsFor === af) return areaSets;
+  areaSetsFor = af;
+  areaSets = {};
+  for (const [k, v] of Object.entries(af)) areaSets[k] = new Set(v || []);
+  return areaSets;
+}
+function otherArea(n, stems, cur) {
+  if (!onlyThisArea || !cur || stems.length < 2) return false;
+  const named = nodeArea(n, stems);           // a file that names an area is that area's
+  if (named !== null) return named !== cur;
+  const src = String(n?.source || '').toLowerCase().replace(/^.*[\\/]/, '');
+  const sets = areaFileSets();
+  if (sets && src) {
+    const brought = Object.keys(sets).filter((k) => k !== '__home__');
+    if (sets[cur] && cur !== '__home__') {
+      // a brought-in area: its own level's files only (a file of the archive itself or of another level is not)
+      if (sets[cur].has(src)) return false;
+      if ((sets.__home__ && sets.__home__.has(src)) || brought.some((k) => sets[k].has(src))) return true;
+    } else if (brought.some((k) => sets[k].has(src)) && !(sets.__home__ && sets.__home__.has(src))) {
+      // the archive's own area: nothing a brought-in level added
+      return true;
+    }
+  }
+  return false;
+}
+
 function applyHidden() {
+  const stems = areaStems(), cur = currentAreaStem();
   // ONE owner for a node mesh's `.visible`: the per-object eye AND the
   // per-volume-type switches resolve here together. They used to be two
   // writers -- applyBoxTypeFilter set visibility, then any eye toggle or
@@ -3787,7 +4245,7 @@ function applyHidden() {
     // originDot: a baked zone/bound marker suppressed at build time -- see
     // buildLevel. It must stay suppressed through every eye toggle.
     obj.visible = !obj.userData.originDot
-                  && !hiddenUids.has(uid) && !typeHidden;
+                  && !hiddenUids.has(uid) && !typeHidden && !otherArea(n, stems, cur);
   }
   // Placed copies obey the per-object eye of the node that placed them; they
   // used to ignore every visibility system in the product.
@@ -5550,20 +6008,82 @@ var CC_ADD_KINDS = [
   ['box', 'Volume (trigger, AI room …)'], ['line', 'Spline (path, rail …)'], ['spawn', 'Player spawn'],
   ['enemy', 'Enemy'], ['glow', 'Light glow'], ['aispt', 'AI spawn point'], ['camera', 'Camera shot'],
   ['transition', 'Door to another area'],
+  ['levelexit', 'Level exit (Square ends the level)'],
+  ['chainexit', 'Chain exit (on to the next level, no end triggers, no load screen)'],
 ];
 
 function ccEventKind(ev) {
   return { transition: 'transition', camera: 'camera', glow: 'glow', spawn_point: 'aispt' }[ev.kind] || ev.kind;
 }
 
+// What a level object is, kept across a reload (uids are made again): its kind, name and, for a marker, its file and
+// index. ccAddComponent compares the sets before and after to find what it added.
+function ccNodeKey(n) {
+  const ev = n.event;
+  return `${n.kind}|${n.name}|${ev ? `${ev.source || ''}#${ev.data?.index ?? ''}#${ev.group ?? ''}` : ''}`;
+}
+
+// The object just added picked, on Move, and shown even when its layer or volume type was hidden (2026-12-09,
+// asked). Markers (doors, glows, cameras) come with the level's events a moment after the reload, so it looks a few
+// times; of what is new, the one nearest the click.
+async function ccSelectAdded(before, pos) {
+  for (let i = 0; i < 24; i++) {
+    const fresh = (level?.nodes || []).filter((n) => !before.has(ccNodeKey(n)));
+    if (fresh.length) {
+      const at = new THREE.Vector3(pos[0], pos[1], pos[2]);
+      const where = (n) => {
+        const o = meshes.get(n.uid);
+        return o ? o.getWorldPosition(new THREE.Vector3()).distanceTo(at) : 1e9;
+      };
+      fresh.sort((x, y) => where(x) - where(y));
+      const n = fresh[0];
+      if (groups[n.kind] && !groups[n.kind].visible) groups[n.kind].visible = true;
+      if (n.kind === 'box') {
+        const key = typeInfo(n).key;
+        if (hiddenBoxTypes.has(key)) {
+          hiddenBoxTypes.delete(key);
+          try { localStorage.setItem('rdr.hidetypes', JSON.stringify([...hiddenBoxTypes])); } catch {}
+          remember('hiddenBoxTypes', [...hiddenBoxTypes]);
+          applyBoxTypeFilter();
+        }
+      }
+      renderLayers();
+      renderObjectList();
+      select(n.uid);
+      return n;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return null;
+}
+
 async function ccAddComponent(p, keep) {
   const s = cc(), a = s.add;
   if (!a || !level) return;
   const pos = [p.x, p.y, p.z].map((v) => +v.toFixed(4));
+  const before = new Set((level.nodes || []).map(ccNodeKey));
   const base = { archive: level.archive, manifest: level.manifest, area: level.area };
   try {
     let r, what;
-    if (['box', 'line', 'spawn', 'enemy'].includes(a.kind)) {
+    if (a.kind === 'levelexit') {
+      // Square there ends the level: its stats screen, then the next chapter (doorwork.make_exit, 2026-12-10)
+      const words = prompt('The prompt there: "Press □ to ..."', 'leave ' + (level.name || 'this level'));
+      if (words === null) return;
+      r = await post('level_exit_add', Object.assign(base, { pos, text: words.trim() || 'leave' }));
+      if (r.ok === false) throw new Error(r.error_text);
+      what = `a level exit ("${r.text.replace('[]', '□')}")`;
+    } else if (a.kind === 'chainexit') {
+      // one click (doorwork.make_chain_exit, 2026-12-09): the level's own end triggers off, a level exit here,
+      // no stats screen, the next chapter's load show black
+      const words = prompt('The prompt there: "Press □ to ..."', 'leave ' + (level.name || 'this level'));
+      if (words === null) return;
+      r = await post('level_chain_exit', Object.assign(base, { pos, text: words.trim() || 'leave' }));
+      if (r.ok === false) throw new Error(r.error_text);
+      what = `a chain exit ("${r.exit.text.replace('[]', '□')}"): ${r.ends_off.length} of the level's own end scripts off`
+        + (r.rewards_off ? ', no stats screen' : '')
+        + (r.black.length ? `, black load screen for ${r.black.map((x) => x.split('/').pop()).join(', ')}` : '')
+        + (r.notes.length ? ` (${r.notes.join('; ')})` : '');
+    } else if (['box', 'line', 'spawn', 'enemy'].includes(a.kind)) {
       r = await post('node_add', Object.assign(base, { kind: a.kind, pos,
         token: a.kind === 'box' || a.kind === 'line' ? (a.sub || '') : '',
         players: a.kind === 'spawn' ? +(a.sub || 1) : undefined }));
@@ -5584,6 +6104,7 @@ async function ccAddComponent(p, keep) {
     if (!keep) { s.tool = null; renderer.domElement.style.cursor = ''; }
     await reloadLevel(true);
     refreshHistory();
+    await ccSelectAdded(before, pos);
   } catch (err) {
     toast('Could not add: ' + err.message, 'bad');
   }
@@ -5985,6 +6506,182 @@ async function ccDrawSave() {
 
 // ----------------------------------------------------- importing a model
 //
+// ----------------------------------------------------- moving parts
+//
+// A zone named *anim* plays the animation chunk right after its model, looping at 30 frames a second
+// (rdrstudio/movingpart.py; render_geometry hands each such mesh its clip as `anim`). The view plays them too.
+// Game rotation = Ry . Rz . Rx = three.js Euler order 'YZX'.
+// var, not let/const: the draw loop starts (and calls motionTick) while this module is still being read -- a let here
+// was not yet made then, and its error stopped the whole page at the boot screen (2026-12-13)
+var motionPlay = true, motionT0 = 0, _mvE = null, _mvM = null, _mvT = null;
+function motionRest(m) {
+  if (m.userData.moving) {
+    m.userData.moving = false;
+    m.matrixAutoUpdate = true;
+    m.position.set(0, 0, 0); m.rotation.set(0, 0, 0); m.scale.set(1, 1, 1);
+    m.updateMatrix();
+  }
+}
+function motionTick() {
+  if (!_mvE) {
+    if (typeof THREE === 'undefined') return;
+    motionT0 = performance.now();
+    _mvE = new THREE.Euler(); _mvM = new THREE.Matrix4(); _mvT = new THREE.Matrix4();
+  }
+  try { motionStep(); } catch (e) { /* the view goes on without the preview */ }
+}
+function motionStep() {
+  if (!renderGroup.visible) return;
+  const t = (performance.now() - motionT0) / 1000;
+  const hold = inspShown ? +inspShown.split('|').pop() : null;     // the one being looked at / reshaped stays put
+  for (const m of renderGroup.children) {
+    const a = m.userData.render?.anim;
+    if (a && a.kind === 'skinned') { skinStep(m, a, t, hold); continue; }
+    if (!a || !a.values?.length || !['spin', 'swing', 'slide'].includes(a.kind)) continue;
+    if (!motionPlay || gizmo.dragging || m.userData.render.chunk === hold) { motionRest(m); continue; }
+    const v = a.values, o = (Math.floor(t * 30) % a.frames) * 6;
+    _mvE.set(v[o + 3], v[o + 4], v[o + 5], 'YZX');
+    _mvM.makeRotationFromEuler(_mvE).setPosition(v[o], v[o + 1], v[o + 2]);
+    _mvT.makeTranslation(-a.pivot[0], -a.pivot[1], -a.pivot[2]);
+    m.matrixAutoUpdate = false;
+    m.userData.moving = true;
+    m.matrix.multiplyMatrices(_mvM, _mvT);
+  }
+}
+// A clip of several bones (Sheriff 1870's and Fort's flags, 2026-12-13): each bone's place chained through its parent
+// (root: the clip's translation and rotation; every further bone: its local offset, then the clip's rotation, YZX),
+// and each corner moved with its bone from where the bone stands at rest (no rotation).
+function skinStep(m, a, t, hold) {
+  const sk = a.skin, vb = a.vertex_bones, posAttr = m.geometry?.getAttribute('position');
+  if (!sk || !vb || !posAttr || vb.length !== posAttr.count) return;
+  if (!m.userData.skinRest) m.userData.skinRest = Float32Array.from(posAttr.array);
+  const rest = m.userData.skinRest, out = posAttr.array;
+  if (!motionPlay || gizmo.dragging || m.userData.render.chunk === hold) {
+    if (m.userData.skinMoved) { out.set(rest); posAttr.needsUpdate = true; m.userData.skinMoved = false; }
+    return;
+  }
+  const n = sk.bones.length, nc = sk.channels, v = sk.values;
+  const f = (Math.floor(t * 30) % sk.frames) * nc;
+  const E = new THREE.Euler(), R = new THREE.Matrix4(), T = new THREE.Matrix4();
+  const W = [], W0 = [];
+  for (let k = 0; k < n; k++) {
+    const b = sk.bones[k];
+    const rot = k === 0 ? [v[f + 3], v[f + 4], v[f + 5]] : [v[f + 6 + 3 * (k - 1)], v[f + 7 + 3 * (k - 1)], v[f + 8 + 3 * (k - 1)]];
+    const tr = k === 0 ? [v[f], v[f + 1], v[f + 2]] : b.local;
+    E.set(rot[0], rot[1], rot[2], 'YZX');
+    R.makeRotationFromEuler(E);
+    T.makeTranslation(tr[0], tr[1], tr[2]);
+    const local = new THREE.Matrix4().multiplyMatrices(T, R);
+    const local0 = new THREE.Matrix4().makeTranslation(b.local[0], b.local[1], b.local[2]);
+    W[k] = b.parent >= 0 ? new THREE.Matrix4().multiplyMatrices(W[b.parent], local) : local;
+    W0[k] = b.parent >= 0 ? new THREE.Matrix4().multiplyMatrices(W0[b.parent], local0) : local0;
+  }
+  const S = W.map((w, k) => new THREE.Matrix4().multiplyMatrices(w, new THREE.Matrix4().copy(W0[k]).invert()));
+  const p = new THREE.Vector3();
+  for (let i = 0; i < vb.length; i++) {
+    const s = S[Math.min(n - 1, Math.max(0, vb[i]))];
+    p.set(rest[i * 3], rest[i * 3 + 1], rest[i * 3 + 2]).applyMatrix4(s);
+    out[i * 3] = p.x; out[i * 3 + 1] = p.y; out[i * 3 + 2] = p.z;
+  }
+  posAttr.needsUpdate = true;
+  m.userData.skinMoved = true;
+  m.geometry.computeBoundingSphere();
+}
+
+function setMotionPlay(on) {
+  motionPlay = !!on;
+
+  if (!motionPlay) for (const m of renderGroup.children) motionRest(m);
+}
+
+// Spin / swing / slide fields, kept in obj[key] ({kind, axis, seconds, degrees, distance, reverse, pivot}).
+function motionFields(box, obj, key, opts = {}) {
+  const m = obj[key] || (obj[key] = { kind: 'none', axis: 'y', seconds: 4, degrees: 30, distance: 2, reverse: false,
+                                      pivot: 'centre' });
+  const wrap = el('div');
+  wrap.style.cssText = 'font-size:11px;margin-top:4px';
+  const row = (...kids) => { const d = el('div'); d.style.cssText = 'display:flex;gap:4px;align-items:center;margin:2px 0'; d.append(...kids); return d; };
+  const sel = (val, items, fn, title) => {
+    const x = el('select'); x.style.cssText = 'font-size:11px;flex:1';
+    for (const [v, t] of items) { const o = el('option', null, t); o.value = v; x.append(o); }
+    x.value = val; x.onchange = () => fn(x.value); if (title) x.title = title; return x;
+  };
+  const num = (label, val, fn, step, title) => {
+    const l = el('label', 'muted'); l.style.cssText = 'display:flex;flex-direction:column;flex:1';
+    const i = el('input'); i.type = 'number'; i.step = step; i.value = String(val); i.style.fontSize = '11px';
+    i.oninput = () => fn(+i.value); if (title) l.title = title;
+    l.append(el('span', null, label), i); return l;
+  };
+  const again = () => { const tmp = el('div'); wrap.replaceWith(motionFields(tmp, obj, key, opts)); };
+  wrap.append(row(el('span', 'muted', opts.label || 'Moving part'),
+                  sel(m.kind, (opts.noNone ? [] : [['none', 'Not moving']]).concat(
+                      [['spin', 'Spin'], ['swing', 'Swing'], ['slide', 'Slide there and back']]),
+                      (v) => { m.kind = v; if (v === 'swing' && !opts.noPivot) m.pivot = 'top'; if (opts.onChange) opts.onChange(); else again(); },
+                      'Moves in the game, looping: a windmill, a swinging sign, a lift')));
+  if (m.kind !== 'none') {
+    wrap.append(row(sel(m.axis, [['y', m.kind === 'slide' ? 'Up / down (y)' : 'Round the up axis (y)'],
+                                 ['x', m.kind === 'slide' ? 'Along x' : 'Round x'], ['z', m.kind === 'slide' ? 'Along z' : 'Round z']],
+                        (v) => { m.axis = v; }, 'The game\'s axes: y is up'),
+                    (() => { const l = el('label'); const c = el('input'); c.type = 'checkbox'; c.checked = !!m.reverse;
+                             c.onchange = () => { m.reverse = c.checked; }; l.append(c, document.createTextNode(' Reverse')); return l; })()));
+    const r2 = row(num('Seconds a loop', m.seconds, (v) => { m.seconds = v; }, '0.5', 'One turn / swing / slide there and back'));
+    if (m.kind === 'swing') r2.append(num('Degrees each way', m.degrees, (v) => { m.degrees = v; }, '5'));
+    if (m.kind === 'slide') r2.append(num('Distance (m)', m.distance, (v) => { m.distance = v; }, '0.25'));
+    wrap.append(r2);
+    if (!opts.noPivot)
+      wrap.append(row(el('span', 'muted', 'Pivot'), sel(m.pivot, [['centre', 'Its middle'], ['bottom', 'Middle of its bottom'],
+                                                                 ['top', 'Middle of its top (hangs from it)']],
+                                                       (v) => { m.pivot = v; }, 'The point it turns round')));
+    if (m.kind === 'slide' && !opts.noPivot) {
+      const n = el('div', 'muted', 'Solid and sliding: keep its lowest point above the ground — rising out of the ground it goes through the player.');
+      n.style.cssText = 'font-size:10px;line-height:1.4'; wrap.append(n);
+    }
+  }
+  box.append(wrap);
+  return wrap;
+}
+
+// The inspector's Moving part section: what the zone's clip does, played in the view, and Change motion.
+function renderMotion(box, n) {
+  if (n.kind !== 'zone' || !/anim/i.test(n.name || '')) return;
+  const ri = n.props && n.props.resourceIndex;
+  const chunk = ri == null ? null : Math.round(+ri) - 1;
+  const rec = renderInfo?.meshes?.find((m) => m.chunk === chunk);
+  const a = rec?.anim;
+  box.append(el('h3', '', 'Moving part'));
+  box.lastChild.style.cssText = 'margin:14px 0 4px';
+  if (!a) { box.append(el('div', 'muted', 'No animation right after its model: the game shows it still.')); return; }
+  const info = el('div', 'muted', `It ${a.summary} (pivot ${a.pivot.map((x) => x.toFixed(2)).join(', ')}).`);
+  info.style.cssText = 'font-size:11px;line-height:1.5';
+  box.append(info);
+  const play = el('label'); play.style.cssText = 'display:block;font-size:11px;margin:3px 0';
+  const c = el('input'); c.type = 'checkbox'; c.checked = motionPlay; c.onchange = () => setMotionPlay(c.checked);
+  play.append(c, document.createTextNode(' Play looping moving parts in the view (the selected one stays still)'));
+  box.append(play);
+  if (a.kind === 'other') return;
+  const st = renderMotion.state || (renderMotion.state = {});
+  if (!st.m || st.zone !== n.name) {
+    st.zone = n.name;
+    st.m = { kind: ['spin', 'swing', 'slide'].includes(a.kind) ? a.kind : 'spin', axis: 'y', seconds: Math.max(0.5, +(a.frames / 30).toFixed(1)),
+             degrees: 30, distance: 2, reverse: false, pivot: 'centre' };
+  }
+  motionFields(box, st, 'm', { label: 'Change to', noNone: true, noPivot: true });
+  const go = el('button', 'primary', 'Change motion');
+  go.style.cssText = 'width:100%;font-size:11px;margin-top:3px';
+  go.title = 'Its animation made again (its pivot kept), on every bundle the level has. Ctrl+Z undoes it.';
+  go.onclick = async () => {
+    try {
+      const r = await post('model_motion', { archive: level.archive, manifest: level.manifest, area: level.area,
+                                             zone: n.name, motion: st.m });
+      if (r.ok === false) throw new Error(r.error_text);
+      toast(`${r.zone} now ${r.motion}. Ctrl+Z undoes it.`, 'good');
+      await refreshHistory();
+      await reloadLevel(true, true);
+    } catch (err) { toast('Could not change it: ' + err.message, 'bad'); }
+  };
+  box.append(go);
+}
+
 // Import a model… (Add to level): an .obj (with its .mtl and pictures picked
 // alongside), a .glb, or a game model (.rsc .xrsc .mod .xmod), then a click
 // where it stands. The page reads .obj / .glb into a plain mesh; the server
@@ -6179,10 +6876,11 @@ async function ccImportAt(p) {
     toast('Adding ' + d.file + '…');
     const r = await post('model_add', Object.assign({ archive: level.archive, manifest: level.manifest, area: level.area,
       pos: p ? [p.x, p.y, p.z] : [0, 0, 0], turn: s.importTurn || 0, scale: s.importScale || 1,
-      collision: s.importSolid !== false, keep_place: !!s.importKeep, name: s.importName || 'custom' }, d.payload));
+      collision: s.importSolid !== false, keep_place: !!s.importKeep, name: s.importName || 'custom',
+      motion: s.importMotion && s.importMotion.kind !== 'none' ? s.importMotion : null }, d.payload));
     if (r.ok === false) throw new Error(r.error_text);
     toast(`Added ${r.name}: ${r.triangles} triangles, ${r.textures} texture(s)` + (r.collision ? `, collision ${r.collision}` : '')
-          + '. Ctrl+Z undoes it.', 'good');
+          + (r.motion ? `, it ${r.motion}` : '') + '. Ctrl+Z undoes it.', 'good');
     s.tool = null; s.importData = null;
     renderer.domElement.style.cursor = '';
     await reloadLevel(true, true);
@@ -6219,7 +6917,10 @@ function ccImportPanel(box) {
   nm.style.cssText = 'width:100%;font-size:11px;margin-top:3px';
   nm.oninput = () => { s.importName = nm.value; };
   box.append(nm);
-  for (const [label, key, def] of [['Solid (collision from the model)', 'importSolid', true],
+  motionFields(box, s, 'importMotion', { onChange: renderAddPanel });
+  const moving = s.importMotion && s.importMotion.kind !== 'none';
+  for (const [label, key, def] of [[moving ? 'Solid — players ride it (its collision moves with it)'
+                                            : 'Solid (collision from the model)', 'importSolid', true],
                                    ['Keep its own place (a model already in level space: no click needed)', 'importKeep', false]]) {
     const l = el('label'); l.style.cssText = 'display:block;font-size:11px';
     const c = el('input'); c.type = 'checkbox'; c.checked = s[key] === undefined ? def : s[key];
@@ -6971,6 +7672,20 @@ function renderEventInspector(box, n) {
       toast(`Looking through ${n.name}`, 'good');
     };
     bar.append(look);
+    const cut = el('button', '', 'Edit in Cutscenes');
+    cut.style.fontSize = '11px';
+    cut.title = 'Opens Level > Cutscenes at the cutscene of this level whose own camera comes nearest to this one, with that camera picked';
+    cut.onclick = async () => {
+      cut.disabled = true;
+      try {
+        const area = (level.area || '').replace('.rsc', '');
+        const r = await api(`pup_near?area=${encodeURIComponent(area)}&at=${d.eye.join(',')}`);
+        if (!r.shows) return toast('This level has no cutscene of the kind that tab edits.', 'bad');
+        showTab('cutscenes');
+        await window.rdrCutscenes.camera(r, n.name);
+      } catch (e) { toast(e.message, 'bad'); } finally { cut.disabled = false; }
+    };
+    bar.append(cut);
   }
   if (n.kind === 'door' && d.level) {
     // Outbound from the master goes into the shop; the marker inside a shop is
@@ -7196,6 +7911,7 @@ function renderInspector() {
   // renders or collides the way it does -- and because for a collision bound
   // it is twelve rows that would otherwise drown the two fields that matter.
   renderAttributes(box, n);
+  renderMotion(box, n);
 
   if (n.props && Object.keys(n.props).length) {
     box.append(el('div', 'muted', 'Properties'));
@@ -7391,6 +8107,7 @@ async function placeAt(point, keep) {
   const here = visualCentreOf(selected)
     || new THREE.Vector3(src.pos[0], src.pos[1], src.pos[2]);
   const offset = [point.x - here.x, point.y - here.y, point.z - here.z];
+  const before = new Set((level.nodes || []).map(ccNodeKey));
   try {
     const dry = await post('duplicate', {
       archive: level.archive, manifest: level.manifest, area: level.area, uid: selected,
@@ -7410,6 +8127,7 @@ async function placeAt(point, keep) {
     await reloadLevel(true);
     refreshHistory();
     if (again && selected != null) setPlaceMode(true);
+    else await ccSelectAdded(before, [point.x, point.y, point.z]);   // the copy picked, on Move (2026-12-09)
   } catch (e) { toast('Place failed: ' + e.message, 'bad'); }
   finally { placeBusy = false; }
 }
@@ -10860,14 +11578,22 @@ async function loadCreatures() {
   const box = $('#crList');
   const filter = $('#crFilter').value.toLowerCase();
   box.innerHTML = '';
+  const animalsOn = $('#crAnimals') ? $('#crAnimals').checked : true;
   for (const c of crData.creatures) {
     if (filter && !c.name.toLowerCase().includes(filter)) continue;
+    if (c.animal && !animalsOn) continue;              // Show animals off (2026-12-09)
     const row = el('div', 'row');
     row.dataset.cr = c.name;
     row.append(el('span', 'nm', c.name),
-               el('span', 'tag', `g ${c.gravity ?? '?'} · run ${c.run ?? '?'}`));
+               el('span', 'tag', (c.animal ? 'animal · ' : '') + `g ${c.gravity ?? '?'} · run ${c.run ?? '?'}`));
+    if (crCurrent && crCurrent.name === c.name) row.classList.add('sel');
     row.onclick = () => openCreature(c.name);
     box.append(row);
+  }
+  const h = document.querySelector('#tab-creatures .panel h2');
+  if (h) {
+    const shown = box.querySelectorAll('.row').length, all = crData.creatures.length;
+    h.textContent = shown === all ? `Creatures (${all})` : `Creatures (${shown} of ${all})`;
   }
 }
 
@@ -11902,6 +12628,7 @@ async function loadLevels() {
                  l.unlock ? `unlock: ${l.unlock.criteria} ${l.unlock.value}` : '',
     ].filter(Boolean).join('\n');
     row.append(el('span', 'nm', l.name), el('span', 'tag', tag));
+    if (level && level.archive && level.archive.toUpperCase() === String(l.archive).toUpperCase()) row.classList.add('sel');
     const ps2Now = !(window.rdrPlatform && window.rdrPlatform() === 'xbox');   // the sign: the PS2's concern only
     if (l.ps2_big && ps2Now) row.querySelector('.nm').append(ps2BigSign(l.ps2_big));
     row.onclick = async () => {
@@ -12064,6 +12791,10 @@ async function refreshLoadShow() {
     ? `Now: at least ${r.seconds} s (or longer, while the level is still loading).`
     : "Now: the game's own -- the load screen ends as soon as the level has loaded.";
   $('#lshName').value = r.display_name || '';
+  lshLines = ((r.lines && r.lines.lines) || []).slice();
+  $('#lshLineGap').value = r.lines && r.lines.gap ? r.lines.gap : '';
+  $('#lshLineScale').value = r.lines && r.lines.scale ? r.lines.scale : '';
+  lshRenderLines();
   const wnames = { ptl: 'pistol', rfl: 'rifle', bay: 'rifle with bayonet', bsh: 'blunderbuss', knf: 'knife' };
   $('#lshWeapon').innerHTML = '';
   for (const w of r.weapons || []) {
@@ -12204,10 +12935,111 @@ async function refreshLoadShow() {
   $('#lshChar').addEventListener('change', faceNote);
   faceNote();
   lshInitial = lshCollect();
-  body.style.display = '';
+  body.style.display = 'flex';
+  lshStartPreview(arc);
+}
+// the live preview (web/loadpreview.js): reads the page's fields every frame, so typed numbers show at once
+let lshPreview = null;
+function lshLive() {
+  const values = {};
+  for (const inp of document.querySelectorAll('#lshScene input[type=number]')) {
+    (values[inp.dataset.key] = values[inp.dataset.key] || [])[+inp.dataset.i] = inp.value;
+  }
+  return { values, name: $('#lshName').value, lines: lshLines.filter((x) => x.trim()),
+           gap: parseFloat($('#lshLineGap').value) || 0, scale: parseFloat($('#lshLineScale').value) || 0,
+           code: $('#lshChar').value || '', clip: $('#lshLoop').value || '', clipEnd: $('#lshEnd').value || '',
+           wclipsEnd: { RH: $('#lshWEndRH').value || '', LH: $('#lshWEndLH').disabled ? '' : ($('#lshWEndLH').value || '') },
+           wclips: { RH: $('#lshWLoopRH').value || '', LH: $('#lshWLoopLH').disabled ? '' : ($('#lshWLoopLH').value || '') } };
+}
+function lshStartPreview(arc) {
+  if (lshPreview) lshPreview.dispose();
+  lshPreview = null;
+  const cv = $('#lshPrev');
+  if (!cv) return;
+  $('#lshPrevNote').textContent = 'Loading the character…';
+  lshPreview = startLoadPreview({ canvas: cv, stageBox: $('#lshPrev3d'), archive: arc, live: lshLive,
+    onNote: (m) => { $('#lshPrevNote').textContent = m; },
+    // the name dragged on the preview: its position fields take the new place (Save scene writes it)
+    onNameMove: (x, y) => {
+      for (const [i, v] of [[0, x], [1, y]]) {
+        const inp = document.querySelector(`#lshScene input[data-key="CharacterDisplayNamePos"][data-i="${i}"]`);
+        if (inp) inp.value = v.toFixed(1);
+      }
+    } });
+  if (window.RDR) window.RDR.lshPreview = lshPreview;
+  const o = lshPreview.opts;
+  o.wide = $('#lshPrevWide').checked;
+  o.film = $('#lshPrevFilm').checked;
+  o.keepName = $('#lshPrevKeep').checked;
+  o.anim = $('#lshPrevAnim').value || 'loop';
+  o.shot = +$('#lshPrevShot').value;
+  o.loaded = +$('#lshPrevLoad').value < 0 ? -1 : +$('#lshPrevLoad').value / 100;
+  $('#lshPrevPlay').textContent = '❚❚';
+}
+if ($('#lshPrev')) {
+  $('#lshPrevPlay').onclick = () => {
+    if (!lshPreview) return;
+    lshPreview.opts.playing = !lshPreview.opts.playing;
+    $('#lshPrevPlay').textContent = lshPreview.opts.playing ? '❚❚' : '▶';
+  };
+  $('#lshPrevRestart').onclick = () => lshPreview && lshPreview.restart();
+  $('#lshPrevShot').onchange = () => { if (lshPreview) lshPreview.opts.shot = +$('#lshPrevShot').value; };
+  $('#lshPrevAnim').onchange = () => {
+    if (!lshPreview) return;
+    lshPreview.opts.anim = $('#lshPrevAnim').value;
+    lshPreview.refreshCharacter();
+  };
+  $('#lshPrevLoad').oninput = () => {
+    const v = +$('#lshPrevLoad').value;
+    $('#lshPrevLoadTxt').textContent = v < 0 ? 'auto' : v + '%';
+    if (lshPreview) lshPreview.opts.loaded = v < 0 ? -1 : v / 100;
+  };
+  $('#lshPrevWide').onchange = () => { if (lshPreview) lshPreview.opts.wide = $('#lshPrevWide').checked; };
+  $('#lshPrevFilm').onchange = () => { if (lshPreview) lshPreview.opts.film = $('#lshPrevFilm').checked; };
+  $('#lshPrevKeep').onchange = () => { if (lshPreview) lshPreview.opts.keepName = $('#lshPrevKeep').checked; };
+  // a new character or loop animation picked: the 3D view loads it (before it is saved)
+  for (const id of ['#lshChar', '#lshLoop', '#lshEnd']) $(id).addEventListener('change', () => lshPreview && lshPreview.refreshCharacter());
+  for (const id of ['#lshWLoopRH', '#lshWLoopLH', '#lshWEndRH', '#lshWEndLH']) $(id).addEventListener('change', () => lshPreview && lshPreview.refreshWeapon());
+  setInterval(() => {
+    if (lshPreview && $('#lshPrevShotTxt')) $('#lshPrevShotTxt').textContent = `shot ${lshPreview.shot + 1}`
+      + ` · ${lshPreview.look === 'xbox' ? 'Xbox' : 'PS2'} colours`;
+  }, 250);
 }
 let lshOptions = null;
 let lshInitial = null;
+// the lines under the name (2026-12-09): CharacterDisplayLine1..8 in the .lsh
+let lshLines = [];
+function lshRenderLines() {
+  const box = $('#lshLines');
+  if (!box) return;
+  box.innerHTML = '';
+  lshLines.forEach((txt, k) => {
+    const row = el('div');
+    row.style.cssText = 'display:flex;gap:6px;align-items:center';
+    const tag = el('span', 'dim', `line ${k + 1}`);
+    tag.style.cssText = 'font-size:11px;width:44px';
+    const inp = el('input');
+    inp.maxLength = 31;
+    inp.style.width = '280px';
+    inp.value = txt;
+    inp.placeholder = 'a line under the name';
+    inp.oninput = () => { lshLines[k] = inp.value; };
+    const mk = (label, tip, fn) => { const b = el('button', 'ghost', label); b.title = tip; b.style.cssText = 'padding:1px 7px'; b.onclick = fn; return b; };
+    row.append(tag, inp,
+      mk('↑', 'Move up', () => { if (k > 0) { [lshLines[k - 1], lshLines[k]] = [lshLines[k], lshLines[k - 1]]; lshRenderLines(); } }),
+      mk('↓', 'Move down', () => { if (k < lshLines.length - 1) { [lshLines[k + 1], lshLines[k]] = [lshLines[k], lshLines[k + 1]]; lshRenderLines(); } }),
+      mk('✕', 'Take this line out', () => { lshLines.splice(k, 1); lshRenderLines(); }));
+    box.append(row);
+  });
+  const add = $('#lshAddLine');
+  if (add) add.disabled = lshLines.length >= ((lshInfo && lshInfo.max_lines) || 8);
+}
+if ($('#lshAddLine')) $('#lshAddLine').onclick = () => {
+  lshLines.push('');
+  lshRenderLines();
+  const ins = $('#lshLines').querySelectorAll('input');
+  if (ins.length) ins[ins.length - 1].focus();
+};
 // what each section of the tab holds now (to tell which ones were changed)
 function lshCollect() {
   const scene = {};
@@ -12219,7 +13051,8 @@ function lshCollect() {
   return {
     time: { seconds: $('#lshSeconds').value },
     character: { code: $('#lshChar').value, own_pose: $('#lshOwnPose').checked },
-    name: { name: $('#lshName').value },
+    name: { name: $('#lshName').value, lines: lshLines.map((x) => x.trim()).filter(Boolean),
+            line_gap: parseFloat($('#lshLineGap').value) || 0, line_scale: parseFloat($('#lshLineScale').value) || 0 },
     anims: { loop: $('#lshLoop').value, end: $('#lshEnd').value },
     weapon: { weapon: $('#lshWeapon').value },
     wanims: { wanims: w },
@@ -12923,7 +13756,6 @@ const PALETTE = [
    () => showTab('rules')],
   ['Voices & music', 'Every spoken line, searchable by what is said',
    () => { showTab('audio'); setAudioView('streams'); }],
-  ['Settings', 'Find one setting across the whole disc', () => showTab('fields')],
   ['Archives', 'Browse archives and see where there is room',
    () => { showTab('archives'); setArcView('files'); }],
   ['Room to build', 'Slot headroom per level',
@@ -13053,6 +13885,7 @@ function showTab(name) {
     if (level && sel && [...sel.options].some((o) => o.value === level.archive)) sel.value = level.archive;
     refreshLoadShow();
   }
+  if (name === 'cutscenes') window.rdrCutscenes?.open(); else window.rdrCutscenes?.leave();
   if (name !== 'music') stopLevelMusic();
   if (name === 'music') {
     const sel = $('#musLevel');
@@ -14129,8 +14962,9 @@ async function pickRecompFolder(key) {
   const d = await api.pick_any_folder(cur);
   if (!d) return;
   try {
-    await post('de_x_xbox_set', key === 'exe' ? { exe: d } : { assets: d });
+    const r = await post('de_x_xbox_set', key === 'exe' ? { exe: d } : { assets: d });
     toast(key === 'exe' ? 'Xbox recomp: ' + d : 'Xbox game files: ' + d, 'good');
+    recompToast(r);
   } catch (e) { toast(e.message, 'bad'); }
   appSetupRefresh();
 }
@@ -14913,6 +15747,14 @@ $('#btnNwOpen').onclick = () => { $('#nwPanel').style.display = 'flex'; };
 $('#btnNwClose').onclick = () => { $('#nwPanel').style.display = 'none'; };
 $('#btnNwWrite').onclick = writeNewWeapon;
 $('#crFilter').oninput = loadCreatures;
+// Show animals (2026-12-09): kept between sessions
+if ($('#crAnimals')) {
+  try { $('#crAnimals').checked = localStorage.getItem('rdr.crAnimals') !== '0'; } catch { /* no storage */ }
+  $('#crAnimals').onchange = () => {
+    try { localStorage.setItem('rdr.crAnimals', $('#crAnimals').checked ? '1' : '0'); } catch { /* no storage */ }
+    loadCreatures();
+  };
+}
 $('#btnCrSave').onclick = saveCreature;
 $('#btnCrReset').onclick = () => {
   if (!crCurrent) return;
@@ -15062,7 +15904,7 @@ addEventListener('keydown', (e) => {
 
   // Arrow / PgUp / PgDn nudge the whole selection by a fixed step -- much
   // easier than dragging when you want an exact offset.
-  if (selection.size && !walk.on && !trackLayout) {
+  if (selection.size && !walk.on) {
     const step = e.shiftKey ? 1.0 : 0.1;
     const d = { ArrowLeft: [-step, 0, 0], ArrowRight: [step, 0, 0],
                 ArrowUp: [0, 0, -step], ArrowDown: [0, 0, step],
@@ -15089,7 +15931,9 @@ addEventListener('keydown', (e) => {
         const p = [n.pos[0] + d[0], n.pos[1] + d[1], n.pos[2] + d[2]];
         n.pos = p;
         const o = meshes.get(u);
-        if (o) o.position.set(p[0], p[1] + (o.userData.yOffset || 0), p[2]);
+        const lo = frameOffsetOf(u);
+        if (o) o.position.set(p[0] + lo[0], p[1] + (o.userData.yOffset || 0) + lo[1], p[2] + lo[2]);
+        if (o && trackLayout) o.userData.base = [p[0], p[1] + (o.userData.yOffset || 0), p[2]];
         changes.push({ uid: u, pos: p });
       }
       if (changes.length) {
@@ -15139,8 +15983,27 @@ addEventListener('keydown', (e) => {
 // correctly overall while some multi-axis joints may twist until that is
 // settled -- which is why the order is selectable here.
 let animPlayer = null;
+let animFly = null;                    // its camera flown as the cutscenes' is (flycam.js)
+let animOver = false;                  // the mouse is over it, or was pressed in it last: the keys are its
+addEventListener('pointerdown', (e) => { animOver = !!$('#animStage')?.contains(e.target); }, true);
 let animLoadedArchive = null;
 let animCurrent = null;
+// Puppet shows: a pseudo archive in the list. Their clips are <track>_pup_<show>.anim, made by the server from the
+// show's .iani; skeletons and models come from SWAT.DAT, as for any clip.
+const PUP_ARC = '@pupshows';
+let animPupLabels = {};                // clip -> "show › Actor (code)"
+let animPupShows = [];                 // [{show, level, title, seconds, tracks}]
+let animPupLevels = {};                // lvl_x -> its place in the campaign
+const animPupOpen = new Set();         // what is unfolded in the list
+let animPupLayer = null;               // the cutscene round the part that plays (pupscene.js)
+const animPupNice = (show) => show.replace(/^lvl_/, '').replace('_pupshow_', ' ');
+const PUP_THINGS = { rfl: 'Rifle', ptl: 'Pistol', pt2: 'Pistol', gat: 'Gatling gun', lso: 'Lasso', ls2: 'Lasso', bow: 'Bow',
+  wip: 'Whip', cof: 'Coffin', bay: 'Bayonet', sht: 'Shotgun', snp: 'Sniper rifle' };
+const animPupName = (t) => (t.kind !== 'prop' ? t.actor || t.name
+  : PUP_THINGS[t.name.replace(/\d+$/, '').toLowerCase()] || (t.actor || t.name).replace(/_lod_\d+$/i, ''));
+const animPupParts = (sh) => sh.tracks.filter((t) => t.kind === 'character' || (t.kind === 'prop' && t.floats >= 6)
+  || (t.kind === 'facial' && sh.level === 'fac'));
+const animDataArc = () => (animLoadedArchive === PUP_ARC ? 'SWAT.DAT' : animLoadedArchive);
 
 async function initAnimTab() {
   const arcSel = $('#animArc');
@@ -15158,6 +16021,8 @@ async function initAnimTab() {
         const o = el('option', null, a);
         o.value = a;
         arcSel.append(o);
+        // the puppet shows (cutscenes): each character's part as a clip (rdrstudio/pupshow.py)
+        if (a === 'SWAT.DAT') { const p = el('option', null, 'Puppet shows (cutscenes)'); p.value = PUP_ARC; arcSel.append(p); }
       }
     } catch (e) { $('#animMsg').textContent = 'Could not list archives: ' + e.message; }
     arcSel.onchange = () => loadAnimList(arcSel.value);
@@ -15222,6 +16087,7 @@ async function initAnimTab() {
       animPlayer.pause();
       $('#animPlay').textContent = 'Play';
       animPlayer.setFrame(+$('#animScrub').value);
+      $('#animFrameLbl').textContent = `key ${animPlayer.frame + 1} / ${animPlayer.info.keys}`;
     };
     $('#animExportBtn').onclick = exportCurrentAnim;
     $('#animExportGlbBtn').onclick = exportAnimWithModel;
@@ -15236,6 +16102,130 @@ async function initAnimTab() {
     };
   }
   if (animLoadedArchive == null) loadAnimList(arcSel.value || 'SWAT.DAT');
+}
+
+// ---- a cutscene around one of its parts
+function animPupWant(id) { try { return localStorage.getItem('rdr.animpup.' + id) === '1'; } catch { return false; } }
+
+function animPupWire() {
+  if (animPupWire.done) return;
+  animPupWire.done = true;
+  for (const id of ['People', 'Things', 'Map', 'Cam']) {
+    const c = $('#animPup' + id);
+    c.checked = animPupWant(id);
+    c.onchange = () => {
+      try { localStorage.setItem('rdr.animpup.' + id, c.checked ? '1' : '0'); } catch { /* private mode */ }
+      animPupApply();
+    };
+  }
+  $('#animPupEdit').onclick = () => {
+    const [track, show] = animCurrent.replace(/\.anim$/i, '').split('_pup_');
+    showTab('cutscenes');
+    window.rdrCutscenes?.show(show, track, animPlayer?.frame || 0);
+  };
+  $('#animPupBack').onclick = async () => {
+    const [track, show] = animCurrent.replace(/\.anim$/i, '').split('_pup_');
+    try {
+      await post('cutscenes_set', { show, put_back: [track] });
+      animPupDrop();
+      playAnim(animCurrent);
+      toast('The part is the game\'s own again.', 'good');
+    } catch (e) { toast(e.message, 'bad'); }
+  };
+}
+
+// Level > Cutscenes' "Show in Animations tab": this part of this cutscene, with everything of the scene as it was ticked
+window.rdrShowPuppet = async (show, track, frame) => {
+  showTab('anim');
+  const arcSel = $('#animArc');
+  for (let i = 0; i < 80 && ![...arcSel.options].some((o) => o.value === PUP_ARC); i++) await new Promise((r) => setTimeout(r, 100));
+  if (animLoadedArchive !== PUP_ARC) { arcSel.value = PUP_ARC; await loadAnimList(PUP_ARC); }
+  const sh = animPupShows.find((x) => x.show === show);
+  if (!sh) return toast('That cutscene has no parts to play there.', 'bad');
+  animPupOpen.add(sh.level).add(show);
+  await playAnim(`${track}_pup_${show}.anim`);
+  for (let i = 0; i < 60 && animPupLayer?.show !== show; i++) await new Promise((r) => setTimeout(r, 100));
+  if (frame && animPlayer) animPlayer.setFrame(frame);
+  $('#animList .sel')?.scrollIntoView({ block: 'center' });
+};
+
+// the camera leaves the scene's own: what it saw is where the free look starts
+function animTakeCamera() {
+  const player = animPlayer, c = $('#animPupCam');
+  if (!player?.three.camera.userData.pup) return;
+  c.checked = false;
+  try { localStorage.setItem('rdr.animpup.Cam', '0'); } catch { /* private mode */ }
+  player.three.camera.userData.pup = false;
+  player.three.camera.fov = 45;
+  player.three.camera.updateProjectionMatrix();
+  player.three.controls.enabled = true;
+}
+
+function animPupDrop() { animPupLayer?.dispose(); animPupLayer = null; }
+
+async function animPupApply() {
+  const layer = animPupLayer, player = animPlayer;
+  if (!layer || !player) return;
+  const want = { people: $('#animPupPeople').checked, things: $('#animPupThings').checked, map: $('#animPupMap').checked };
+  const note = $('#animPupNote');
+  note.textContent = (want.map && !layer.level && (layer.d.place?.archive || layer.d.place?.set)) ? 'Reading the map…' : 'Reading…';
+  try {
+    await layer.set(want);
+    if (layer !== animPupLayer) return;
+    note.textContent = want.map ? (layer.d.place?.note || '') : '';
+  } catch (e) { note.textContent = 'The map could not be read: ' + e.message; }
+  player.three.grid.visible = !(want.map && layer.level);
+  player.three.scene.background = want.map && layer.level ? new THREE.Color(0x39434d) : null;   // else the page shows through leaves
+  if (!$('#animPupCam').checked && player.three.camera.userData.pup) {          // back from the scene's camera to a free look
+    player.three.camera.userData.pup = false;
+    player.three.camera.fov = 45;
+    player.three.camera.updateProjectionMatrix();
+    player.three.controls.enabled = true;
+    player.reframe();
+  }
+  player.redraw();
+}
+
+async function animPupAttach(clip) {
+  if (animLoadedArchive !== PUP_ARC || !animPlayer) { animPupDrop(); return; }
+  animPupWire();
+  const [track, show] = clip.replace(/\.anim$/i, '').split('_pup_');
+  if (animPupLayer?.show !== show) {
+    animPupDrop();
+    const { d, data } = await loadShow(show);
+    if (animCurrent !== clip || !animPlayer) return;
+    animPupLayer = new PupLayer(show, d, data, () => animPlayer?.redraw());
+  }
+  const layer = animPupLayer, player = animPlayer;
+  const me = layer.d.tracks.find((t) => t.name === track);
+  layer.except = me?.kind === 'character' ? track : layer.d.talking ? layer.d.talking : null;     // the part itself plays on the player's own model
+  const face = me?.kind === 'facial' ? me : layer.faceOf(track);
+  $('#animPupBack').style.display = (layer.d.replaced || []).includes(track) ? '' : 'none';
+  const cam = player.three.camera;
+  cam.far = 4000;
+  cam.updateProjectionMatrix();
+  player.three.scene.add(layer.group);
+  // a free look starts where the scene's camera stands, at the one who plays: the whole clip's extent has the times they
+  // wait somewhere out of sight in it, and framed that the view was of nothing
+  const spot = layer.spot(track);
+  if (spot && !player.three.camera.userData.pup) {
+    const c = cam.clone();
+    if (layer.look(spot.frame, c)) {
+      if (c.position.distanceTo(spot.at) > 12) c.position.sub(spot.at).setLength(5).add(spot.at);
+      player.lookFrom(c.position, spot.at);
+    }
+    if (spot.frame && player.frame < spot.frame) player.setFrame(spot.frame);
+  }
+  player.setHook((k) => {
+    layer.pose(k);
+    if (face) player.setFace(layer.data, layer.k * layer.d.stride + face.offset, face.floats);
+    if (!($('#animPupCam').checked || layer.d.talking) || !layer.look(k, cam)) return false;
+    cam.userData.pup = true;
+    player.three.controls.enabled = false;
+    return true;
+  });
+  if (me?.kind === 'prop' && !$('#animPupThings').checked) $('#animPupThings').checked = true;     // it is one of them
+  await animPupApply();
 }
 
 // Jump to the Animation tab with a specific clip loaded and playing. Used by
@@ -15370,9 +16360,39 @@ function animImportNotesHtml(rep) {
 // importers use. The dry run is what makes the slot check meaningful: most
 // .anim entries are deflated, and different bytes compress differently, so
 // "the same length" is not the same as "still fits".
+// A cutscene's part back from Blender: kept with the cutscene edits (Build (Xbox) writes them; Put back drops it)
+async function importPupPart(file, name, bvh) {
+  const body = { name, bvh, skeleton: $('#animSkel').value || undefined };
+  animIoReport(`Checking ${animEsc(file.name)}…`);
+  try {
+    const dry = await post('pup_import', { ...body, dry: true });
+    if (!dry.changed_samples) return animIoReport('That file is the part as it already is: nothing to write.', 'good');
+    animIoReport(`<b>${animEsc(file.name)}</b> → ${animEsc(animPupLabels[name] || name)}<br>${dry.changed_samples.toLocaleString()} of `
+      + `${dry.total_samples.toLocaleString()} values change.`
+      + (dry.given === dry.frames ? '' : `<br>It has ${dry.given} frames, the cutscene ${dry.frames}: `
+        + (dry.given > dry.frames ? 'the rest is cut off.' : 'the last one is held to the end.'))
+      + '<div class="muted" style="margin-top:5px">Nothing has been written yet.</div>');
+    const go = el('button', 'primary', 'Write it');
+    go.style.cssText = 'font-size:11px;margin-top:6px;width:100%';
+    go.onclick = async () => {
+      go.disabled = true;
+      try {
+        await post('pup_import', body);
+        animIoReport('In the cutscene. Build (Xbox) puts it in the game; the PS2 keeps its own for now.', 'good');
+        const sh = animPupShows.find((x) => name.endsWith('_pup_' + x.show + '.anim'));
+        if (sh) sh.edited = true;
+        animPupDrop();
+        if (animCurrent === name) playAnim(name);
+      } catch (e) { animIoReport(`<b>Refused.</b><br>${animEsc(e.message)}`, 'bad'); }
+    };
+    $('#animIoReport').append(go);
+  } catch (e) { animIoReport(`<b>Refused.</b><br>${animEsc(e.message)}`, 'bad'); }
+}
+
 async function importAnimFile(file) {
   const name = animCurrent;
   const text = await file.text();
+  if (animLoadedArchive === PUP_ARC) return importPupPart(file, name, text);
   // NO euler here. This used to send the EXPORT dropdown's order as an
   // assertion the incoming file had to match, which refused every clip that
   // had been through Blender: Blender writes the channel order of the
@@ -15456,7 +16476,35 @@ let animTruncated = false;
 async function loadAnimList(archive) {
   animLoadedArchive = archive;
   $('#animList').innerHTML = '<div class="pad muted">Loading…</div>';
+  $('#animList').style.minHeight = archive === PUP_ARC ? '46vh' : '120px';
   $('#animSkel').innerHTML = '';
+  if (archive === PUP_ARC) {
+    try {
+      const [d, cat] = await Promise.all([api('pupshows'), api('levels').catch(() => [])]);
+      animPupLabels = {};
+      animClips = [];
+      animPupShows = (d.shows || []).filter((sh) => animPupParts(sh).length);
+      animPupLevels = {};
+      (Array.isArray(cat) ? cat : []).forEach((e, i) => {
+        const base = String(e.archive || '').split('/').pop().replace(/\.DAT$/i, '').toLowerCase();
+        if (/^LVLS_SNG/i.test(e.archive)) animPupLevels['lvl_' + base] ||= i;
+      });
+      for (const sh of animPupShows) {
+        if (sh.level === 'fac') sh.title ||= sh.face;
+        for (const t of animPupParts(sh)) {
+          const clip = `${t.name}_pup_${sh.show}.anim`;
+          animClips.push(clip);
+          animPupLabels[clip] = `${sh.show.replace(/^lvl_/, '').replace('_pupshow_', ' show ')} › ${animPupName(t)} (${t.name}), ${sh.seconds} s`;
+        }
+      }
+      animTruncated = false;
+      renderAnimList();
+    } catch (e) {
+      $('#animList').innerHTML = '';
+      $('#animMsg').textContent = 'Could not read the puppet shows: ' + e.message;
+    }
+    return;
+  }
   try {
     // Query the two extensions separately with the toc's own `q` filter. The
     // toc route caps its reply at 4,000 rows, and SWAT.DAT holds 47,115 files
@@ -15486,11 +16534,58 @@ async function loadAnimList(archive) {
   }
 }
 
+// The cutscenes' parts: level > cutscene > who and what is in it. A filter unfolds what it finds.
+function renderPupTree(box, f) {
+  const levels = new Map();
+  for (const sh of animPupShows) (levels.get(sh.level) || levels.set(sh.level, []).get(sh.level)).push(sh);
+  const name = (l) => levels.get(l)[0].level_name || l;
+  const at = (l) => animPupLevels[l] ?? Math.min(900, ...Object.entries(animPupLevels)
+    .filter(([k]) => l.startsWith(k) || k.slice(0, 10) === l.slice(0, 10)).map(([, i]) => i + 0.5));   // tombsher after tomb
+  const keys = [...levels.keys()].sort((a, b) => at(a) - at(b) || a.localeCompare(b));
+  const line = (key, depth, text, sub, kids) => {
+    const open = kids && (f || animPupOpen.has(key));
+    const row = el('div', 'row' + (key === animCurrent ? ' sel' : ''));
+    row.style.paddingLeft = 8 + depth * 14 + 'px';
+    row.append(el('span', 'nm', (kids ? (open ? '▾ ' : '▸ ') : '') + text));
+    if (sub) { const s = el('span', 'muted', sub); s.style.cssText = 'font-size:11px;margin-left:6px'; row.append(s); }
+    box.append(row);
+    if (kids) row.onclick = () => { animPupOpen[animPupOpen.has(key) ? 'delete' : 'add'](key); renderAnimList(); };
+    if (open) kids();
+    return row;
+  };
+  let any = false;
+  const hit = (...t) => !f || t.join(' ').toLowerCase().includes(f);
+  for (const l of keys) {
+    const shows = levels.get(l).filter((sh) => hit(l, name(l), sh.show, animPupNice(sh.show), sh.title)
+      || animPupParts(sh).some((t) => hit(t.name, t.actor)));
+    if (!shows.length) continue;
+    any = true;
+    line(l, 0, name(l), `${shows.length} cutscene${shows.length === 1 ? '' : 's'}`, () => {
+      for (const sh of shows) {
+        line(sh.show, 1, sh.title || animPupNice(sh.show), `${sh.title ? animPupNice(sh.show) + ', ' : ''}${sh.seconds} s${sh.edited ? ', edited' : ''}`, () => {
+          for (const t of animPupParts(sh)) {
+            const clip = `${t.name}_pup_${sh.show}.anim`;
+            const row = line(clip, 2, animPupName(t), animPupName(t) === t.name ? '' : t.name);
+            row.onclick = () => playAnim(clip);
+          }
+          if (sh.tracks.some((t) => t.kind === 'camera')) {
+            const row = line(sh.show + '|camera', 2, 'Camera', 'opens in Level › Cutscenes');
+            row.onclick = () => { showTab('cutscenes'); window.rdrCutscenes?.show(sh.show, 'camera'); };
+          }
+        });
+      }
+    });
+  }
+  if (!any) box.append(el('div', 'pad muted', 'No cutscene matches that filter.'));
+}
+
 function renderAnimList() {
   const box = $('#animList');
   const f = ($('#animFilter').value || '').toLowerCase();
   box.innerHTML = '';
-  const shown = animClips.filter((n) => !f || n.toLowerCase().includes(f));
+  if (animLoadedArchive === PUP_ARC && animPupShows.length) return renderPupTree(box, f);
+  const shown = animClips.filter((n) => !f || n.toLowerCase().includes(f)
+    || (animPupLabels[n] || '').toLowerCase().includes(f));
   if (!shown.length) {
     box.append(el('div', 'pad muted',
       animClips.length ? 'No clip matches that filter.'
@@ -15499,7 +16594,7 @@ function renderAnimList() {
   }
   for (const n of shown) {
     const row = el('div', 'row' + (n === animCurrent ? ' sel' : ''));
-    row.append(el('span', 'nm', n.replace(/\.anim$/i, '')));
+    row.append(el('span', 'nm', animLoadedArchive === PUP_ARC ? (animPupLabels[n] || n) : n.replace(/\.anim$/i, '')));
     row.onclick = () => playAnim(n);
     box.append(row);
   }
@@ -15653,7 +16748,7 @@ async function applyAnimModel() {
     rig = await api(`character_rig?archive=${encodeURIComponent(arc)}`
       + `&name=${encodeURIComponent(file)}&lod=0`
       + `&skel=${encodeURIComponent($('#animSkel').value || '')}`
-      + `&skel_archive=${encodeURIComponent(animLoadedArchive || '')}`);
+      + `&skel_archive=${encodeURIComponent(animDataArc() || '')}${animLoadedArchive === PUP_ARC ? '&face=1' : ''}`);
   } catch (e) {
     animPlayer.clearModel();
     note.textContent = `${file} would not decode: ${e.message}`;
@@ -15713,11 +16808,13 @@ async function applyAnimModel() {
 async function playAnim(clip) {
   animCurrent = clip;
   renderAnimList();
-  const arc = animLoadedArchive;
+  const pup = animLoadedArchive === PUP_ARC;
+  const arc = animDataArc();
   const msg = $('#animMsg');
-  msg.textContent = 'Decoding…';
-  if (animPlayer) { animPlayer.dispose(); animPlayer = null; }
+  msg.textContent = pup ? 'Reading the show…' : 'Decoding…';
+  if (animPlayer) { animFly?.dispose(); animFly = null; animPlayer.dispose(); animPlayer = null; }
   $('#animStage').innerHTML = '';
+  $('#animPupBar').style.display = pup ? 'flex' : 'none';          // before the player: it takes the size the stage has
   for (const id of ['#animPlay', '#animScrub', '#animEuler'])
     $(id).disabled = true;
   // The model panel describes a character standing in the view. With the view
@@ -15730,8 +16827,8 @@ async function playAnim(clip) {
     let candidates = [];
     let info = null;
     try {
-      info = await api(`anim?archive=${encodeURIComponent(arc)}`
-        + `&name=${encodeURIComponent(clip)}`);
+      info = await api(pup ? `pup_track?name=${encodeURIComponent(clip)}`
+        : `anim?archive=${encodeURIComponent(arc)}` + `&name=${encodeURIComponent(clip)}`);
       // ok:false does not mean "no skeletons" -- the server names what fits a
       // clip even when it will not decode it. All three codecs decode on both
       // sides now (cm2, cmp and the uncompressed one), so this is the rare
@@ -15782,6 +16879,7 @@ async function playAnim(clip) {
     // ...unless a preferred skeleton fits: it comes first (a hand pick in the dropdown still wins that once).
     const prefSkel = animPrefSkel(candidates);
     skelSel.value = (animSkelPicked && candidates.includes(keep)) ? keep
+      : pup ? (candidates[0] || '')                 // a cutscene's part: its own character's, whatever was open before
       : prefSkel || (candidates.includes(keep) ? keep : (candidates[0] || ''));
     animSkelPicked = false;
     skelSel.disabled = candidates.length < 2;
@@ -15800,7 +16898,8 @@ async function playAnim(clip) {
 
 
     const [animBuf, skelText] = await Promise.all([
-      fetch(`/api/file.bin?archive=${encodeURIComponent(arc)}`
+      fetch(pup ? `/api/pup_track.bin?name=${encodeURIComponent(clip)}`
+        : `/api/file.bin?archive=${encodeURIComponent(arc)}`
         + `&name=${encodeURIComponent(clip)}`).then((r) => r.arrayBuffer()),
       // Not file.bin: a rig the picker offers is not always a file. Accessory
       // rigs are a slice of a character's own .skel, offered as
@@ -15832,6 +16931,10 @@ async function playAnim(clip) {
           $('#animFrameLbl').textContent = `key ${k + 1} / ${i.keys}`;
         } });
 
+    const stage = $('#animStage');
+    stage.onpointerenter = () => { animOver = true; };
+    animFly = flyCam({ el: stage.querySelector('canvas'), camera: animPlayer.three.camera, controls: animPlayer.three.controls,
+                       take: animTakeCamera, draw: () => {}, active: () => animOver && $('#tab-anim').classList.contains('on') });
     const i = animPlayer.info;
     for (const id of ['#animPlay', '#animScrub', '#animEuler', '#animExportBtn', '#animExportGlbBtn'])
       $(id).disabled = false;
@@ -15852,7 +16955,7 @@ async function playAnim(clip) {
              ? '' : 's'} available.` : '')
       + (skelNote ? ` ${skelNote}` : '');
     msg.innerHTML =
-      `Playing <b>${clip}</b>: ${i.frames} frames, ${i.channels} channels, `
+      `Playing <b>${pup ? (animPupLabels[clip] || clip) : clip}</b>: ${i.frames} frames, ${i.channels} channels, `
       + `${i.keys} keys at ${i.keyRate}/s. F frames the view.`;
     msg.title = 'If a joint twists, try another Euler order.';
 
@@ -15860,6 +16963,7 @@ async function playAnim(clip) {
     // separately so a model that will not decode leaves the clip playing on
     // the skeleton rather than taking the whole view down with it.
     await fillAnimModels(arc, i.bones, clip, skelSel.value);
+    await animPupAttach(clip);
   } catch (e) {
     msg.textContent = 'Could not play this clip: ' + e.message;
     // The note describes the pose on screen; with no pose it must not keep
@@ -15875,6 +16979,7 @@ window.__rdr = {
   renderGroup, setRenderMode, get renderInfo() { return renderInfo; },
   get levelEvents() { return levelEvents; }, loadLevelEvents, openSheet,
   castGroup, loadCast, get castInfo() { return castInfo; },
+  get pupLayer() { return animPupLayer; }, get animPlayer() { return animPlayer; },
   get level() { return level; },
   get selected() { return selected; },
   select, buildLevel, reloadLevel, frameLevel,
@@ -16992,8 +18097,18 @@ for (const [sel, contSel, rowSel] of FILTERS) {
     nodeOf, select, focusOn, reloadLevel, refreshHistory, renderInspector,
     showCreatureModel, renderCharacterParts,
     surfacePoint, setPlaceMode, openTextFile, typeInfo, loadCapacity,
-    loadLevelByRef, levelQuery, pushChange, pushChanges, renderAttributes,
+    loadLevelByRef, levelQuery, pushChange, pushChanges, renderAttributes, doorPlaceFor, doorAreaName,
+    get levelEvents() { return levelEvents; },
     addInspectorSection, watchButtons, loadToc,
+    // another tab changed a level's files (Sub Area Links: a door or a level removed): the editor reads them again
+    // and the Build button looks again (2026-12-09: a removed door stayed in the 3D editor)
+    levelFilesChanged: async (archive) => {
+      if (level && String(level.archive).toUpperCase() === String(archive).toUpperCase()) {
+        eventsFor = null;
+        try { await reloadLevel(true); } catch (e) { console.error(e); }
+      }
+      refreshDiscState().catch(() => {});
+    },
     // the collision creator, for scripts and tests
     coll: { state: () => cc(), startDraft: ccStartDraft, saveDraft: ccSaveDraft, beginShell: ccBeginShell,
             deleteFaces: ccDeleteFaces, saveCorners: ccSaveCorners, removeShell: ccRemoveShell, undo: ccUndo,
@@ -17013,6 +18128,19 @@ for (const [sel, contSel, rowSel] of FILTERS) {
     get currentArchive() { return currentArc; },
     // After the Data Editor writes the disc: new levels (new .dat files) and new
     // characters show in the level list, Creatures and the character views.
+    // Game: PS2 / Xbox switched (xboxmode.js): the level list read again for the game picked, and the open level
+    // (its area too) loaded again from that game, the camera kept -- so the editor shows the same level's console
+    // counterpart instead of the other game's copy (2026-12-09, asked)
+    async sideChanged() {
+      levelCatalog = [];
+      try { await loadLevels(); } catch (e) { console.error('[sideChanged]', e); }
+      if (!level || !level.archive) return;
+      const which = (window.rdrPlatform && window.rdrPlatform() === 'xbox') ? 'Xbox' : 'PS2';
+      try {
+        buildLevel(await api('level?' + levelQuery(level.archive, level.manifest, level.area || null)), false, true);
+        toast(`The level editor now shows ${level.name || level.archive} for the ${which}.`, 'good');
+      } catch (e) { toast(`${level.archive} could not be loaded for the ${which}: ` + e.message, 'bad'); }
+    },
     async refreshLists() {
       levelCatalog = [];
       crData = null;
@@ -17024,7 +18152,7 @@ for (const [sel, contSel, rowSel] of FILTERS) {
     animModelState() {
       if (!animModelLast || !animPlayer || !animPlayer.modelInfo || !animSkelTextLast) return null;
       return { ...animModelLast, skelText: animSkelTextLast, skelName: $('#animSkel').value,
-               order: $('#animEuler').value || 'YZX', archive: animLoadedArchive };
+               order: $('#animEuler').value || 'YZX', archive: animDataArc() };
     },
     // Add Character (dataeditor.js) reloads the creature list and opens the new one.
     async refreshCreatures(pick) {
@@ -17041,7 +18169,7 @@ for (const [sel, contSel, rowSel] of FILTERS) {
   const mods = qs.has('nomods') ? []
     : qs.get('mods') ? qs.get('mods').split(',')
     : ['transfer', 'nav', 'controls', 'cast', 'attrs', 'logic',
-       'versions', 'codemods', 'export', 'arcadd', 'animexport', 'dataeditor', 'ailogic',
+       'versions', /* @feature:codemods_tab */ 'codemods', /* @end:codemods_tab */ 'export', 'arcadd', 'animexport', 'dataeditor', 'ailogic',
        // Each of these drives one gated panel and the release build deletes
        // the file, so the name has to go with it -- an import() of a missing
        // module is caught and logged, which is a silence that reads exactly

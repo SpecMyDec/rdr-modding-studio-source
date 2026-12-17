@@ -392,6 +392,9 @@ class Xbox:
             if exe and not os.path.isfile(exe):
                 raise ValueError('There is no RDR.exe at %s' % exe)
             s['exe'] = exe
+            attach = exe
+        else:
+            attach = ''
         if assets is not None:
             assets = str(assets).strip().strip('"')
             if assets and not os.path.isdir(assets):
@@ -419,7 +422,25 @@ class Xbox:
         os.makedirs(self.de.home, exist_ok=True)
         with open(self._path(), 'w', encoding='utf-8') as f:
             json.dump(s, f, indent=1)
-        return self.state()
+        out = self.state()
+        if attach:
+            # attaching to a recomp: the Studio's recomp files go in when it has not got them (recomppatch.py)
+            out['recomp'] = self.recomp_ready(out)
+        return out
+
+    def recomp_ready(self, st=None):
+        """The recomp set up for the Studio's Xbox side: its mods folder loader and hooks put in when the RDR.exe
+        lacks them (the official release has neither). -> recomppatch status."""
+        from . import recomppatch
+        st = st or self.state()
+        log = getattr(self.de, '_log', print)
+        try:
+            r = recomppatch.ensure(st['exe'], st['assets'], st['running'], log)
+        except OSError as e:
+            r = {'state': 'error', 'message': 'The Studio could not put its recomp files in: %s' % e}
+        if r['state'] not in ('ok', 'dev'):
+            log('Recomp: ' + r['message'])
+        return r
 
     @staticmethod
     def out_dir(exe):
@@ -438,8 +459,9 @@ class Xbox:
         st = self.state()
         if not st['exe_ok']:
             raise ValueError('No Xbox game set: point the Studio at the recomp\'s RDR.exe (the Xbox switch, bottom right)')
+        r = self.recomp_ready(st)
         subprocess.Popen([st['exe']], cwd=os.path.dirname(st['exe']))
-        return {'ok': True, 'launched': st['exe']}
+        return {'ok': True, 'launched': st['exe'], 'recomp': r}
 
     # ------------------------------------------------------------------ which PS2 copies the Studio made
     def _made_path(self):
@@ -491,6 +513,7 @@ class Xbox:
             raise ValueError('No Xbox game set: point the Studio at the recomp\'s RDR.exe (the Xbox switch, bottom right)')
         if st['running']:
             raise ValueError('The Xbox game (RDR.exe) is running: quit it first (it reads the mods folder)')
+        self.recomp_ready(st)
         # the build writes into the recomp's game files (assets), as the PS2 build writes the working disc: the
         # unedited ones are read from their backup ("unedited assets", made now the first time) or the reference
         if not st['assets_ok']:
@@ -760,7 +783,7 @@ class Xbox:
         self._name_alternates(out, log)
         # Level > Load screen's MinLoadTime is the PS2 code mod's key: the recomp gets the seconds from
         # rdrstudio_hooks.cfg, so the Xbox's .xlsh is left as its own game reads it
-        from .loadhold import _KEY_RE, _KEEP_RE                 # (KeepCharacter: the recomp reads "loadorig")
+        from .loadhold import _KEY_RE, _KEEP_RE, LINE_RE        # (KeepCharacter: "loadorig"; the lines: "loadline")
         for arch in out:
             for inner in list(out[arch]):
                 if inner.lower().endswith('.xlsh'):
@@ -768,8 +791,35 @@ class Xbox:
                         txt = out[arch][inner].decode('latin-1')
                     except Exception:                           # noqa: BLE001
                         continue
-                    if _KEY_RE.search(txt) or _KEEP_RE.search(txt):
-                        out[arch][inner] = _KEEP_RE.sub('', _KEY_RE.sub('', txt)).encode('latin-1')
+                    if _KEY_RE.search(txt) or _KEEP_RE.search(txt) or LINE_RE.search(txt):
+                        out[arch][inner] = LINE_RE.sub('', _KEEP_RE.sub('', _KEY_RE.sub('', txt))).encode('latin-1')
+        # Remove load screens (Xbox): every single player level's load show black (hookmods.seamless; the recomp goes
+        # straight on to the next chapter, this leaves its loading a black screen)
+        try:
+            from . import hookmods as _hm, loadhold as _lh2
+            if _hm.seamless(self.de):
+                blacked = 0
+                for arch, info in tgt.archives.items():
+                    if not arch.lower().replace('\\', '/').startswith('lvls_sng/'):
+                        continue
+                    for inner in info.get('names', []):
+                        if not inner.lower().endswith('.xlsh'):
+                            continue
+                        cur = out.get(arch, {}).get(inner)
+                        if cur is None:
+                            cur = tgt.get(arch, inner)
+                        if cur is None:
+                            continue
+                        try:
+                            new = _lh2.blank_text(cur.decode('latin-1')).encode('latin-1')
+                        except Exception:                       # noqa: BLE001
+                            continue
+                        out.setdefault(arch, {})[inner] = new
+                        blacked += 1
+                if blacked:
+                    log('Remove load screens: %d load screen(s) made black' % blacked)
+        except Exception as ex:                                 # noqa: BLE001
+            log('Remove load screens: the load screens were not made black (%s)' % ex)
         # the Xbox game's own already: left out
         dropped = 0
         for arch in list(out):
@@ -806,7 +856,19 @@ class Xbox:
                     log('  ' + n)
             except Exception as ex:                             # noqa: BLE001
                 log('  %s: AI rooms not checked against its view data (%s)' % (arch, ex))
+        # Level > Cutscenes: movies played as their puppet shows, and edited shows (realtime.py)
+        from . import realtime as _rt
+        cuts, stms = _rt.state(self.de), {}
+        if cuts['on'] or cuts['edits']:
+            for m in cuts['on']:
+                b = _rt.movie_stm(self.de.s.vanilla, m) or _rt.movie_stm_xbox(st['backup'], m)
+                if b:
+                    stms[m] = b
+            cuts['on'] = _rt.put_in(per, tgt, cuts, stms, log)
+            stms = {m: b for m, b in stms.items() if m in cuts['on']}
         built = self._write_assets(per, tgt, st, log)
+        _rt.write_streams(st['assets'], self.de.cache, stms, log)
+        _rt.write_motion(st['assets'], st['backup'], self.de.cache, cuts['edits'], log)
         try:
             self._patch_streams(streams, st, log)
         except Exception as ex:                                 # noqa: BLE001
@@ -819,6 +881,16 @@ class Xbox:
         os.makedirs(dest, exist_ok=True)
         from . import hookmods as _hooks                       # the recomp's script hooks switched off (Script Hooks)
         _hooks.write_xbox(self.de, dest)
+        # a level chain's merged duel files (mods\RDR Modding Studio\chain_duels): the folder was just cleared, and
+        # without them Roy at dusk's duel never began in the chain (2026-12-13)
+        try:
+            from . import subdoors as _sd
+            for _arc, _lst in _sd.all_doors(self.de.home).items():
+                if _lst:
+                    _sd.write_chain_duels(self.de.s, _arc)
+                    log('  %s: the level chain\'s duel files written' % _arc)
+        except Exception as ex:                                 # noqa: BLE001
+            log('  the level chain\'s duel files were not written: %s' % ex)
         for name, b in leftover.items():
             with open(os.path.join(dest, name), 'wb') as f:
                 f.write(b)

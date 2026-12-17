@@ -21,8 +21,9 @@ PLATFORMS = ('ps2', 'xbox')
 # id, title, what it does, on the PS2, on the Xbox
 HOOKS = [
     ('trainer', 'Trainer',
-     'Noclip, Freeze World, Camera Lock and Slow-Mo (PS2) / Free Cam (Xbox), switched on and off in play with the '
-     'controller combos below. Flying: the left stick moves, Up / Down rise and sink, Fast / Slow change the speed.',
+     'Noclip, Freeze World, Camera Lock, Slow-Mo and Turbo (PS2) / Free Cam (Xbox), switched on and off in play with the '
+     'controller combos below. Flying: the left stick moves, Up / Down rise and sink, Fast / Slow change the speed. '
+     'PS2 level select: in the story book every chapter can be opened and started (left / right turn the pages).',
      True, True),
     ('lineup2', 'Second Showdown lineup',
      'A second page on the Showdown character select for the characters on lineup 2; L1 / R1 (Xbox: the bumpers or '
@@ -45,7 +46,7 @@ HOOKS = [
 ]
 HOOK_IDS = [h[0] for h in HOOKS]
 # the trainer on the PS2: these code mods (codemods.py) on the working disc's executable
-TRAINER_KEYS = ('noclip', 'freeze', 'camlock', 'slowmo')
+TRAINER_KEYS = ('noclip', 'freeze', 'camlock', 'slowmo', 'turbo', 'levelsel')
 
 # action, label, on the PS2, on the Xbox, default (the PS2 trainer's own)
 CONTROLS = [
@@ -53,6 +54,7 @@ CONTROLS = [
     ('freeze', 'Freeze World on / off', True, True, 'R3+TRIANGLE'),
     ('camlock', 'Camera Lock on / off', True, True, 'R3+CIRCLE'),
     ('slowmo', 'Slow-Mo on / off', True, False, 'R3+SQUARE'),
+    ('turbo', 'Turbo on / off', True, False, 'R3+CROSS'),
     ('freecam', 'Free Cam on / off', False, True, 'R3+SQUARE'),
     ('up', 'Fly up', True, True, 'CROSS'),
     ('down', 'Fly down', True, True, 'SQUARE'),
@@ -82,13 +84,15 @@ def _load(de):
         old = list(d.get('disabled', []))
         off = {'ps2': old, 'xbox': list(old)}
     controls = d.get('controls') if isinstance(d.get('controls'), dict) else {}
-    return {'off': {p: list(off.get(p, [])) for p in PLATFORMS}, 'controls': controls}
+    return {'off': {p: list(off.get(p, [])) for p in PLATFORMS}, 'controls': controls,
+            'seamless': bool(d.get('seamless'))}
 
 
 def _save(de, d):
     os.makedirs(de.home, exist_ok=True)
     with open(_path(de), 'w', encoding='utf-8') as f:
-        json.dump({'off': {p: sorted(set(d['off'][p])) for p in PLATFORMS}, 'controls': d['controls']}, f, indent=1)
+        json.dump({'off': {p: sorted(set(d['off'][p])) for p in PLATFORMS}, 'controls': d['controls'],
+                   'seamless': bool(d.get('seamless'))}, f, indent=1)
 
 
 # always on, not shown in the tab (the user's call, 2026-11-17): what a mod needs to show its characters and maps
@@ -164,6 +168,22 @@ def set_enabled(de, hook, platform, on):
     return listing(de)
 
 
+# Remove load screens (Xbox) (2026-12-09): a single player level's end goes straight on to the next chapter (the
+# recomp's src/game/seamless.cpp, "seamless" in rdrstudio_hooks.cfg: no results, save or shop screen) and the Xbox
+# build makes every single player level's load show black (xboxmode: loadhold.blank_text), so what is left between
+# two chapters is a short black screen while the next one loads.
+def seamless(de):
+    return _load(de)['seamless']
+
+
+def set_seamless(de, on):
+    d = _load(de)
+    d['seamless'] = bool(on)
+    _save(de, d)
+    write_xbox(de)
+    return bool(on)
+
+
 def set_control(de, action, combo):
     if action not in CONTROL_IDS:
         raise ValueError('no trainer control %r' % action)
@@ -175,6 +195,82 @@ def set_control(de, action, combo):
     _save(de, d)
     write_xbox(de)
     return listing(de)
+
+
+def _room_spot(de, arc, room):
+    """(x, y, z, reach) of the AI sub room box whose name hashes to `room`, in the archive's mods folder (or its .dat
+    folder of the Xbox side), or None. A box_AISUBROOM_<type>_<name>_01 hashes <name>."""
+    import re
+    from .doorwork import name_hash
+    try:
+        room = int(room)
+    except (TypeError, ValueError):
+        return None
+    parts = arc.lower().split('/')
+    for base in (de.mods, os.path.join(de.home, 'xbox_only')):
+        folder = os.path.join(base, *parts)
+        if not os.path.isdir(folder):
+            continue
+        for fn in os.listdir(folder):
+            if not fn.lower().endswith('.bxes'):
+                continue
+            try:
+                text = open(os.path.join(folder, fn), encoding='latin-1').read()
+            except OSError:
+                continue
+            for m in re.finditer(r'Box\s+box_AISUBROOM_[^_\s]+_(\S+?)_\d+\s*\{(.*?)\n\}', text, re.S):
+                if name_hash(m.group(1)) != room:
+                    continue
+                body = m.group(2)
+                w = re.search(r'width\s+(\S+)', body)
+                d = re.search(r'depth\s+(\S+)', body)
+                rows = re.findall(r'^\s*(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s*$', body, re.M)
+                if len(rows) < 4:
+                    continue
+                x, y, z = (float(v) for v in rows[3])
+                hw = (float(w.group(1)) if w else 2.0) / 2 + 1.0
+                hd = (float(d.group(1)) if d else 2.0) / 2 + 1.0
+                # the game's own door there (a .sub SubLevel's Enter: its point and Dist) -- the swap reaches exactly as
+                # far as the door does (2026-12-13: a 2.9 m reach around the room swapped the player 2.5 m out, where
+                # the door itself did not run: the user had to press a second time)
+                return _sub_enter_near([os.path.join(b, *parts) for b in (de.mods, os.path.join(de.home, 'xbox_only'))],
+                                       x, z, hw, hd)
+    return None
+
+
+def _sub_enter_near(folders, x, z, hw, hd):
+    """(x, y, z, dist) of a .sub SubLevel Enter point inside the box around (x, z) (the mod's .sub first), or None."""
+    import re
+    best = None
+    for folder in folders:
+        if best is not None or not os.path.isdir(folder):
+            continue
+        best = _sub_enter_in(folder, x, z, hw, hd)
+    return best
+
+
+def _sub_enter_in(folder, x, z, hw, hd):
+    import re
+    best = None
+    for fn in os.listdir(folder):
+        if not fn.lower().endswith('.sub'):
+            continue
+        try:
+            text = open(os.path.join(folder, fn), encoding='latin-1').read()
+        except OSError:
+            continue
+        for m in re.finditer(r'Enter\s*\{(.*?)\}', text, re.S):
+            body = m.group(1)
+            p = re.search(r'Pos\s+(\S+)\s+(\S+)\s+(\S+)', body)
+            dd = re.search(r'Dist\s+(\S+)', body)
+            if not p:
+                continue
+            ex, ey, ez = (float(v) for v in p.groups())
+            if abs(ex - x) <= hw and abs(ez - z) <= hd:
+                cand = (ex, ey, ez, float(dd.group(1)) if dd else 2.0)
+                if best is None or (ex - x) ** 2 + (ez - z) ** 2 < (best[0] - x) ** 2 + (best[2] - z) ** 2:
+                    best = cand
+    return best
 
 
 def write_xbox(de, folder=None):
@@ -199,10 +295,49 @@ def write_xbox(de, folder=None):
         for a, _l, _p, xb, _d in CONTROLS:
             if xb:
                 f.write('control %s %s\n' % (a, ctl[a]))
+        if seamless(de):
+            f.write('seamless\n')
+        try:                                                    # Sub Area Links: a door's character proportions
+            from .loadout import skel_all
+            for _arc, rooms in sorted(skel_all(de.home).items()):
+                for room, entry in sorted(rooms.items()):
+                    typ, skel = entry[0], entry[1]
+                    f.write('skelswap %s %s %s\n' % (room, typ, skel))
+                    # the player rebuilt as that character (the recomp's charswap; it takes over from skelswap)
+                    f.write('charswap %s %s\n' % (room, entry[2] if len(entry) > 2 and entry[2] else skel))
+                    # where the door's room is (its AISUBROOM box): a press of the door's button near it counts as in
+                    # it -- the game's own door prompt reaches past the small box (2026-12-13: the user pressed just
+                    # outside Bounty Hunter's 1.8 m box, the door ran and no swap happened)
+                    spot = _room_spot(de, _arc, room)
+                    if spot:
+                        f.write('doorspot %s %.3f %.3f %.3f %.2f\n' % ((room,) + spot))
+        except Exception:                                       # noqa: BLE001
+            pass
+        try:                                                    # Sub Area Links: doors between sub areas (subdoors.py)
+            from .subdoors import lines as _sd_lines
+            for line in _sd_lines(de.home):
+                f.write(line + '\n')
+        except Exception:                                       # noqa: BLE001
+            pass
+        try:                                                    # Sub Area Links: a door's weapons (loadout.py)
+            from .loadout import subarea_all
+            for _arc, rooms in sorted(subarea_all(de.home).items()):
+                for room, items in sorted(rooms.items()):
+                    if items:
+                        f.write('loadout %s %s\n' % (room, ';'.join('%s=%d' % (w, n) for w, n in items)))
+        except Exception:                                       # noqa: BLE001
+            pass
         try:                                                    # Level > Load screen: seconds per level archive
             from . import loadhold as _lh
             for arc, sec in sorted(_lh.holds(de.s).items()):
                 f.write('loadhold %s %g\n' % (arc, sec))
+            for arc, ll in sorted(_lh.lines_by_archive(de.s).items()):  # the lines under the name (LoadShowLines)
+                for line in ll['lines']:
+                    f.write('loadline %s %s\n' % (arc, line.replace(' ', '_')))
+                if ll['gap']:
+                    f.write('loadlinegap %s %g\n' % (arc, ll['gap']))
+                if ll['scale']:
+                    f.write('loadlinescale %s %g\n' % (arc, ll['scale']))
             # "loadorig <archive> <code>" (the level's own character's model loaded as well) is not written: it did not
             # give the Xbox's player its face morphs (2026-12-02)
         except Exception:                                       # noqa: BLE001

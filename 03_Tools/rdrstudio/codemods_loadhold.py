@@ -51,11 +51,17 @@ def build(img):
         for at, w in VANILLA.items():
             if img.word(at) != w:
                 raise ValueError("0x%08X is not the vanilla load show code -- not the vanilla executable?" % at)
+    # more lines under the character's name (codemods_loadlines, 2026-12-09): its fields are registered from here too
+    from . import codemods_loadlines as LL
+    ll_words, ll_hooks, ll_reg = LL.build(img)
     reg = C.Asm(CAVE)
     # the parser's first field registration, wrapped: MinLoadTime registered (and reset) first, then the original
     reg.addiu("sp", "sp", -64)
     for k, r in enumerate(("ra", "a0", "a1", "a2", "a3", "t0", "t1")):
         reg.sd(r, 8 * k, "sp")
+    reg.jal(ll_reg, "the name's extra lines: CharacterDisplayLine1..8, ...LineGap, ...LineScale (a0 = the reader)")
+    reg.nop()
+    reg.ld("a0", 8, "sp", "the reader again")
     reg.la("t2", DATA, "the hold's data")
     reg.sw("zero", 0, "t2", "MinLoadTime = 0 until this file says otherwise")
     reg.sw("zero", 8, "t2", "no 'loaded' kept")
@@ -217,4 +223,4 @@ def build(img):
              (LOOP_SITE, C._jal_word(test_at), "jal: loaded and held long enough?"),
              (FACE_SITE, C._jal_word(face_at), "jal: a face update only with a face model and morph set"),
              (LODS_SITE, C._jal_word(keep_at), "jal: the level's own character's model too, then the model build")]
-    return words, hooks
+    return words + ll_words, hooks + ll_hooks

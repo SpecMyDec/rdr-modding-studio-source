@@ -802,11 +802,23 @@ def post_link_set(handler, s, body):
     plan = api.plan([row], "Changes %s on the door to %s"
                     % (which, door.values.get("level") or "another area"), label)
     if not plan["fits"]:
-        raise api.overflow(plan)
+        # bigger than its slot: Studio.write queues the archive's rebuild (made again with room on the next Play /
+        # Build) -- refusing left the marker moved on screen and the file as it was ("needs 805 bytes of a 803-byte
+        # slot", 2026-12-10)
+        plan["fits"] = True
+        plan["note"] = ("%s is a little bigger than its place in the archive: the archive is made again with room on "
+                        "the next Play or Build." % filename)
     if api.is_dry(body):
         return api.ok(plan=plan)
     group = s.journal.new_group()
     s.write(archive, filename, new, label, group)
+    # a door made to work in game has rooms at its two places: they follow it (doorwork, 2026-12-10)
+    try:
+        from . import doorwork as _dw
+        after = links_mod.parse(new)[door.index].values
+        _dw.follow_move(s, archive, door.values, after, label, group)
+    except Exception as ex:                                     # noqa: BLE001
+        s.note("door rooms not moved: %s" % ex)
     s.note("%s :: %s" % (archive, label))
     return api.ok(plan=plan, applied=True, group=group)
 

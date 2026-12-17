@@ -16,6 +16,12 @@ async function call(route, body) {
   return j;
 }
 
+function recompToast(r) {
+  // attaching to the recomp puts the Studio's recomp files in when it lacks them (rdrstudio/recomppatch.py)
+  const m = r && r.recomp;
+  if (!m || m.state === 'dev' || (m.state === 'ok' && !m.installed)) return;
+  toast(m.message, m.state === 'ok' ? 'good' : 'bad');
+}
 function toast(msg, kind) {
   if (window.rdrToast) window.rdrToast(msg, kind);
   else console.log(msg);
@@ -163,6 +169,7 @@ async function pick(p) {
       const exe = await askTextInPage('The Xbox recomp', 'Where is the recomp\'s RDR.exe? (its folder or the file)', st.exe || '');
       if (!exe) { back(); return; }
       st = await call('de_x_xbox_set', { exe });
+      recompToast(st);
     }
     const firstSetup = p === 'xbox' && !state.exe_ok;
     apply(await call('de_x_xbox_set', { platform: p }));
@@ -170,7 +177,9 @@ async function pick(p) {
     // the Data Editor's statuses (Built / changed / new) are each game's own: shown for the one picked now
     if (window.rdrRefreshDE) { try { window.rdrRefreshDE(); } catch { /* the page is not open */ } }
     if (window.rdrRefreshSides) { try { window.rdrRefreshSides(); } catch { /* not ready */ } }   // the Sync button: the other game's
-    if (window.RDR && window.RDR.refreshLists) { try { window.RDR.refreshLists(); } catch { /* not ready */ } }  // the PS2 size signs
+    // the level list (its PS2 size signs) and the open level, from the game picked now: its console counterpart
+    if (window.RDR && window.RDR.sideChanged) { try { window.RDR.sideChanged(); } catch { /* not ready */ } }
+    else if (window.RDR && window.RDR.refreshLists) { try { window.RDR.refreshLists(); } catch { /* not ready */ } }
     toast(p === 'xbox'
       ? 'Xbox: Build puts the mod into the recomp\'s game files, and Play builds first, then starts RDR.exe.'
       : 'PS2: Build puts the mod on the working disc and Play starts PCSX2.', 'good');

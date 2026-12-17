@@ -1116,6 +1116,13 @@ try {
               title="The songs this level plays">Music</button>
       <button data-tab="loadshow" data-ws="LEVEL"
               title="How long a single player level's load screen plays at least">Load screen</button>
+      <!-- @feature:links_edit -->
+      <!-- under Level since 2026-12-10 (asked; it was under Logic) -->
+      <button data-tab="links" data-ws="LEVEL"
+              title="The doors that join one level to another">Sub Area Links</button>
+      <!-- @end:links_edit -->
+      <button data-tab="cutscenes" data-ws="LEVEL"
+              title="Play the pre-rendered cutscenes in real time; watch and edit the game's cutscenes">Cutscenes</button>
     </span>
     <!-- Its own top-level tab (11/5, the developer could not find it inside Media). -->
     <span class="ws" data-ws="ANIMATION">
@@ -1140,15 +1147,13 @@ try {
               title="AI Action: the .actb action files the state machines run -- each a list of actions, each running its commands while a condition holds. Edit them, or add new ones.">AI Action</button>
       <button data-tab="behaviour" data-ws="LOGIC" class="ro"
               title="AI condition vocabulary. Browse only in this panel — whether the vocabulary can be changed in the executable has not been tested.">AI conditions</button>
-      <!-- @feature:links_edit -->
-      <button data-tab="links" data-ws="LOGIC"
-              title="The doors that join one level to another">Sub Area Links</button>
-      <!-- @end:links_edit -->
     </span>
     <span class="ws" data-ws="BALANCE">
-      <span class="wslabel">Stats</span>
+      <span class="wslabel">Weapons &amp; Creatures</span>
       <button data-tab="weapons" data-ws="BALANCE"
-              title="Weapons, creatures, and settings search">Weapons &amp; stats</button>
+              title="Every weapon's numbers: damage, fire rate, reloads, ammo">Weapons</button>
+      <button data-tab="creatures" data-ws="BALANCE"
+              title="Every character and animal: health, movement, combat (and Body &amp; Rig)">Creatures</button>
     </span>
     <span class="ws" data-ws="TEXT">
       <span class="wslabel">Text</span>
@@ -1193,8 +1198,10 @@ try {
               title="What your mod changes: every changed file, your edit history, and the way out (Build &amp; share)">Changes</button>
       <button data-tab="versions" data-ws="PROJECT"
               title="Saved copies of your mod: save, restore, compare. Checkpoints live here too.">Versions</button>
+      <!-- @feature:codemods_tab -->
       <button data-tab="codemods" data-ws="PROJECT"
               title="Noclip, Freeze World, Camera Lock, Slow-Mo and the Cheats menu unlock, built into the game">Code Mods</button>
+      <!-- @end:codemods_tab -->
     </span>
     <span class="ws" data-ws="HOOKS">
       <span class="wslabel">Script Hooks</span>
@@ -1779,6 +1786,47 @@ try {
       </div>
     </section>
 
+    <!-- Cutscenes (cutscenes.js; rdrstudio/realtime.py, pupshow.py) -->
+    <section class="tab" id="tab-cutscenes">
+      <div class="panel" style="width:330px">
+        <h2>Real time cutscenes (Xbox)</h2>
+        <div class="pad" style="padding-bottom:6px">
+          <label style="display:flex;gap:8px;align-items:center;font-weight:600">
+            <input type="checkbox" id="cutAll"> All realtime cutscenes</label>
+          <div id="cutAllNote" class="muted" style="font-size:11px;margin-top:4px;line-height:1.5"></div>
+        </div>
+        <div class="scroll" id="cutMovies" style="flex:1;min-height:160px"></div>
+        <div class="pad" style="padding-bottom:6px">
+          <label style="font-size:12px">The 2002 prototype's SWAT.ZIP
+            <input id="cutProto" placeholder="full path, optional" style="width:100%;margin-top:3px"></label>
+          <div id="cutProtoNote" class="muted" style="font-size:11px;margin-top:3px;line-height:1.5"></div>
+        </div>
+        <h2>Every cutscene</h2>
+        <div class="pad" style="padding-bottom:4px"><button id="cutNew" class="primary" style="width:100%;margin-bottom:6px" title="An empty cutscene in a level of your choice, to fill with people, things, animations and a camera">New cutscene</button>
+<div id="cutNewForm" style="margin-bottom:6px"></div>
+<input id="cutFilter" placeholder="filter…" style="width:100%"></div>
+        <div class="scroll" id="cutShows" style="flex:1;min-height:120px"></div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;min-width:0">
+        <div id="cutStage" style="flex:1;min-height:0;position:relative;overflow:hidden;background:#0d1114"></div>
+        <div class="bar" style="gap:8px">
+          <button id="cutPlay" disabled>Play</button>
+          <input type="range" id="cutScrub" min="0" max="0" value="0" style="flex:1" disabled>
+          <span id="cutTime" class="muted" style="min-width:150px"></span>
+          <label style="display:flex;gap:5px;align-items:center"><input type="checkbox" id="cutCam" checked> Scene camera</label>
+          <label style="display:flex;gap:5px;align-items:center"><input type="checkbox" id="cutThings" checked> Weapons and things</label>
+          <label style="display:flex;gap:5px;align-items:center" title="The level the cutscene was filmed in"><input type="checkbox" id="cutMap" checked> Map</label>
+          <button id="cutExport" disabled title="The whole cutscene as one .glb for Blender: the people on their bones with their faces, what they carry, the camera, and the level when Map is ticked">Export scene</button>
+          <button id="cutImport" disabled title="That .glb back from Blender: the parts you changed go into the cutscene">Import scene</button>
+        </div>
+        <div class="pad muted" id="cutMsg">Pick a cutscene on the left.</div>
+      </div>
+      <div class="panel" style="width:290px">
+        <h2>Edit</h2>
+        <div class="scroll pad" id="cutEdit" style="flex:1"><span class="muted">Pick a cutscene first.</span></div>
+      </div>
+    </section>
+
     <!-- The level's songs (snd_<SndBegin+99>.csv, the level's own copy): a music stream per cue. -->
     <section class="tab" id="tab-music">
       <div style="flex:1; display:flex; flex-direction:column; min-width:0">
@@ -1800,8 +1848,9 @@ try {
           <select id="lshLevel" style="width:260px"></select>
           <span id="lshNote" class="muted"></span>
         </div>
-        <div class="scroll pad" id="lshBody" style="display:none">
-          <div style="max-width:720px">
+        <!-- two columns: the settings scroll by themselves, the preview stays where it is (2026-12-09, asked) -->
+        <div id="lshBody" style="display:none;flex:1;min-height:0;gap:6px">
+          <div class="scroll pad" style="max-width:760px;flex:1 1 520px">
             <p class="muted" style="margin-top:0">The game ends a level's load screen the moment the level has loaded,
               so a quick load cuts its animation short (or skips it). Set how long it plays at least: the level
               still waits for its own loading too, so the screen never ends before the game is ready.
@@ -1835,6 +1884,14 @@ try {
             </div>
             <div class="dim" style="font-size:11px;margin-top:3px">Letters, digits, spaces and . , ' ! ? &amp; -;
               a long name may run past the screen's edge.</div>
+            <div id="lshLines" style="display:flex;flex-direction:column;gap:4px;margin-top:8px"></div>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px">
+              <button id="lshAddLine" title="Another line of text under the name (up to 8), drawn in the name's font, colour and fade">+ Add a line</button>
+              <label class="dim" style="font-size:12px" title="The distance from one line to the next, in the name's position units (empty: the game's own, 16 x the name's size)">gap <input id="lshLineGap" type="number" step="1" min="0" style="width:70px" placeholder="auto"></label>
+              <label class="dim" style="font-size:12px" title="A line's size against the name's (empty: the same size)">size <input id="lshLineScale" type="number" step="0.05" min="0" style="width:70px" placeholder="1"></label>
+            </div>
+            <div class="dim" style="font-size:11px;margin-top:3px">Lines under the name: up to 31 characters each.
+              Save name saves them too. Both consoles (the PS2 through the Load Screen Time code mod, built in by itself).</div>
             <h3 style="margin:18px 0 4px">Animations</h3>
             <p class="muted" style="margin-top:0">Any body animation in the game: the loop plays while the level loads,
               the end as the load screen closes. ★ marks the game's own load screen poses, which bring the weapon
@@ -1873,6 +1930,29 @@ try {
               number; Save scene writes the ones changed.</p>
             <div id="lshScene" style="max-width:900px"></div>
             <button id="lshSceneSave" style="margin-top:8px">Save scene</button>
+          </div>
+          <!-- the live preview (loadpreview.js): follows the page's numbers as they are typed -->
+          <div id="lshPrevBox" class="scroll pad" style="flex:1 1 640px;min-width:320px;max-width:960px">
+            <h3 style="margin:0 0 4px">Preview</h3>
+            <canvas id="lshPrev" width="640" height="448" style="width:100%;background:#000;display:block;border:1px solid #333"></canvas>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:12px">
+              <button id="lshPrevPlay" title="Pause or play the load screen">❚❚</button>
+              <button id="lshPrevRestart" title="From the start: the name shows again, the sun starts from its first place, shot 1">⟲</button>
+              <label title="The loop plays while the level loads; the end as the load screen closes">animation <select id="lshPrevAnim"><option value="loop">loop</option><option value="end">end</option></select></label>
+              <label>shot <select id="lshPrevShot"><option value="-1">all, in turn</option><option value="0">1</option><option value="1">2</option><option value="2">3</option><option value="3">4</option><option value="4">5</option></select></label>
+              <label title="The sun moves as the level loads: this sets how far along the loading is (Auto: over ten seconds)">loaded <input id="lshPrevLoad" type="range" min="-1" max="100" value="-1" style="width:90px"></label>
+              <span id="lshPrevLoadTxt" class="dim">auto</span>
+              <label title="The game shows the name for its show time (CharacterDisplayNameShowTime) and then fades it: untick to see that"><input type="checkbox" id="lshPrevKeep" checked> keep the name on</label>
+              <label><input type="checkbox" id="lshPrevWide"> widescreen</label>
+              <label title="The level's film colour filter (its .film's colours), as the game puts it over the load screen"><input type="checkbox" id="lshPrevFilm" checked> film colours</label>
+              <span id="lshPrevShotTxt" class="dim"></span>
+            </div>
+            <div id="lshPrevNote" class="dim" style="font-size:11px;margin-top:3px"></div>
+            <div class="dim" style="font-size:11px;margin-top:3px">Drawn from the level's own numbers the way the game draws them
+              (the sky, sun, clouds and horizon, the five camera shots, the film colours, the name and its lines). The holsters aren't drawn (the weapon is), and the colours and the name's placing are close to the game's, not exact. The colours
+              follow Game: PS2 / Xbox (the Xbox draws the load screen much brighter). Drag the name to move it (Save
+              scene keeps where it is).</div>
+            <div id="lshPrev3d" style="position:fixed;left:-10000px;top:0;width:640px;height:448px"></div>
           </div>
         </div>
       </div>
@@ -1977,6 +2057,8 @@ try {
         <h2>Creatures (181)</h2>
         <div class="pad" style="padding-bottom:4px">
           <input id="crFilter" placeholder="filter creatures..." style="width:100%">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-top:6px"
+                 title="Animals: the creatures that move with an animal's animation set (horses, the bull, wolves ...) rather than the people's"><input type="checkbox" id="crAnimals" checked> Show animals</label>
         </div>
         <div class="scroll" id="crList"></div>
         <div class="pad"><button id="crAddChar" style="width:100%"
@@ -2130,6 +2212,17 @@ try {
       <div id="animView" style="flex:1;position:relative;min-width:0;
            background:var(--void);display:flex;flex-direction:column">
         <div id="animStage" style="flex:1;min-height:0;position:relative"><div class="empty">Pick a clip</div></div>
+        <!-- a cutscene's part: what else of the cutscene is drawn round it (pupscene.js) -->
+        <div id="animPupBar" style="display:none;align-items:center;gap:14px;padding:7px 12px;flex-wrap:wrap;
+             border-top:1px solid var(--line);background:var(--sheet-b);font-size:12px">
+          <label style="display:flex;gap:5px;align-items:center" title="Everybody else in this cutscene"><input type="checkbox" id="animPupPeople"> Rest of the scene</label>
+          <label style="display:flex;gap:5px;align-items:center" title="What the cutscene moves besides people: guns, bags, a hat"><input type="checkbox" id="animPupThings"> Weapons and things</label>
+          <label style="display:flex;gap:5px;align-items:center" title="The level the cutscene was filmed in"><input type="checkbox" id="animPupMap"> Map</label>
+          <label style="display:flex;gap:5px;align-items:center" title="Look through the cutscene's own camera"><input type="checkbox" id="animPupCam"> Scene camera</label>
+          <span id="animPupNote" class="muted" style="flex:1;min-width:80px"></span>
+          <button id="animPupEdit" title="Opens this cutscene in Level &gt; Cutscenes, on this part: move, turn, who is shown in each shot">Edit</button>
+          <button id="animPupBack" class="ghost" style="display:none" title="The part as the game has it, the imported one dropped">Put back</button>
+        </div>
         <div id="animBar" style="display:flex;align-items:center;gap:8px;
              padding:8px 12px;border-top:1px solid var(--line);
              background:var(--sheet-b);flex-wrap:wrap">
@@ -2435,9 +2528,35 @@ try {
         <h2>Archive</h2>
         <div class="pad" style="padding-bottom:6px">
           <select id="linkArc" style="width:100%"></select>
+          <!-- the level's own end (2026-12-10): op1428 in its scripts, or only its level exits -->
+          <label style="display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px"
+                 title="Unticked: the level no longer ends by itself (its boss death, last cutscene, reward screen) -- only at a Level exit (3D editor > Add > Level exit)">
+            <input type="checkbox" id="linkAutoEnd"> Ends by itself</label>
+          <div id="linkAutoEndNote" class="dim" style="font-size:11px;margin-top:2px"></div>
+          <!-- Remove load screens (Xbox), 2026-12-09: every single player level, the recomp's seamless hook -->
+          <label style="display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px"
+                 title="Xbox: when a single player level ends (its own end or a Level exit) the next chapter loads straight away -- no results, save or shop screen -- and every load screen is black. Build (Xbox) puts the black load screens in. The PS2 is left as it is.">
+            <input type="checkbox" id="linkSeamless"> Remove load screens for Xbox</label>
+          <div id="linkHintRow" style="display:none;margin-top:6px">
+            <div class="dim" style="font-size:11px" title="Shown in the game's text box for 5 seconds, and again every 2 minutes (as the game's own tips), once the level's own end has gone by (its last cutscene) and the player is back in the main level (out of the sub area)">Hint once back outside after the level's end</div>
+            <div style="display:flex;gap:4px;margin-top:2px">
+              <input id="linkHint" type="text" style="flex:1;min-width:0" placeholder="When you're ready to leave town, head to the Station">
+              <button id="linkHintSave" class="small">Save</button>
+            </div>
+            <label style="display:flex;gap:6px;align-items:center;margin-top:6px;font-size:12px"
+                   title="Its Level exits only work once the level's own end (its last cutscene) has gone by and the player is back in the main level">
+              <input type="checkbox" id="linkExitLock"> Level exits open only after that</label>
+          </div>
         </div>
         <h2>Doors <span class="tag" id="linkCount"></span></h2>
         <div class="scroll" id="linkList" style="flex:1;min-height:120px"></div>
+        <!-- the sub area levels brought into this archive (2026-12-09, asked): add or take out their files -->
+        <h2>Added sub areas <span class="tag" id="linkAddedCount"></span></h2>
+        <div class="pad" id="linkAdded" style="font-size:12px;max-height:220px;overflow:auto"></div>
+        <!-- doors from one sub area straight to another (Xbox, subdoors.py, 2026-12-11) -->
+        <h2>Doors between sub areas <span class="tag">Xbox</span> <span class="tag" id="linkSubDoorsCount"></span></h2>
+        <div class="pad" id="linkSubDoors" style="font-size:12px;flex:1;min-height:200px;overflow:auto"></div>
+        <!-- (Player loadout taken out 2026-12-13: levelflow.csv covers it -- DATA EDITOR) -->
       </div>
       <div style="flex:1;display:flex;flex-direction:column;min-width:0">
         <div class="bar">
@@ -2747,12 +2866,14 @@ try {
       </div>
     </section>
 
+    <!-- @feature:codemods_tab -->
     <section class="tab" id="tab-codemods">
       <div style="flex:1;display:flex;flex-direction:column;min-width:0">
         <div class="bar"><b>Code Mods</b><span class="muted" style="margin-left:10px">noclip &middot; freeze world &middot; camera lock &middot; slow-mo &middot; cheats menu, built into a copy of the game</span><span style="flex:1"></span><span id="cmBarSlot"></span></div>
         <div class="scroll" id="cmBody" style="flex:1;padding:10px 18px"></div>
       </div>
     </section>
+    <!-- @end:codemods_tab -->
 
     <section class="tab" id="tab-mods">
       <div class="panel" style="width:280px">
@@ -3199,6 +3320,7 @@ try {
 
 <script type="module" src="./app.js"></script>
 <script type="module" src="./saveeditor.js"></script>
+<script type="module" src="./cutscenes.js"></script>
 <script type="module" src="./xboxmode.js"></script>
 <script type="module" src="./hookmods.js"></script>
 </body>

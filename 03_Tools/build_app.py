@@ -65,6 +65,8 @@ def main():
     ap.add_argument("--no-window", action="store_true",
                     help="skip the WebGL window check (it needs a desktop)")
     ap.add_argument("--notes", default="")
+    ap.add_argument("--personal", action="store_true",
+                    help="keep the personal features (the Code Mods tab): the owner's own copy, never a release")
     a = ap.parse_args()
 
     if not setup(force=a.setup):
@@ -84,7 +86,10 @@ def main():
     if a.notes:
         cmd += ["--notes", a.notes]
 
-    rc = subprocess.run(cmd, cwd=PKG).returncode
+    env = dict(os.environ)
+    if a.personal:
+        env["RDR_PERSONAL"] = "1"
+    rc = subprocess.run(cmd, cwd=PKG, env=env).returncode
     dist = os.path.join(PKG, "dist")
     if rc == 0:
         zips = sorted((os.path.join(dist, f) for f in os.listdir(dist)

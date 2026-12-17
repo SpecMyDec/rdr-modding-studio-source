@@ -457,6 +457,26 @@ export function bakeClipGlb({ animBuf, skelText, rig, pngs, order = 'YZX', retar
 //
 // Attaches to a container element, draws the skeleton, and plays. Returns a
 // handle with dispose(), setOrder(), play(), pause(), setFrame(), and info.
+// A face's expressions as morph targets of the whole model: rig.face = {start, count, targets: [{name, index, move}]} (the
+// server's MPH0). Their strengths come from a cutscene's facial track, in the same order.
+export function faceMorphs(geo, face) {
+  if (!face?.targets?.length) return 0;
+  const n = geo.getAttribute('position').count;
+  geo.morphTargetsRelative = true;
+  geo.morphAttributes.position = face.targets.map((t) => {
+    const a = new Float32Array(n * 3);
+    t.index.forEach((v, i) => a.set(t.move.slice(3 * i, 3 * i + 3), 3 * (face.start + v)));
+    return new THREE.Float32BufferAttribute(a, 3);
+  });
+  return face.targets.length;
+}
+
+export function setFace(mesh, data, at, many) {
+  const w = mesh?.morphTargetInfluences;
+  if (!w) return;
+  for (let i = 0; i < w.length; i++) w[i] = i < many ? data[at + i] : 0;
+}
+
 export function createAnimPlayer(container, animBuf, skelText, opts = {}) {
   const anim = decodeAnim(animBuf);
   const bones = parseSkeleton(skelText);
@@ -479,7 +499,10 @@ export function createAnimPlayer(container, animBuf, skelText, opts = {}) {
 
   let order = opts.order && EULER_ORDERS.includes(opts.order) ? opts.order : 'YZX';
 
-  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  // opts.stage (Level > Load screen preview): no grid, no mouse orbit, the caller places the camera and the
+  // character each frame (opts.beforeRender(camera, rigRoot)) and copies the picture out (opts.afterRender(canvas))
+  const stage = !!opts.stage;
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: stage });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   const w = container.clientWidth || 480, h = container.clientHeight || 360;
   renderer.setSize(w, h);
@@ -493,6 +516,7 @@ export function createAnimPlayer(container, animBuf, skelText, opts = {}) {
   scene.add(new THREE.HemisphereLight(0xffffff, 0x404040, 1.1));
   const grid = new THREE.GridHelper(4, 8, 0x3a4a5a, 0x24303a);
   scene.add(grid);
+  if (stage) { grid.visible = false; controls.enabled = false; }
 
   // ---- the bones themselves -------------------------------------------
   //
@@ -703,6 +727,7 @@ export function createAnimPlayer(container, animBuf, skelText, opts = {}) {
       geo.addGroup(g.start, g.count, Math.max(0, slots.indexOf(g.texture)));
     if (!(rig.groups || []).length) geo.addGroup(0, rig.indices.length, 0);
 
+    faceMorphs(geo, rig.face);
     mesh = new THREE.SkinnedMesh(geo, mats.length === 1 ? mats[0] : mats);
     // The bind matrix is identity because the positions arriving here are
     // already in the skeleton's own space; passing it explicitly stops
@@ -857,12 +882,20 @@ export function createAnimPlayer(container, animBuf, skelText, opts = {}) {
   // loop drives playback, but scrubbing, the first frame, and any environment
   // that throttles requestAnimationFrame (a background browser tab does) all
   // need a frame to appear on demand.
+  function paint() {
+    if (stage) {
+      if (opts.beforeRender) opts.beforeRender(camera, rigRoot);
+    } else if (!(hook && hook(frame, camera))) controls.update();
+    renderer.render(scene, camera);
+    if (stage && opts.afterRender) opts.afterRender(renderer.domElement);
+  }
   function renderNow() {
     drawFrame(frame);
-    controls.update();
-    renderer.render(scene, camera);
+    paint();
   }
 
+  // hook(frame, camera), before each picture: a cutscene around the clip (pupscene.js); true: it placed the camera
+  let hook = null;
   let frame = 0, playing = true, last = performance.now(), acc = 0;
   // Keys are stored at half rate for half-rate clips, so the on-screen key rate
   // is 15/s there and 30/s otherwise -- matching the game's own timing.
@@ -882,8 +915,7 @@ export function createAnimPlayer(container, animBuf, skelText, opts = {}) {
       }
     }
     drawFrame(frame);
-    controls.update();
-    renderer.render(scene, camera);
+    paint();
   }
   raf = requestAnimationFrame(loop);
   renderNow();   // show the first pose immediately, before the loop's first tick
@@ -902,6 +934,16 @@ export function createAnimPlayer(container, animBuf, skelText, opts = {}) {
             halfRate: anim.halfRate, keyRate },
     orders: EULER_ORDERS,
     get order() { return order; },
+    // stage mode: the three.js objects the caller places itself
+    stage: stage ? { scene, camera, rigRoot, renderer } : null,
+    // the clip's lowest point over all its keys (the feet), in the skeleton's own space
+    get floorY() { return box.min.y; },
+    three: { scene, camera, controls, grid },
+    setHook(fn) { hook = fn; },
+    setFace(data, at, many) { setFace(mesh, data, at, many); },
+    // a free look from a place, at a point (a cutscene: from where its camera stands, at who plays)
+    lookFrom(from, at) { camera.position.copy(from); controls.target.copy(at); controls.update(); framedOnce = true; },
+    redraw() { renderNow(); },
     setOrder(o) { if (EULER_ORDERS.includes(o)) { order = o; rebuild(); } },
     // The character's model, skinned to these same bones. Returns what it
     // measured about the model, or null when cleared.

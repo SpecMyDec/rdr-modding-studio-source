@@ -48,6 +48,10 @@ datas = [
     # the bundle's top level once frozen
     (os.path.join(TOOLS, "rdrstudio", "dataeditor_lib", "assets"), "assets"),
 ]
+# the RDR XBE recomp files the Studio puts into a player's recomp (rdrstudio/recomppatch.py), staged by
+# packaging/stage_recomp_patch.py
+if os.path.isfile(os.path.join(TOOLS, "recomp_patch", "patch.json")):
+    datas.append((os.path.join(TOOLS, "recomp_patch"), "recomp_patch"))
 # Which edition is being frozen. build.py passes it; a hand-run spec is a
 # developer building for themselves, so the internal default is right.
 EDITION = os.environ.get("RDR_EDITION") or "internal"
@@ -82,8 +86,9 @@ hiddenimports = [
     # rdrstudio/dataeditor_lib through sys.path (so the analysis cannot see them)
     "ps2build", "modconvert", "decimate", "rdrtex", "rdrformats", "rdrformats.rsc", "rdrformats.rscwrite",
     "rdrformats.ps2rsc", "rdrformats.mod", "rdrformats.builder", "rdrformats.skel", "rdrformats.tex",
-    "rdrformats.bnd", "rdrformats.bnd_write", "rdrformats.disc", "strtbl_tool",
+    "rdrformats.bnd", "rdrformats.bnd_write", "rdrformats.disc", "rdrformats.zoneanim", "strtbl_tool",
     "rdrstudio.dataeditor", "rdrstudio.dataeditor_more", "rdrstudio.xsound", "rdrstudio.xboxdisc", "rdrstudio.pendingrebuild",
+    "rdrstudio.movingpart",
 ]
 
 excludes = [

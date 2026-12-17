@@ -1239,6 +1239,63 @@ def mph_base_blocks(raw):
     return spans
 
 
+def face_order(data):
+    """A face's source model (<code>_face.mod): for each batch of points, the number of the source's own corner each point
+    of its strips is. The expressions move those numbers."""
+    from .modeladd import _lib
+    m = _lib()[1].read(data)
+    return [[i for strip in p.primitives for i in strip.indices] for mat in m.materials for p in mat.packets]
+
+
+def mph_targets(raw, model, order=None):
+    """A face's expressions: [(name, [vertex number], [its moves, three floats each])], in the order a cutscene's facial
+    track gives their strength (2026-12-16). After the names, a target has 12 bytes for each batch of points: how many it
+    moves, where their numbers are (a byte each, within the batch), where the moves are (four floats, the last unused).
+    model: the face's MOD0 as decoded. A point that comes again in its batch just as it was (place, texture, normal) has no
+    number of its own -- numbered through, half the points moved were the wrong ones and the faces tore.
+    order: face_order of the source model, which says it outright: corners alike in every way can still have numbers of
+    their own there (Annie's teeth crumpled by the rule above). All 87 faces of the disc have one that fits."""
+    nt = struct.unpack_from("<H", raw, 4)[0]
+    nums, n = [], 0
+    spans = mph_base_blocks(raw)
+    if order and [len(q) for q in order] != [(e - s) // 12 for s, e in spans]:
+        order = None
+    for b, (s, e) in enumerate(spans):
+        if order:
+            mine = [[] for _ in range(max(order[b], default=-1) + 1)]
+            for k, i in enumerate(order[b]):
+                mine[i].append(n + k)
+            nums.append(mine)
+            n += (e - s) // 12
+            continue
+        seen, mine = {}, []
+        for i in range(n, n + (e - s) // 12):
+            key = (tuple(model["verts"][i]), tuple(model["uvs"][i]), str(model["normals"][i]) if model.get("normals") else "")
+            if key in seen:
+                mine[seen[key]].append(i)
+            else:
+                seen[key] = len(mine)
+                mine.append([i])
+        nums.append(mine)
+        n += (e - s) // 12
+    out = []
+    for t in range(nt):
+        at = 20 + 72 * t
+        name = raw[at:at + 64].split(b"\0")[0].decode("latin-1")
+        batches, o = struct.unpack_from("<II", raw, at + 64)
+        idx, move = [], []
+        for b in range(min(batches, len(nums))):
+            many, ia, da = struct.unpack_from("<III", raw, o + 12 * b)
+            for k in range(many):
+                d = struct.unpack_from("<3f", raw, da + 16 * k)
+                if any(abs(v) > 1e-6 for v in d) and raw[ia + k] < len(nums[b]):
+                    for i in nums[b][raw[ia + k]]:
+                        idx.append(i)
+                        move.extend(d)
+        out.append((name, idx, move))
+    return out
+
+
 def _mph_k(f):
     import math
     e = math.floor(math.log2(f))

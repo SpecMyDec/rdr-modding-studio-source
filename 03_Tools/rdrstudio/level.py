@@ -504,6 +504,22 @@ class Level:
             tv += len(m["verts"])
             tt += len(m["tris"])
 
+        # moving parts (a zone named *anim* with its clip right after its model: movingpart.py): the clip, so the
+        # 3D view can play it
+        from . import movingpart as _MP
+        for m in meshes:
+            i = m["chunk"]
+            if not _MP.is_moving_zone(m["name"]) or i + 2 >= len(r.chunks) or r.chunks[i + 1].tag != "SAN0" \
+                    or r.chunks[i + 2].tag != "SKE0":
+                continue
+            try:
+                m["anim"] = _MP.anim_info(r.raw(i + 1), r.raw(i + 2), m["name"])
+                if m["anim"].get("skin"):
+                    # each corner's bone (the model's own per-vertex bone numbers), for the view's skinning
+                    m["anim"]["vertex_bones"] = list(r.model(i).get("bones") or [])
+            except Exception:                               # noqa: BLE001
+                pass
+
         return dict(source=self.rsc_name, meshes=meshes, verts=tv, tris=tt,
                     chunks=attempted, decoded=len(meshes),
                     textures=[t[1] for t in textable])

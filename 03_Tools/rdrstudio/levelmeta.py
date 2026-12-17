@@ -40,10 +40,15 @@ from typing import Any
 
 def _text(game, archive, name):
     """A level file as text, or None if it is absent or not text."""
+    # through archive() first: with Game: Xbox picked the Studio's disc shows the Xbox-only edits there and not in
+    # read() -- a door added on the Xbox side was in Sub Area Links but not in the level editor (2026-12-10)
     try:
-        data = game.read(archive, name)
+        data = game.archive(archive).read(name)
     except Exception:
-        return None
+        try:
+            data = game.read(archive, name)
+        except Exception:
+            return None
     for enc in ("ascii", "utf-8", "utf-16-le"):
         try:
             return data.decode(enc)
@@ -55,10 +60,14 @@ def _text(game, archive, name):
 def _find(game, archive, suffix):
     """Every file in the archive with this extension, lowercase names."""
     try:
-        return [e.name for e in game.toc(archive)
+        return [e.name for e in game.archive(archive)
                 if e.name.lower().endswith(suffix)]
     except Exception:
-        return []
+        try:
+            return [e.name for e in game.toc(archive)
+                    if e.name.lower().endswith(suffix)]
+        except Exception:
+            return []
 
 
 def _nums(s):
@@ -540,7 +549,8 @@ def frames(game, archive, level):
     """
     tl = tiles(game, archive)
     tr = consist(game, archive)
-    if not tl and not tr:
+    veh = _rail_vehicles(level, game, archive)
+    if not tl and not tr and not veh:
         return []
 
     lens = module_lengths(level)
@@ -603,7 +613,9 @@ def frames(game, archive, level):
                       % (tri + 1, ci + 1, len(train["cars"]),
                          car["name"].split("_")[-1]),
                 module=car["name"], slot=ci, resource=car["resource"],
-                offset=[car["offset"], 0.0, 0.0],
+                # its own lane beside the track (2026-12-13, the user: the train drawn over the first tiles made
+                # Railroaded "nonsense" -- the train apart from the level's chunks)
+                offset=[car["offset"], 0.0, -TRAIN_LANE],
                 length=lens.get(
                     re.sub(r"^lvl_[a-z0-9]+_", "", car["name"].lower()), {}
                 ).get("length", 0.0),
@@ -612,6 +624,148 @@ def frames(game, archive, level):
                        ".trn spacing list. ResourceIndex %s is one-based."
                        % (car["offset"], car["resource"])),
             ))
+    for vi, v in enumerate(veh):
+        # a rail vehicle (the stagecoach): with tiles streaming past it, on the train's lane; with fixed ground
+        # (Coach), at the start of its rail, where the game sets it off
+        off = [0.0, 0.0, -TRAIN_LANE] if tl else list(v["start"] or [0.0, 0.0, 0.0])
+        for k, extra in enumerate(v.get("with") or []):
+            # files the .veh names that ride on it (its FireLines: where the guards shoot from)
+            out.append(dict(id="veh:%d:%d" % (vi, k + 1), kind="vehicle", label="Rail vehicle · %s" % extra,
+                            module=extra, slot=vi, offset=off, length=0.0,
+                            gloss="Part of the rail vehicle (%s): moves with it." % v["module"]))
+        out.append(dict(
+            id="veh:%d" % vi, kind="vehicle", wheels=v.get("wheels") or [],
+            label="Rail vehicle · %s" % v["module"], module=v["module"], slot=vi,
+            offset=off, length=0.0,
+            gloss=("Rail vehicle (%s). Authored at the origin; the game moves it along its rail. Shown %s."
+                   % (v["zone"], "beside the track, with the train" if tl else
+                      "at the start of %s" % (v["rail"] or "its rail"))),
+        ))
+    return out
+
+
+TRAIN_LANE = 60.0   # m beside the track where the layout draws the train and rail vehicles
+
+
+def _rail_vehicles(level, game=None, archive=None):
+    """[{module, zone, start, rail, with, axles, wheels}] for each file holding a zone_railveh_* (the stagecoach), with the
+    first point of the level's first rail line (line_RAIL*, else one with "rail" in its name), the files its .veh says
+    ride on it (FireLines) and its wheel models on their axle points (Models in NumAxles, AxleLocLineName)."""
+    if level is None:
+        return []
+    veh_txt = ""
+    if game is not None:
+        for fn in _find(game, archive, ".veh"):
+            t = _text(game, archive, fn) or ""
+            if t.lstrip().startswith("RailVehicle"):
+                veh_txt = t
+                break
+    fire = re.search(r"FireLines\s+(\S+)", veh_txt)
+    axle_line = re.search(r"AxleLocLineName\s+(\S+)", veh_txt)
+    wheel_models = re.findall(r"Model\s+(\S+)", re.search(r"NumAxles\s+\d+\s*\{(.*?)\}", veh_txt, re.S).group(1)) \
+        if re.search(r"NumAxles\s+\d+\s*\{(.*?)\}", veh_txt, re.S) else []
+    axles = []
+    if axle_line:
+        for n in level.nodes:
+            if n.kind == "line" and n.name.lower() == axle_line.group(1).lower():
+                axles = _line_points(n)
+                break
+    out, seen = [], set()
+    rails = sorted((n for n in level.nodes if n.kind == "line" and "rail" in n.name.lower()
+                    and "track" not in n.name.lower()),
+                   key=lambda n: (not n.name.lower().startswith("line_rail"), n.name.lower()))
+    start, rail = None, None
+    for n in rails:
+        pts = _line_points(n)
+        if pts:
+            start, rail = pts[0], n.name
+            break
+    for n in level.nodes:
+        if n.kind == "zone" and "railveh" in n.name.lower():
+            mod = re.sub(r"\.[a-z]+$", "", (n.source or "").lower())
+            if mod and mod not in seen:
+                seen.add(mod)
+                out.append(dict(module=mod, zone=n.name, start=start, rail=rail,
+                                **{"with": [fire.group(1).lower()] if fire else []},
+                                wheels=[dict(model=w, at=axles[i]) for i, w in enumerate(wheel_models) if i < len(axles)]))
+    return out
+
+
+def ropes(game, archive):
+    """Wires the game draws itself (a .plat with DoWeDrawRope 1: Ghost Town's gondola cage hangs on one): its two ends,
+    sag, segment count, radius and texture repeat. Not geometry in the level -- the editor drew no rope (2026-12-13)."""
+    out = []
+    for fn in _find(game, archive, ".plat"):
+        txt = _text(game, archive, fn)
+        if not txt or not re.search(r"DoWeDrawRope\s+1", txt):
+            continue
+        def vec(key):
+            m = re.search(key + r"\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)", txt)
+            return [float(m.group(i)) for i in (1, 2, 3)] if m else None
+        def num(key, d):
+            m = re.search(key + r"\s+(-?[\d.]+)", txt)
+            return float(m.group(1)) if m else d
+        a, b = vec("PointA"), vec("PointB")
+        if not a or not b:
+            continue
+        out.append(dict(file=fn, a=a, b=b, sag=num("SagScale", 0.2), lines=int(num("NumLines", 10)),
+                        radius=num("WireRadius", 0.03), rep=num("TexRepScale", 1.0)))
+    return out
+
+
+_PTX_KEYS = ("TextureName", "PositionVar", "RadiusBirth", "RadiusDeathPercent", "Life", "LifeVar", "Velocity",
+             "VelocityVar", "VelocityDamping", "Gravity", "NumTextureTilesX", "NumTextureTilesY", "StartTextureTile",
+             "EndTextureTile", "ColorBirth", "ColorDeath", "Rate", "BlendSet", "NumInitialParticles")
+
+
+def _line_points(n):
+    """A line node's vertices in world space: [[x, y, z], ...] (verts is a list of [x, y, z] Num triples, or flat)."""
+    raw = getattr(n, "verts", None) or getattr(n, "points", None) or []
+    val = lambda x: float(getattr(x, "value", x))
+    if raw and isinstance(raw[0], (list, tuple)):
+        pts = [[val(c) for c in v[:3]] for v in raw]
+    else:
+        f = [val(x) for x in raw]
+        pts = [f[i:i + 3] for i in range(0, len(f) - 2, 3)]
+    base = [val(x) for x in (n.pos or [0, 0, 0])][:3] or [0, 0, 0]
+    return [[p[0] + base[0], p[1] + base[1], p[2] + base[2]] for p in pts if len(p) == 3]
+
+
+def particles(game, archive, level):
+    """The level's particle lines played as the game does (line_ptx_line_<name> plays <name>.ptx along the line):
+    texture, tiles, life, velocity, gravity, colours, sizes, rate, and the line's points. Sheriff at night's torches
+    were drawn as purple boxes (2026-12-13)."""
+    if level is None:
+        return []
+    have = {n.lower(): n for n in _find(game, archive, ".ptx")}
+    out = []
+    for n in level.nodes:
+        if n.kind != "line":
+            continue
+        m = re.match(r"line_ptx_line_(\w+)$", n.name, re.I)
+        if not m:
+            continue
+        fn = have.get(m.group(1).lower() + ".ptx")
+        txt = _text(game, archive, fn) if fn else None
+        if not txt:
+            continue
+        prm = {}
+        for k in _PTX_KEYS:
+            mm = re.search(r"^\s*" + k + r"\s+([^\r\n]+)", txt, re.M)
+            if not mm:
+                continue
+            vals = mm.group(1).split()
+            if k == "TextureName":
+                prm[k] = vals[0]
+            else:
+                try:
+                    nums = [float(v) for v in vals]
+                except ValueError:
+                    continue
+                prm[k] = nums if len(nums) > 1 else nums[0]
+        world = _line_points(n)
+        if world:
+            out.append(dict(name=n.name, file=fn, points=world, **{"params": prm}))
     return out
 
 
@@ -628,6 +782,10 @@ def everything(game, archive, level=None):
         tiles=tiles(game, archive),
         speed=train_speed(game, archive),
         frames=(frames(game, archive, level) if level is not None else []),
+        ropes=ropes(game, archive),
+        particles=(particles(game, archive, level) if level is not None else []),
+        # models the game draws for a zone in place of the zone's own chunk (a placeholder): the gatling gun
+        stand_ins=([dict(match="^zone_gun", file=f) for f in _find(game, archive, "gat_lod_01.mod")][:1]),
         derived=True,
     )
     out["notes"] = [

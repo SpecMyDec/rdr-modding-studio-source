@@ -137,20 +137,26 @@ def set_fields(data, changes):
 
 
 def list_creatures(game):
-    """Every .cr in SWAT.DAT with its headline stats."""
+    """Every .cr in SWAT.DAT with its headline stats, and whether it is an animal (2026-12-09): every person moves
+    with the people's animation set (FileNameAnim red, 174 of 181 on the disc); the horses and the bull use hrs,
+    the wolves wlf -- an animation set of its own is what makes a creature an animal."""
     d = game.archive("SWAT.DAT")
     out = []
     for e in d:
         if e.ext != "cr":
             continue
+        anim = None
         try:
             data = d.read(e)
             f = read_fields(data, ["MoverData.Gravity", "SpeedBand.RunSpeed",
                                    "MoverData.Acceleration"])
+            m = re.search(rb"FileNameAnim\s+(\S+)", data)
+            anim = m.group(1).decode("latin-1").lower() if m else None
         except Exception:
             f = {}
         out.append(dict(name=e.name, gravity=f.get("MoverData.Gravity"),
                         run=f.get("SpeedBand.RunSpeed"),
-                        accel=f.get("MoverData.Acceleration")))
+                        accel=f.get("MoverData.Acceleration"),
+                        anim=anim, animal=bool(anim) and anim != "red"))
     out.sort(key=lambda c: c["name"])
     return out

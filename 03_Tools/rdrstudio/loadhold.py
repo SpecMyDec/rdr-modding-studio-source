@@ -66,7 +66,14 @@ def read(s, archive):
     name = lsh_name(s, archive)
     if not name:
         return None, None
-    data = _level_file_any(s, archive, name)
+    data = None
+    try:
+        if s._xbox_side():                                      # the Xbox's own view first (its layer)
+            data = s._xbox_now(archive, name)
+    except Exception:                                           # noqa: BLE001
+        data = None
+    if data is None:
+        data = _level_file_any(s, archive, name)
     if data is None:
         return name, None
     return name, data.decode('latin-1')
@@ -138,7 +145,8 @@ def info(s, archive):
                  'show_length': show_length(text), 'max': MAX_SECONDS,
                  'character': char.group(1) if char else '', 'char_code': char_code(text),
                  'stock_char': stock_char(s, archive),
-                 'presets': [{'code': c, 'name': p['name'], 'used': p['used']} for c, p in presets(s).items()]},
+                 'presets': [{'code': c, 'name': p['name'], 'used': p['used']} for c, p in presets(s).items()],
+                 'lines': get_lines(text), 'max_lines': MAX_LINES},
                 **anim_info(s, text))
 
 
@@ -363,6 +371,54 @@ def set_keys(text, values):
     if missing:
         raise ValueError('this load show file has no %s line' % ', '.join(missing))
     return ''.join(lines)
+
+
+# A black load show (the chain of levels with no load screens, 2026-12-09): the sky, sun, clouds and background black,
+# the character's name at size 0 and the character out of the shots (OffsetY far down), the fades kept short. The
+# game still loads the level behind it: what is left is a black screen for the loading time.
+BLANK = {
+    'BackgroundColor': '0.000000\t0.000000\t0.000000', 'HorizonColor': '0.000000\t0.000000\t0.000000',
+    'SunColor': '0.000000\t0.000000\t0.000000', 'SunColorEnd': '0.000000\t0.000000\t0.000000',
+    'CloudColor': '0.000000\t0.000000\t0.000000', 'FadeOutColor': '0.000000\t0.000000\t0.000000',
+    'CharacterDisplayNameScale': '0.000000', 'CharacterDisplayNameColor': '0.000000\t0.000000\t0.000000',
+    'MotionBlur': '0.000000', 'PreLoadFadeTime': '1.000000', 'PostLoadFadeTime': '1.000000',
+}
+BLANK.update({'OffsetY[%d]' % i: '-1000.000000' for i in range(5)})
+
+
+def blank_text(text):
+    """The load show text made black (only the keys it has)."""
+    have = {ln.split(None, 1)[0] for ln in text.splitlines() if ln.split()}
+    return set_keys(text, {k: v for k, v in BLANK.items() if k in have})
+
+
+def is_blank(text):
+    return bool(text) and blank_text(text) == text
+
+
+def set_blank(s, archive, on=True, label=None, group=None):
+    """The level's load show black (on) or the game's own back. -> changed?"""
+    name, text = read(s, archive)
+    if text is None:
+        raise ValueError('%s has no load show file (.lsh)' % archive)
+    if on:
+        out = blank_text(text)
+    else:
+        try:
+            out = s.vanilla.archive(archive).read(name).decode('latin-1')
+        except Exception:                                       # noqa: BLE001
+            return False
+        # the Studio's own keys stay (load screen time, kept character)
+        for rx in (_KEY_RE, _KEEP_RE):
+            m = rx.search(text)
+            if m and not rx.search(out):
+                k = re.search(r'^[ \t]*PostLoadFadeTime[^\n]*\n', out, re.M)
+                if k:
+                    out = out[:k.end()] + m.group(0) + out[k.end():]
+    if out == text:
+        return False
+    s.write(archive, name, out.encode('latin-1'), label or 'Black load screen: %s' % archive, group)
+    return True
 
 
 def set_anims_text(text, pose_list, loop, end):
@@ -671,6 +727,67 @@ def base_clip(s, clip):
 
 NAME_RE = re.compile(r"^[A-Za-z0-9 .,'!?&-]{1,40}$")
 
+# ------------------------------------------------------------------------------- more lines under the name
+# (2026-12-09) CharacterDisplayLine1..8 (text, 31 characters, "_" for spaces), CharacterDisplayLineGap (the distance
+# from one line to the next, in the name's position units; 0 = 16 x the name's scale) and CharacterDisplayLineScale
+# (a line's size against the name's; 0 = the same). The PS2 reads them with the "loadhold" code mod
+# (codemods_loadlines.py); the Xbox's .xlsh is left without them and the recomp gets them from rdrstudio_hooks.cfg
+# ("loadline <archive> <text>", "loadlinegap", "loadlinescale": src/game/load_hold.cpp LoadShowLines).
+MAX_LINES = 8
+LINE_RE = re.compile(r'^[ \t]*CharacterDisplayLine(\d+|Gap|Scale)[ \t]+(\S*)[^\n]*\n?', re.M)
+LINE_TEXT_RE = re.compile(r"^[A-Za-z0-9 .,'!?&:()/+-]{1,31}$")
+
+
+def get_lines(text):
+    """{'lines': [text with spaces], 'gap': float, 'scale': float} of a load show file."""
+    lines, gap, scale = {}, 0.0, 0.0
+    for m in LINE_RE.finditer(text or ''):
+        k, v = m.group(1), m.group(2)
+        if k == 'Gap':
+            gap = float(v) if _num(v) else 0.0
+        elif k == 'Scale':
+            scale = float(v) if _num(v) else 0.0
+        elif v:
+            lines[int(k)] = v.replace('_', ' ')
+    return {'lines': [lines[k] for k in sorted(lines) if 1 <= k <= MAX_LINES], 'gap': gap, 'scale': scale}
+
+
+def set_lines_text(text, lines, gap=0.0, scale=0.0):
+    """The load show text with its extra lines set (the old ones taken out first; none = no extra lines)."""
+    lines = [str(x).strip() for x in (lines or []) if str(x).strip()]
+    if len(lines) > MAX_LINES:
+        raise ValueError('at most %d lines under the name' % MAX_LINES)
+    for x in lines:
+        if not LINE_TEXT_RE.match(x):
+            raise ValueError('a line of 1-31 letters, digits, spaces and . , \' ! ? & : ( ) / + -: %r' % x)
+    out = LINE_RE.sub('', text)
+    m = re.search(r'^([ \t]*)CharacterDisplayNameColor[^\n]*\n', out, re.M) or \
+        re.search(r'^([ \t]*)CharacterDisplayName[ \t][^\n]*\n', out, re.M)
+    if not m:
+        raise ValueError('this load show file has no character name line')
+    nl = '\r\n' if '\r\n' in out else '\n'
+    ind = m.group(1)
+    add = ''.join('%sCharacterDisplayLine%d %s %s' % (ind, k + 1, x.replace(' ', '_'), nl) for k, x in enumerate(lines))
+    if lines and gap:
+        add += '%sCharacterDisplayLineGap %f %s' % (ind, float(gap), nl)
+    if lines and scale:
+        add += '%sCharacterDisplayLineScale %f %s' % (ind, float(scale), nl)
+    return out[:m.end()] + add + out[m.end():]
+
+
+def lines_by_archive(s):
+    """{archive base name ('woods'): get_lines(...)} of every single player level whose load screen has lines."""
+    out = {}
+    for a in archives(s):
+        try:
+            _n, text = read(s, a)
+        except Exception:                                       # noqa: BLE001
+            continue
+        ll = get_lines(text or '')
+        if ll['lines']:
+            out[a.split('/')[-1][:-4].lower()] = ll
+    return out
+
 
 # ----------------------------------------------------------------------------------- the weapon's animations
 # A weapon has a skeleton of its own: the pistol and the knife one bone (6 channels), the rifles and the blunderbuss
@@ -726,7 +843,7 @@ def fitted_weapon(s, clip, wtype):
 
 
 def apply(s, archive, code=None, loop=None, end=None, name=None, own_pose=False, weapon=None, wanims=None,
-          pose_weapon=True, scene=None):
+          pose_weapon=True, scene=None, lines=None, line_gap=0.0, line_scale=0.0):
     """The level's load screen: any human character (code; own_pose: one of the game's seven with its own pose and
     weapon), any body animation as the loop / end, any name. A clip made for another skeleton is rebuilt for the
     character's and added to the level's .dat folder with the .lsh (Sync puts them in the game). -> info."""
@@ -796,6 +913,8 @@ def apply(s, archive, code=None, loop=None, end=None, name=None, own_pose=False,
             raise ValueError('a name of 1-40 letters, digits, spaces and . , \' ! ? & -')
         vals['CharacterDisplayName'] = name.replace(' ', '_')
     out = set_keys(out, vals)
+    if lines is not None:                                     # the extra lines under the name (2026-12-09)
+        out = set_lines_text(out, lines, line_gap or 0.0, line_scale or 0.0)
     # another character than the level's own: the level's own one's model loaded too (its player's face morphs)
     shown = (vals.get('CharacterType') or _values(out).get('CharacterType') or '').lower()
     own = stock_char(s, archive)

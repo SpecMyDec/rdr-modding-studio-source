@@ -529,7 +529,16 @@ def convert_level(stem, data, src_clean, tgt_clean, src_zone_texts, tgt_zone_tex
     def pal_mip(c):
         return struct.unpack_from('<II', c.data, 0x14 if from_xbox else 0x90)
     mapping, replace_meshes, new_meshes, new_src, replace_tex, new_tex, bounds = {}, {}, [], [], {}, [], []
+    # moving parts (a model with its animation and skeleton chunks, SAN0 + SKE0, right after it: the same bytes on
+    # both games): a new one keeps its clip right after its model in the target too; a stock one's changed clip goes
+    # after the target's copy of that model (2026-12-13)
+    movers, mover_src, clip_edits = [], [], []
     n0 = len(S0)
+
+    def clip_after(i):
+        if i + 1 < len(S) and S[i].tag == 'SAN0' and S[i + 1].tag == 'SKE0':
+            return S[i].data, S[i + 1].data
+        return None
     # textures the mod changed (any of a TEX0's three chunks) or added
     for i, (name, rgba) in s_tex.items():
         pal, mip = pal_mip(S[i - 1])
@@ -557,21 +566,45 @@ def convert_level(stem, data, src_clean, tgt_clean, src_zone_texts, tgt_zone_tex
             elif i <= n0:
                 notes.append(f'{stem}: changed mesh chunk {i} ({name or "no zone names it"}) has no place in the '
                              f'target game\'s bundle: left out')
+            elif clip_after(i) is not None:
+                movers.append((model, clip_after(i)))
+                mover_src.append(i)
             else:
                 new_meshes.append(model)
                 new_src.append(i)
+        elif c.tag in ('SAN0', 'SKE0') and i <= n0 and c.data != S0[i - 1].data:
+            clip_edits.append((i, c.tag, c.data))
         elif c.tag == 'BND0':
             if i <= n0 and c.data == S0[i - 1].data:
                 mapping.setdefault(i, i)  # the games' bound files share numbers
                 continue
             bounds.append((i, c.data))
+    all_new = new_meshes + [m for m, _c in movers]
     if to_xbox:
-        out, added = rscwrite.build_level(T0, replace_meshes, new_meshes, new_tex, replace_tex, tgt_tex_nums)
+        out, added = rscwrite.build_level(T0, replace_meshes, all_new, new_tex, replace_tex, tgt_tex_nums)
         align = rscwrite.ALIGN
     else:
-        out, added = ps2rsc.build_level(T0, replace_meshes, new_meshes, new_tex, replace_tex, tgt_tex_nums)
+        out, added = ps2rsc.build_level(T0, replace_meshes, all_new, new_tex, replace_tex, tgt_tex_nums)
         align = ps2rsc.PS2_ALIGN
-    mapping.update(zip(new_src, added))
+    mapping.update(zip(new_src, added[:len(new_meshes)]))
+    if movers or clip_edits:
+        chunks = [(c.tag, c.data) for c in rsc.read_chunks(out)]
+        if movers:
+            tail = chunks[-len(movers):]
+            del chunks[-len(movers):]
+            for src_i, mesh_chunk, (_m, (san, ske)) in zip(mover_src, tail, movers):
+                chunks.append(mesh_chunk)
+                mapping[src_i] = len(chunks)
+                chunks += [('SAN0', san), ('SKE0', ske)]
+        for i, tag, body in clip_edits:
+            t = mapping.get(i - (1 if tag == 'SAN0' else 2))
+            k = t + (1 if tag == 'SAN0' else 2) if t else 0
+            if t and k <= len(chunks) and chunks[k - 1][0] == tag:
+                chunks[k - 1] = (tag, body)
+            else:
+                notes.append(f'{stem}: a changed animation (chunk {i}) has no model to follow in the target game\'s '
+                             f'bundle: left out')
+        out = rscwrite.write_bundle(chunks, align)
     if bounds:
         chunks = [(c.tag, c.data) for c in rsc.read_chunks(out)]
         for i, body in bounds:

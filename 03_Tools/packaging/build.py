@@ -51,7 +51,7 @@ PY = VENV_PY if os.path.isfile(VENV_PY) else sys.executable
 WEB = os.path.join(TOOLS, "web")
 MANIFEST = os.path.join(TOOLS, "features.json")
 
-VERSION = "2.4.10"
+VERSION = "2.5.0"
 APPNAME = "RDR Modding Studio"
 
 EDITIONS = {
@@ -82,11 +82,16 @@ SENTINEL_ANY = re.compile(r"@feature:([A-Za-z0-9_]+)")
 # Front-end modules that exist solely to drive one gated panel, so the release
 # build should not carry the file at all. Anything not listed here is shared
 # code and stays.
+# "personal" features (2026-12-09, the owner asked): left out of every build -- the public releases -- unless built
+# with build_app.py --personal (RDR_PERSONAL=1), the owner's own copy. The Code Mods tab is one.
+PERSONAL = os.environ.get("RDR_PERSONAL") == "1"
+
 FEATURE_MODULES = {
     "behaviour_tables": ["states.js"],
     "menu_edit": ["menus.js"],
     "csv_editor": ["csvedit.js"],
     "char_files": ["rig.js"],
+    "codemods_tab": ["codemods.js"],
 }
 
 
@@ -342,7 +347,8 @@ def _stage_features(tag, edition, manifest):
         return stage, report
 
     omit = {fid for fid, f in manifest.items()
-            if edition == "release" and f.get("build") == "internal"}
+            if (edition == "release" and f.get("build") == "internal")
+            or (f.get("build") == "personal" and not PERSONAL)}
     report["kept"] = sorted(set(manifest) - omit)
     if not omit:
         return stage, report
@@ -867,6 +873,8 @@ def ship_manifest(root, edition):
     if edition == "release":
         items = [f for f in items
                  if (f.get("build") or "both").lower() == "both"]
+    if not PERSONAL:
+        items = [f for f in items if (f.get("build") or "both").lower() != "personal"]
     # PyInstaller onedir puts the package under _internal/; a onefile bundle
     # unpacks elsewhere and reads it from the temp dir, so only write the one
     # that exists rather than guessing.

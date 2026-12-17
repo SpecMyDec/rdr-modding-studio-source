@@ -2459,7 +2459,7 @@ async function settingsView() {
     row(c, 'Recomp', X.exe || '(none)', !!X.exe_ok, [['Change…', async () => {
       const f = prompt('The recomp\'s RDR.exe (its folder or the file):', X.exe || '');
       if (f === null) return;
-      try { await post('de_x_xbox_set', { exe: f }); toast('Recomp set.', 'good'); } catch (e) { return toast(e.message, 'bad'); }
+      try { const r = await post('de_x_xbox_set', { exe: f }); toast('Recomp set.', 'good'); if (window.recompToast) window.recompToast(r); } catch (e) { return toast(e.message, 'bad'); }
       settingsView();
     }]]);
   } catch (e) { /* an older server: no Xbox side */ }

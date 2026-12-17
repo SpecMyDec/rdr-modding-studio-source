@@ -232,9 +232,32 @@ def door_add(text, pos, template=None):
                        lambda m: "%s%s%s%s%s%s" % (m.group(1), _f(pos[0]), m.group(2), _f(pos[1]), m.group(3),
                                                     _f(pos[2])), block[eo:ee], count=1)
         block = block[:eo] + inner + block[ee:]
+    # where the player comes back out (LeavePos, in this level's space): the new door, not the copied one's
+    block = re.sub(r"(LeavePos[ 	]+)%s([ 	]+)%s([ 	]+)%s" % (NUM, NUM, NUM),
+                   lambda m: "%s%s%s%s%s%s" % (m.group(1), _f(pos[0]), m.group(2), _f(pos[1]), m.group(3), _f(pos[2])),
+                   block, count=1)
     nl = _nl(text)
     at = _eat_line_end(text, bl[-1][1])
     return _bump(text[:at] + block + nl + text[at:], "NumSubLevels", +1)
+
+
+def new_sub(master, display, pos, dest):
+    """A level's first door: a whole .sub (the game opens <main level>.sub, 0x249E18), modelled on Tombstone's own."""
+    p = '%s	%s	%s' % (_f(pos[0]), _f(pos[1]), _f(pos[2]))
+    nl = '\r\n'
+    lines = [
+        'NumSubLevels	1 ', 'MasterNameDisplay	%s' % (display.replace(' ', '_') or master), 'SubLevel {',
+        '  LevelName %s	' % dest, '  DisplayName %s	' % (dest.replace('lvl_', '').capitalize()),
+        '  LeavePos %s ' % p, '  LeaveHeading 0.000000 ',
+        '  Enter {', '    Angle 16.249996 ', '    Dist 2.000000 ', '    Pos %s ' % p, '    Euler 0.000000	0.000000	0.000000 ', '  }',
+        '  Leave {', '    Angle 45.000000 ', '    Dist 2.000000 ', '    Pos 0.000000	0.000000	0.000000 ',
+        '    Euler 0.000000	0.000000	0.000000 ', '  }',
+        '  StartLevel 0 ', '  DoorModName <none>	', '  DoorAnimName <none>	', '  DoorType 1 ', '  Lock -1 ',
+        '  CameraOffset -0.449993	1.149998	2.449991 ', '  HOffset 1.049998 ',
+        '  ZoomInStartTime -1.000000 ', '  ZoomInDuration -1.000000 ', '  ZoomInSpeed -1.000000 ',
+        '  SubstitutionType <none>	', '  SubstitutionModel <none>	',
+        '  DoorOpenSoundReqCode 95 ', '  DoorCloseSoundReqCode 96 ', '}', '']
+    return nl.join(lines)
 
 
 # ---------------------------------------------------------------------------------------------- one entry point

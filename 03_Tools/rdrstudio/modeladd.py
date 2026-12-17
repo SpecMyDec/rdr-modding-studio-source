@@ -166,9 +166,10 @@ def from_bundle_chunk(data, res_index, xbox=False):
 
 
 def add_to_level(studio, arc, tris, mats, textures, name="custom", collision=True, manifest=None, area=None,
-                 label="import model"):
+                 label="import model", motion=None):
     """The model into a level through the Studio: the mods folder's bundles (journalled when the level is only
-    there), else the working disc's. -> add()'s result plus where it went."""
+    there), else the working disc's. motion: a moving part (movingpart.clean_motion). -> add()'s result plus where it
+    went."""
     from . import collcreate as CC
     from .studio import _data_editor_for
     store = CC.folder_store(_data_editor_for(studio), arc)
@@ -181,7 +182,15 @@ def add_to_level(studio, arc, tris, mats, textures, name="custom", collision=Tru
         if not lvl.rsc_name:
             raise ModelError("this part of the level has no model bundle")
         store = CC.DiscStore(studio, arc, lvl, label)
-    r = add(store, lvl, tris, mats, textures, name, collision)
+    r = add(store, lvl, tris, mats, textures, name, collision, motion)
+    if r.get("plat"):
+        # a solid moving part's .plat (its bound on the skeleton's bone): a new file of the level
+        pname, ptext = r.pop("plat")
+        if store.kind == "folder":
+            store.write(pname, ptext.encode("latin-1"))
+        else:
+            from . import doorwork
+            doorwork._put(studio, arc, pname, ptext.encode("latin-1"), label, store.group)
     if store.kind == "folder" and store.writer is None:
         CC.remember(store)
     studio._drop_level(arc)
@@ -217,9 +226,11 @@ def place(tris, pos, turn_deg=0.0, scale=1.0, keep_place=False):
 
 # ------------------------------------------------------------------------------------------------ writing
 
-def _zone_block(name, ps2_num, xbox_num, nl):
+def _zone_block(name, ps2_num, xbox_num, nl, moving=False):
+    # a moving part: numMatrices 1 right after the numbers -- the game reads the lines in this order (before
+    # resourceIndex: "Translate(0) Expected SAN0", 2026-12-13)
     return nl.join(["node %s {" % name, "\tnumLods 1 ", "\tresourceIndex %d " % ps2_num,
-                    "\tresourceIndexXbox %d " % xbox_num, "\tmatrix", "\t{",
+                    "\tresourceIndexXbox %d " % xbox_num] + (["\tnumMatrices 1 "] if moving else []) + ["\tmatrix", "\t{",
                     "\t\t1.000000 \t0.000000 \t0.000000 ", "\t\t0.000000 \t1.000000 \t0.000000 ",
                     "\t\t0.000000 \t0.000000 \t1.000000 ", "\t\t0.000000 \t0.000000 \t0.000000 ", "\t}",
                     "\tattributes 0 {", "\t}", "}"])
@@ -267,13 +278,22 @@ def _new_zone_file(store):
     return out
 
 
-def add(store, lvl, tris, mats, textures, name="custom", collision=True):
-    """The model into the level. -> {name, chunks, zone_files, textures, triangles, collision}."""
+def add(store, lvl, tris, mats, textures, name="custom", collision=True, motion=None):
+    """The model into the level. motion: a moving part (movingpart.clean_motion) -- its animation and skeleton
+    chunks right after its model on every bundle, a zone_<x>_anim_01 node (zone_platform_..., a .plat and its
+    collision around the pivot, ActivePhysics, when solid). -> {name, chunks, zone_files, textures, triangles,
+    collision (, motion, plat: (file, text))}."""
     builder, mod, rscwrite, ps2rsc, R = _lib()
     from . import rsc as SR
     from . import collcreate as CC
+    from . import movingpart as MP
     if not tris:
         raise ModelError("the model has no faces")
+    clip = None
+    if motion:
+        pts = [c.position for t in tris for c in t.corners]
+        pivot = MP.pivot_of(pts, motion.get("pivot", "centre"))
+        clip = (pivot, MP.frames_for(motion, pivot))
     for t in tris:
         t.corners = tuple(builder.Corner(position=c.position, normal=c.normal, uv1=c.uv1, color=(1.0, 1.0, 1.0, 1.0))
                           for c in t.corners)
@@ -281,6 +301,24 @@ def add(store, lvl, tris, mats, textures, name="custom", collision=True):
     stem = re.sub(r"[^A-Za-z0-9_]+", "_", name or "custom").strip("_").lower()[:20] or "custom"
     texs = [(("%s_%s" % (stem, k))[:30], _pow2(v), k) for k, v in textures.items()]
     nums = {}
+    # the zone's name first: a moving part's clip carries it
+    zones = _zone_files(store, lvl)
+    if not zones and store.kind == "folder":
+        zones = _new_zone_file(store)
+    if not zones:
+        raise ModelError("this level has no zone file (.znes / .xznes) to place a model with")
+    taken = set()
+    for zf, _p in zones:
+        taken |= set(re.findall(r"node\s+(\S+)\s*\{", store.read(zf).decode("latin-1")))
+    if clip is not None:
+        zname = MP.zone_name(stem, collision, taken)
+    else:
+        k = 1
+        while "zone_%s_%02d" % (stem, k) in taken:
+            k += 1
+        zname = "zone_%s_%02d" % (stem, k)
+    lvl_stem = store.stem if store.kind == "folder" else (lvl.rsc_name or "lvl_x.rsc").rsplit(".", 1)[0].lower()
+    extra = MP.clip_chunks(lvl_stem, zname, clip[0], clip[1]) if clip is not None else []
     for fname, xbox in ((store.ps2, False), (getattr(store, "xbox", None), True)):
         if not fname:
             continue
@@ -295,6 +333,7 @@ def add(store, lvl, tris, mats, textures, name="custom", collision=True):
             chunks.append(("MOD0", rscwrite.mod0(model, lambda t: refs.get((t or "").lower(), 0), level=True,
                                                  keep_uv2=False)))
             nums["xbox"] = len(chunks)
+            chunks += extra                         # a moving part: its clip right after its model
             store.write(fname, rscwrite.write_bundle(chunks, rscwrite.ALIGN))
         else:
             refs = {}
@@ -308,21 +347,12 @@ def add(store, lvl, tris, mats, textures, name="custom", collision=True):
             mats_in, bones = ps2rsc.model_input(model, refs, level=True)
             out, idx = SR.append_chunk(out, "MOD0", ps2rsc.mod0(mats_in, bones, level=True), "model import")
             nums["ps2"] = idx + 1
+            for tag, payload in extra:
+                out, _i = SR.append_chunk(out, tag, payload, "moving part")
             store.write(fname, out)
     if not nums:
         raise ModelError("this level has no model bundle (.rsc / .xrsc) to add a model to")
-    zones = _zone_files(store, lvl)
-    if not zones and store.kind == "folder":
-        zones = _new_zone_file(store)
-    if not zones:
-        raise ModelError("this level has no zone file (.znes / .xznes) to place a model with")
-    taken = set()
-    for zf, _p in zones:
-        taken |= set(re.findall(r"node\s+(\S+)\s*\{", store.read(zf).decode("latin-1")))
-    k = 1
-    while "zone_%s_%02d" % (stem, k) in taken:
-        k += 1
-    zname = "zone_%s_%02d" % (stem, k)
+    moving = clip is not None
     for zf, plat in zones:
         text = store.read(zf).decode("latin-1")
         nl = "\r\n" if "\r\n" in text else "\n"
@@ -332,12 +362,37 @@ def add(store, lvl, tris, mats, textures, name="custom", collision=True):
             # (2026-11-18)
             block = _zone_block(zname, nums.get("ps2", 0),
                                 nums["xbox"] if "xbox" in nums else (0 if getattr(store, "xbox", None) else
-                                                                     nums.get("ps2", 0)), nl)
+                                                                     nums.get("ps2", 0)), nl, moving)
         else:
-            block = _zone_block(zname, 0, nums.get("xbox", 0), nl)
+            block = _zone_block(zname, 0, nums.get("xbox", 0), nl, moving)
         text = CC._bump(text.rstrip("\r\n \t") + nl + block + nl, +1)
         store.write(zf, text.encode("latin-1"))
     col = None
+    extra_out = {}
+    if moving:
+        extra_out["motion"] = MP.describe(clip[1])[1]
+        if collision:
+            # its collision around the pivot, carried by the bone (the platform zone's .plat names it)
+            pv = clip[0]
+            pts, faces, index = [], [], {}
+            for t in tris:
+                f = []
+                for c in t.corners:
+                    key = tuple(round(c.position[k] - pv[k], 5) for k in range(3))
+                    if key not in index:
+                        index[key] = len(pts)
+                        pts.append(key)
+                    f.append(index[key])
+                if len(set(f)) == 3:
+                    faces.append(f)
+            try:
+                names = CC.add_many(store, [(pts, faces)], names=[MP.bound_name(zname)], flag_sets=[dict(MP.ACTIVE)])
+                col = names[0] + " (rides with it)"
+                extra_out["plat"] = (zname + ".plat", MP.plat_text(zname))
+            except CC.CollError as ex:
+                col = "none (%s)" % ex
+        return dict(name=zname, chunks=nums, zone_files=[z for z, _p in zones], textures=len(texs),
+                    triangles=len(tris), collision=col, **extra_out)
     if collision:
         # as the add-on builds level collision: corners welded, cut into pieces of at most 2,500 faces and 25 m on
         # their shortest side, named after the zone (bound_ground_02, bound_ground_02p2 ...) -- 2026-11-18
@@ -429,6 +484,21 @@ def _transform_tris(tris, steps, about):
         cs = tuple(dataclasses.replace(c, position=pt(c.position), normal=nrm(c.normal)) for c in t.corners)
         out.append(builder.Triangle(material=t.material, corners=cs))
     return out
+
+
+def _transform_point(p, steps, about):
+    """One point through move / scale / turn-round-the-up-axis steps (as _transform_tris moves the corners)."""
+    ax, ay, az = about
+    x, y, z = p
+    for k, a, b, c in steps:
+        if k == "t":
+            x, y, z = x + a, y + b, z + c
+        elif k == "s":
+            x, y, z = ax + (x - ax) * a, ay + (y - ay) * b, az + (z - az) * c
+        else:
+            ca, sa = math.cos(a), math.sin(a)
+            x, z = ax + (x - ax) * ca + (z - az) * sa, az - (x - ax) * sa + (z - az) * ca
+    return (x, y, z)
 
 
 def _decode(data, num, xbox):
@@ -621,9 +691,13 @@ def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collisi
             pending[fname] = store.read(fname)
         return pending[fname]
 
+    from . import movingpart as MP
     for node in nodes:
         parts = _parts(store, lvl, node)
         key = (arc.upper(), node.name)
+        # a moving part: its clip (positions are the world's) and pivot go with it, its riding collision stays around
+        # the pivot (turned / scaled there, never made again as still collision) -- 2026-12-13
+        mover = node.kind == "zone" and MP.is_moving_zone(node.name)
         h = _sha(_key_bytes(store, parts[0]))
         e = refs.get(key)
         if not total or e is None or h not in e["hist"]:
@@ -631,6 +705,10 @@ def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collisi
             for role, name, nums, tag in parts:
                 for plat, num in nums.items():
                     e["ref"][(role, plat)] = _chunk(store.read(_bundle(store, plat)), num)
+                    if mover and role == "model":
+                        clip = MP.clip_at(_lib()[4].read_chunks(store.read(_bundle(store, plat))), num - 1)
+                        if clip is not None:
+                            e["ref"][("clip", plat)] = clip
         zpos = list(node.xyz()) if node.kind == "zone" else [0.0, 0.0, 0.0]
         turned = not collparts.identity_rot(node)
         about_local = None
@@ -646,8 +724,32 @@ def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collisi
                         about_local = [pivot[k] - zpos[k] for k in range(3)] if pivot else _ctr(tris)
                     moved = tris if ident else _transform_tris(tris, steps, about_local)
                     payload = ref if ident else _encode(moved, mats, trefs, xbox)
-                    if collision and not turned and not any(z == node.name for z, _w in rebuild):
+                    clip = e["ref"].get(("clip", plat)) if mover else None
+                    if clip is not None:
+                        def _point(p, _al=list(about_local)):
+                            q = _transform_point([p[k] - zpos[k] for k in range(3)], steps, _al)
+                            return tuple(q[k] + zpos[k] for k in range(3))
+                        san, ske = clip if ident else MP.transformed_clip(
+                            clip[0], clip[1], _point, sum(a for k, a, _b, _c in steps if k == "r"))
+                        pending[fname] = _put(_put(cur(fname), num + 1, "SAN0", san, xbox), num + 2, "SKE0", ske,
+                                              xbox)
+                    elif collision and not turned and not any(z == node.name for z, _w in rebuild):
                         rebuild.append((node.name, model_world_points(moved, zpos)))
+                elif node.kind == "zone" and mover:
+                    # a moving part's riding collision: around its pivot -- turned and scaled there, not moved
+                    out = ref
+                    if not ident:
+                        try:
+                            for k, a, b, c in steps:
+                                if k == "s":
+                                    out = boundmove.scale(out, a, b, c, about=(0.0, 0.0, 0.0))
+                                elif k == "r":
+                                    out = boundmove.rotate_y(out, a, about=(0.0, 0.0, 0.0))
+                        except boundmove.NotEditable as ex:
+                            notes.append("%s could not be turned with it: %s" % (name, ex))
+                            continue
+                    pending[fname] = _put(cur(fname), num, tag, out, xbox)
+                    continue
                 elif node.kind == "zone":
                     continue                    # a model's own collision: made again from the model, below
                 else:

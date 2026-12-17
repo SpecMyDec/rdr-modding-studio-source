@@ -195,6 +195,32 @@ class DataEditor:
 
     # ------------------------------------------------------------------ building an archive
 
+    def _studio_mirrored(self, p, rec, items):
+        """An archive "changed in the Studio after the build": is every file the disc's copy changed (against its last
+        base) one of this build's mod files, byte for byte? Then the change IS the mod's (a Studio edit on the PS2
+        writes the disc and mirrors into the mods folder) and building over it loses nothing. (2026-12-10: the user's
+        Perfnew had been edited in the Studio, so a Sync to PS2 left it alone and the doors and the level brought into
+        it never reached the PS2.)"""
+        try:
+            disc = D.Dave(_Bytes(self._disc_read(rec)), 'disc')
+            bpath = os.path.join(self.bases, _key(p) + '.dat')
+            base = D.Dave(_Bytes(open(bpath, 'rb').read() if os.path.isfile(bpath) else b''), 'base')
+        except Exception:                                       # noqa: BLE001
+            return False
+        mods = {}
+        for k, path, _how in items:
+            mods[k.rsplit('/', 1)[-1].lower()] = path
+        old = {e.name.lower(): e for e in base}
+        for e in disc:
+            o = old.get(e.name.lower())
+            now = disc.read(e)
+            if o is not None and base.read(o) == now:
+                continue                                        # as the last build left it
+            path = mods.get(e.name.rsplit('/', 1)[-1].lower())
+            if path is None or open(path, 'rb').read() != now:
+                return False                                    # a change that is not in the mod: keep the warning
+        return True
+
     def _all_on_disc(self, rec, items):
         """Is every mod file for an archive on the working disc's copy of it already, byte for byte?"""
         try:
@@ -692,7 +718,7 @@ class DataEditor:
         # a single player level with a load screen time (Level > Load screen): the code that reads it (codemods_loadhold)
         try:
             from . import loadhold as _lh
-            if _lh.holds(self.s) or _lh.changed_characters(self.s):    # (its face guard: another character)
+            if _lh.holds(self.s) or _lh.changed_characters(self.s) or _lh.lines_by_archive(self.s):
                 want.add('loadhold')
         except Exception:                                       # noqa: BLE001
             pass
@@ -949,6 +975,24 @@ class DataEditor:
         """How many mod files are waiting for a Build (new, changed, removed), cheaply: recounted only when the mods
         folder or the last build changes. -> (count, [folders])."""
         sig = []
+        newest = 0
+        # the Xbox layer (Game: Xbox edits) and folder times too: a file taken out of a .dat folder (a door's level
+        # removed) or an Xbox-only edit never lit Build up (2026-12-09)
+        for top in (self.mods, os.path.join(self.home, 'xbox_only')):
+            for r, _d, _fs in os.walk(top):
+                try:
+                    mt = os.stat(r).st_mtime_ns
+                    sig.append((r, 0, mt))
+                    newest = max(newest, mt)
+                except OSError:
+                    pass
+        for extra in (os.path.join(self.home, 'xbox_only.json'),):
+            try:
+                st = os.stat(extra)
+                sig.append((extra, st.st_size, st.st_mtime_ns))
+                newest = max(newest, st.st_mtime_ns)
+            except OSError:
+                sig.append((extra, -1, -1))
         for r, _d, fs in os.walk(self.mods):
             for f in fs:
                 full = os.path.join(r, f)
@@ -957,6 +1001,7 @@ class DataEditor:
                 except OSError:
                     continue
                 sig.append((full, st.st_size, st.st_mtime_ns))
+                newest = max(newest, st.st_mtime_ns)
         # the game picked (each its own build record), the Xbox build's record, and the working disc (its edits go
         # to the Xbox build too)
         try:
@@ -991,6 +1036,8 @@ class DataEditor:
                     n, folders = max(n, 1), folders + ['the Xbox game (never built)']
                 elif os.path.getmtime(self.s.modded_path) > os.path.getmtime(rec):
                     n, folders = n + 1, folders + ['the working disc\'s edits']
+                elif newest > os.stat(rec).st_mtime_ns:
+                    n, folders = n + 1, folders + ['edits since the last Xbox build']
             res = (n, folders)
         except Exception:                                       # noqa: BLE001
             res = (0, [])
@@ -1514,6 +1561,13 @@ class DataEditor:
             if moved:
                 log('  %s has no folders: the files in your %s folder(s) %s go in at its top (the game would not '
                     'look inside a folder)' % (p, len(moved), ', '.join(sorted(moved))))
+        try:                                       # Level > Cutscenes: movies played as their shows, edited shows
+            from . import realtime as _rt
+            for p, made in _rt.ps2_files(self, todo, log).items():
+                todo[p] = [i for i in todo.get(p, []) if i[0].replace('\\', '/').rsplit('/', 1)[-1].lower() not in made]
+                todo[p] += [(n, path, 'path') for n, path in sorted(made.items())]
+        except Exception as ex:                                 # noqa: BLE001
+            log('  (the real time cutscenes were left out: %s)' % ex)
         for warn in (lambda: self._warn_textures(todo, log), lambda: self._warn_roster(log)):
             try:                                   # a check, never a reason for the build to stop
                 warn()
@@ -1524,6 +1578,20 @@ class DataEditor:
         # the archives to put back: injected before, no mods for them now
         back = [p for p in st['archives'] if p not in todo and p not in fresh]
         conflicts = [p for p, h in health.items() if h == 'changed' and (p in todo or p in fresh or p in back)]
+        # a "change" that is the mod's own (the Studio's edits, mirrored into the mods folder): built over, said so
+        if conflicts:
+            dfiles = self._disc_files()
+            for p in list(conflicts):
+                if p in todo and p in dfiles and self._studio_mirrored(p, dfiles[p], todo[p]):
+                    try:
+                        self.adopt(p)
+                        health[p] = 'ok'
+                        conflicts.remove(p)
+                        log('  %s: changed on the working disc by the Studio\'s own edits (all in your mod): built '
+                            'over it' % p)
+                    except Exception as ex:                     # noqa: BLE001
+                        log('  (%s could not be taken as it is: %s)' % (p, ex))
+            st = self.state()
         for p in conflicts:
             log('  %s: changed in the Studio after the Data Editor built it: left alone. Restore it here, or "Keep '
                 'the Studio\'s version" to build over the disc\'s copy.' % p)

@@ -45,17 +45,14 @@ const COMPOSITES = {
     views: [['aiaction', 'Action Files', 'The .actb action files'],
             ['aiacttbl', 'Action Tables', 'The weighted action tables (.acttbl): one action picked by chance']],
   },
-  // One search over one tree. "Find setting" was never a place.
-  weapons: {
-    label: 'Weapons & stats',
-    // no label and no "Weapons" button: the Stats row's own "Weapons & stats" button opens the weapons page, and
-    // both of these repeated it
-    noLabel: true,
-    views: [['creatures', 'Creatures', 'Enemy and animal stats'],
+  // Weapons & Creatures (2026-12-09, asked): Weapons is its own page; Creatures has Body & Rig as its sub-tab;
+  // Find setting is gone
+  creatures: {
+    label: 'Creatures',
+    views: [['creatures', 'Creatures', 'Character and animal stats'],
             ['rig', 'Body & Rig',
              'Collision spheres, hit boxes, arsenal, physics chains, '
-             + 'animation slots'],
-            ['fields', 'Find setting', 'One value across the whole disc']],
+             + 'animation slots']],
   },
   // Hidden returned 292 of 127,365 files by substring match: 0.23% of the
   // disc. That is a saved search, and it is a chip now.
@@ -69,9 +66,9 @@ const COMPOSITES = {
 // Every destination in the product, by workspace, for Ctrl+K and for the
 // active-workspace highlight.
 const WHERE = {
-  editor: 'LEVEL', env: 'LEVEL', textures: 'LEVEL', music: 'LEVEL', loadshow: 'LEVEL',
+  editor: 'LEVEL', env: 'LEVEL', textures: 'LEVEL', music: 'LEVEL', loadshow: 'LEVEL', cutscenes: 'LEVEL',
   cast: 'LOGIC', states: 'LOGIC', campaign: 'LOGIC', rules: 'LOGIC', unlocks: 'LOGIC',
-  behaviour: 'LOGIC', links: 'LOGIC', scripting: 'LOGIC', ailogic: 'LOGIC', aiaction: 'LOGIC', ailtables: 'LOGIC', aiacttbl: 'LOGIC',
+  behaviour: 'LOGIC', links: 'LEVEL', scripting: 'LOGIC', ailogic: 'LOGIC', aiaction: 'LOGIC', ailtables: 'LOGIC', aiacttbl: 'LOGIC',
   weapons: 'BALANCE', creatures: 'BALANCE', fields: 'BALANCE', strings: 'TEXT',
   csv: 'TEXT', hudtext: 'TEXT', pck: 'TEXT', rig: 'BALANCE',
   anim: 'ANIMATION', audio: 'MEDIA', movies: 'MEDIA', menus: 'TEXT',
@@ -81,8 +78,8 @@ const WHERE = {
 };
 
 // Which nav button lights up for a tab that has no button of its own.
-const PRIMARY = { rules: 'campaign', unlocks: 'campaign', creatures: 'weapons', fields: 'weapons',
-                  rig: 'weapons', hidden: 'text', assets: 'editor',
+const PRIMARY = { rules: 'campaign', unlocks: 'campaign',
+                  rig: 'creatures', hidden: 'text', assets: 'editor',
                   states: 'cast', ailtables: 'ailogic', aiacttbl: 'aiaction' };
 
 function syncSubnav(tab) {
@@ -547,12 +544,12 @@ function extendPalette() {
     ['LOGIC ▸ AI Action', 'Edit and add .actb AI action files', 'aiaction'],
     ['LOGIC ▸ AI Logic ▸ Logic Tables', 'Behaviour tables (.tbl): the state file of each slot', 'ailtables'],
     ['LOGIC ▸ AI Action ▸ Action Tables', 'Weighted action tables (.acttbl)', 'aiacttbl'],
-    ['LOGIC ▸ Sub Area Links', 'Doors between levels', 'links'],
-    ['STATS ▸ Weapons & stats', 'Weapon numbers', 'weapons'],
-    ['STATS ▸ Weapons & stats ▸ Creatures', 'Enemy and animal stats', 'creatures'],
-    ['STATS ▸ Weapons & stats ▸ Body & Rig',
+    ['LEVEL ▸ Sub Area Links', 'Doors between levels', 'links'],
+    ['LEVEL ▸ Cutscenes', 'Real time cutscenes: turn them on, watch and edit them', 'cutscenes'],
+    ['WEAPONS & CREATURES ▸ Weapons', 'Weapon numbers', 'weapons'],
+    ['WEAPONS & CREATURES ▸ Creatures', 'Character and animal stats', 'creatures'],
+    ['WEAPONS & CREATURES ▸ Creatures ▸ Body & Rig',
      'Collision, hit boxes, arsenal, physics chains, animation slots', 'rig'],
-    ['STATS ▸ Weapons & stats ▸ Find setting', 'One value across the whole disc', 'fields'],
     ['TEXT ▸ Text', 'Anything the game says', 'strings'],
     ['TEXT ▸ Tables', 'Sound banks, music, shops, the multiplayer roster', 'csv'],
     ['TEXT ▸ HUD text', 'The text tables (.strtbl): HUD, menu and subtitle text', 'hudtext'],
@@ -566,7 +563,7 @@ function extendPalette() {
     ['DATA EDITOR ▸ Data Editor', 'Rebuild .dat files from your mods folder onto the working disc', 'dataeditor'],
     ['DATA EDITOR ▸ Data Editor ▸ Manual .dat/.zip extracting/building', 'Extract or build an archive by hand', 'dataeditor'],
     ['MY MOD ▸ Versions', 'Saved copies: save, restore, compare', 'versions'],
-    ['MY MOD ▸ Code Mods', 'Noclip, freeze, camera lock, slow-mo, cheats menu', 'codemods'],
+    /* @feature:codemods_tab */ ['MY MOD ▸ Code Mods', 'Noclip, freeze, camera lock, slow-mo, cheats menu', 'codemods'], /* @end:codemods_tab */
     ['SCRIPT HOOKS', 'Trainer, unlock added maps and characters: on / off per game; trainer controls', 'hookmods'],
     ['MY MOD ▸ Changes', 'Changed files and edit history', 'mods'],
     ['SAVE ▸ Save Editor', 'Money and progress on a PS2 memory card', 'saves'],
@@ -590,9 +587,8 @@ function extendPalette() {
     Environment: ['LEVEL ▸ Lighting', 'env'],
     Textures: ['LEVEL ▸ Textures', 'textures'],
     Text: ['TEXT ▸ Text', 'strings'],
-    Weapons: ['STATS ▸ Weapons & stats ▸ Weapons', 'weapons'],
-    Creatures: ['STATS ▸ Weapons & stats ▸ Creatures', 'creatures'],
-    Settings: ['STATS ▸ Weapons & stats ▸ Find setting', 'fields'],
+    Weapons: ['WEAPONS & CREATURES ▸ Weapons', 'weapons'],
+    Creatures: ['WEAPONS & CREATURES ▸ Creatures', 'creatures'],
     Animation: ['ANIMATIONS ▸ Animations', 'anim'],
     'Voices & music': ['MEDIA ▸ Audio', 'audio'],
     Campaign: ['LOGIC ▸ Missions', 'campaign'],

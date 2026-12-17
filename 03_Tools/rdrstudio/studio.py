@@ -1084,7 +1084,10 @@ def character_parts(bundle, dave, stem, lod=0):
     for i in mods:
         nm = names.get(i) or ""
         low = nm.lower()
-        if "_lod_" in low and not low.startswith("hat"):
+        if "_hd" in low:                                   # a body of several heads (the Governor's men): the first one's
+            if "_hd1_" in low and ("_lod_" not in low or low.endswith("_lod_01")):
+                extras.append((i, nm))
+        elif "_lod_" in low and not low.startswith("hat"):
             bodies.append((i, nm))
         else:
             extras.append((i, nm or None))     # face, hat, anything else
@@ -1100,7 +1103,7 @@ def character_parts(bundle, dave, stem, lod=0):
     return picks
 
 
-def merge_models(bundle, picks, bone_world=None, head=None, head_index=None):
+def merge_models(bundle, picks, bone_world=None, head=None, head_index=None, hat=None):
     """Decode several MOD0 chunks into one mesh, in bind pose.
 
     Parts are bind-posed HERE, per part, because they are not all posed the
@@ -1137,6 +1140,7 @@ def merge_models(bundle, picks, bone_world=None, head=None, head_index=None):
     # those.
     slotmap = bundle.tex_slot_map()
     fallback = bundle.model_texture_map()
+    on_head = (head, head_index)
     for index, name in picks:
         try:
             m = bundle.model(index)
@@ -1144,6 +1148,8 @@ def merge_models(bundle, picks, bone_world=None, head=None, head_index=None):
             continue
         if not m or not m["tris"]:
             continue
+        # hat: (place, index) of the bone this character's hat hangs from, when it is not the head
+        head, head_index = hat if hat and (name or "").lower().startswith("hat") else on_head
 
         # "skinned" only means it came through the skinned decoder. A face or
         # a hat goes through it too and comes back with EVERY bone None, so
@@ -4050,7 +4056,8 @@ class Handler(BaseHTTPRequestHandler):
                     if own:
                         break
                 names = [b["name"] for b in bones]
-                near = (bool(own) and len(own) == rig and tuple(own) == tuple(names[:rig])) or not own
+                near = (bool(own) and len(own) == rig and tuple(own) == tuple(names[:rig])) or not own \
+                    or want.lower() == stem + ".skel"      # its own, with a joint more than it uses (own01: the gun he holds)
             if rig and len(bones) != rig and not near:
                 return self._send(400, dict(
                     error="%s is rigged to %d bones and %s has %d. A vertex "
@@ -4058,7 +4065,19 @@ class Handler(BaseHTTPRequestHandler):
                           "order, so the two have to be the same length."
                           % (name, rig, want, len(bones))))
 
-            model = merge_models(bundle, picks, bworld, head, hidx)
+            # the hat where the character's own .swt has it: np3's hangs on his back (spine_02), own01 holds it, 52 wear none
+            from . import hatbone as HB
+            hat = None
+            for src in (arc, "SWAT.DAT"):
+                spec = HB.spec_for(s.disc.archive(src), stem)
+                if spec.known:
+                    if spec.wears is False:
+                        picks = type(picks)([p for p in picks if not HB.is_hat(p[1])]) or picks
+                    k = next((i for i, b in enumerate(bones) if b["name"] == spec.bone), None)
+                    if k is not None:
+                        hat = (bworld[k], k)
+                    break
+            model = merge_models(bundle, picks, bworld, head, hidx, hat=hat)
             if not model:
                 return self._send(404, dict(error="no part of %s decoded" % name))
             verts = model["verts"]
@@ -4100,6 +4119,30 @@ class Handler(BaseHTTPRequestHandler):
                 if p.get("attach") != "skin":
                     rigid += p["verts"]
 
+            # its face's expressions (MPH0), for a cutscene's facial track: which of the points above each one moves
+            face = None
+            if one("face"):
+                import struct as _struct
+                from .rsc import face_order, mph_targets
+                try:
+                    raw = next(bundle.raw(c.index) for c in bundle.chunks if c.tag == "MPH0")
+                    many, at = _struct.unpack_from("<H", raw, 2)[0], 0
+                    try:
+                        order = face_order(s.disc.archive(arc).read(stem + "_face.mod"))
+                    except Exception:                      # noqa: BLE001
+                        try:
+                            order = face_order(s.disc.read("SWAT.DAT", stem + "_face.mod"))
+                        except Exception:                  # noqa: BLE001
+                            order = None
+                    for p in model.get("parts", []):
+                        if p["verts"] == many and p.get("attach") != "skin":
+                            face = dict(start=at, count=many, targets=[
+                                dict(name=n, index=i, move=[round(v, 5) for v in m])
+                                for n, i, m in mph_targets(raw, bundle.model(p["chunk"]), order)])
+                            break
+                        at += p["verts"]
+                except Exception:                          # noqa: BLE001
+                    face = None
             table = bundle.texture_table()
             groups: list[dict[str, Any]] = []
             for slot, start, count in model.get("groups") or ():
@@ -4112,7 +4155,7 @@ class Handler(BaseHTTPRequestHandler):
             used = sorted({g["texture"] for g in groups
                            if g["texture"] is not None})
             return self._send(200, dict(
-                name=name, stem=stem, archive=arc, lod=lod, lods=lods,
+                name=name, stem=stem, archive=arc, lod=lod, lods=lods, face=face,
                 skel=want, skel_archive=skel_src,
                 own_skel=(want.lower() == (stem + ".skel").lower()),
                 positions=flat, indices=idx,
@@ -4458,6 +4501,18 @@ class Handler(BaseHTTPRequestHandler):
             out["area"] = lvl.area
             out["areas"] = [dict(rsc=a, name=area_stem(a))
                             for a in lvl.areas()]
+            # the level's exits (doorwork): their AI room boxes drawn as "Level exit" (2026-12-09: an exit was an
+            # unmarked AI room, often hidden, so it "did not show up")
+            try:
+                from . import doorwork as _dwx
+                out["level_exits"] = _dwx.list_exits(s, arc, lvl)
+            except Exception:                               # noqa: BLE001
+                out["level_exits"] = {}
+            # whose file each is, for Layers > Only this sub area's objects (doorwork.area_files)
+            try:
+                out["area_files"] = _dwx.area_files(s, arc)
+            except Exception:                               # noqa: BLE001
+                out["area_files"] = {}
             return self._send(200, out)
 
         if route in ("assets", "assets_summary"):
@@ -5101,6 +5156,37 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as ex:                         # noqa: BLE001
                 return self._send(200, {"error": str(ex)})
 
+        if route == "load_show_preview":
+            # Level > Load screen preview (loadpreview.py): the .lsh's values, the film colour filter, the name's font
+            from . import loadpreview as _lp
+            try:
+                return self._send(200, _lp.preview(s, one("archive") or "", one("code") or None, one("clip") or None,
+                                                    one("clip_end") or None))
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, {"error": str(ex)})
+
+        if route == "load_show_font.png":
+            from . import loadpreview as _lp
+            png = _lp.font_png(s, one("archive") or "", int(one("page", "0") or 0))
+            if png is None:
+                return self._send(404, {"error": "no such font page"})
+            return self._send(200, png, "image/png")
+
+        if route == "load_show_tex.png":
+            from . import loadpreview as _lp
+            png = _lp.tex_png(s, one("archive") or "", one("name") or "")
+            if png is None:
+                return self._send(404, {"error": "no such texture"})
+            return self._send(200, png, "image/png")
+
+        if route == "load_show_file.bin":
+            # a file as the load show sees it: the level's own copy, else SWAT.DAT's (the preview's clip and skeleton)
+            from . import loadpreview as _lp
+            data = _lp._file(s, one("archive") or "", one("name") or "")
+            if data is None:
+                return self._send(404, {"error": "not found"})
+            return self._send(200, data, "application/octet-stream")
+
         if route == "streams":
             return self._send(200, dict(
                 summary=self._streams_summary(), streams=self._stream_rows()))
@@ -5418,6 +5504,40 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
 
+        if route == "textmod":
+            # a plain-text .mod (version: 1.10) of a level archive as one mesh: the gatling gun's gat_lod_01.mod, which
+            # the game draws for a level's zone_gun* (its own chunk is a placeholder cube -- Ghost Town, 2026-12-13)
+            from . import modtext as _MT
+            try:
+                arc_ = s.disc.archive(one("archive"))
+                want = one("name")
+                hit = next((e.name for e in arc_ if e.name.lower() == want.lower()), want)
+                data = arc_.read(hit)
+                if _MT.is_text_mod(data):
+                    m = _MT.mesh(data)
+                    verts, tris = m["verts"], m["tris"]
+                else:
+                    # the binary .mod (2.x: a vehicle's wheels): positions through each packet's adjuncts
+                    import sys as _sys
+                    from .dataeditor import _LIB
+                    if _LIB not in _sys.path:
+                        _sys.path.insert(0, _LIB)
+                    from rdrformats import mod as _MOD
+                    bm = _MOD.read(data)
+                    verts = [tuple(p[:3]) for p in bm.positions]
+                    tris = []
+                    for pk in bm.packets():
+                        for pr in pk.primitives:
+                            for a, b, c in pr.triangles():
+                                if max(a, b, c) < len(pk.adjuncts):
+                                    tris.append((pk.adjuncts[a].position, pk.adjuncts[b].position, pk.adjuncts[c].position))
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(404, {"error": str(ex)})
+            pos = [round(c, 4) for v in verts for c in v]
+            idx = [i for t in tris for i in t]
+            m = dict(verts=verts, tris=tris)
+            return self._send(200, dict(positions=pos, indices=idx, verts=len(m["verts"]), tris=len(m["tris"])))
+
         if route == "model":
             # One model, decoded on its own, so any panel can show a 3D
             # preview of the thing it is talking about without pulling in the
@@ -5485,7 +5605,11 @@ class Handler(BaseHTTPRequestHandler):
         if route == "render_geometry":
             lvl = s.level(one("archive"), manifest=one("manifest") or None,
                           area=one("area") or None)
-            if getattr(lvl, "_render_json", None) is None:
+            # kept per game picked (2026-12-09): one kept copy for both served the first game's models after Game: PS2 /
+            # Xbox was switched -- an opened level drawn with the PS2's models with Xbox picked, and the other way round
+            side = "xbox" if s._xbox_side() else "ps2"
+            kept = getattr(lvl, "_render_json_side", None)
+            if getattr(lvl, "_render_json", None) is None or kept != side:
                 geo = lvl.render_geometry()
                 try:
                     # Game: Xbox picked: the Xbox's own models drawn where the mod left them stock (2026-12-06)
@@ -5493,6 +5617,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as ex:                     # noqa: BLE001
                     geo["xbox_view_error"] = "%s: %s" % (type(ex).__name__, ex)
                 lvl._render_json = json.dumps(geo).encode("utf-8")
+                lvl._render_json_side = side
             return self._send(200, lvl._render_json)
 
         if route == "toc":
@@ -6174,7 +6299,12 @@ class Handler(BaseHTTPRequestHandler):
             # YZX, not XYZ: the order the engine composes in (0x00146B68).
             euler = (one("euler") or "YZX").upper()
             try:
-                raw_bytes = s.disc.read(arc, name)
+                if arc == PUP_ARC:                         # a cutscene's part
+                    from . import pupshow as PS
+                    _t, _s, cnt, frm, _f, flat, _o = _pup_clip(s, name)
+                    arc, raw_bytes = PS.TRACK_ARCHIVE, PS.raw_anim(cnt, frm, flat)
+                else:
+                    raw_bytes = s.disc.read(arc, name)
             except Exception as ex:
                 return self._send(400, {"error": str(ex)})
             try:
@@ -6241,6 +6371,240 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+
+        if route == "pupshows":
+            # The puppet shows (real-time cutscenes) with motion on this disc, each with its tracks. pupshow.py.
+            from . import pupshow as PS
+            if not hasattr(s, "_pupshows"):
+                s._pupshows = PS.list_shows(s.disc)
+            from . import realtime as RT
+            edits = RT.state(_data_editor_for(s))["edits"]
+            movies = {v[2]: RT.TITLES.get(m, m) for m, v in RT.MOVIES.items()}
+            return self._send(200, dict(ok=True, shows=[dict(x, title=movies.get(x["show"], ""), edited=x["show"] in edits,
+                                                             level_name=PS.name_of(x["level"]),
+                                                             face=PS.face_title(x["show"]) if x["level"] == "fac" else "")
+                                                        for x in s._pupshows]))
+
+        if route == "pup_near":
+            # a level's camera (a .cam shot) -> the cutscene of that level whose own camera comes nearest to it, and when
+            import struct as _struct
+            from . import pupshow as PS
+            area = (one("area") or "").lower()
+            area = area[:-4] if area.endswith(".rsc") else area
+            at = [float(v) for v in (one("at") or "0,0,0").split(",")]
+            if not hasattr(s, "_pupshows"):
+                s._pupshows = PS.list_shows(s.disc)
+            mine = {area, *PS.TOGETHER.get(area, ())}
+            shows = [x["show"] for x in s._pupshows if x["seconds"] and (PS.place_of(x["show"])[0] in mine or PS.group_of(x["show"]) in mine)]
+            best = None
+            for show in shows:
+                try:
+                    tracks = PS.parse_pup(s.disc.read(PS.TRACK_ARCHIVE, show + ".pup"))
+                    data = s.disc.read(PS.MOTION_ARCHIVE, show + ".iani")[PS.HEADER:]
+                except Exception:                          # noqa: BLE001
+                    continue
+                per, off = sum(c for _n, c in tracks), 0
+                for n, c in tracks:
+                    if n == "camera":
+                        break
+                    off += c
+                else:
+                    continue
+                for k in range(0, len(data) // (4 * per), 3):
+                    p = _struct.unpack_from("<3f", data, 4 * (k * per + off))
+                    d = sum((a - b) ** 2 for a, b in zip(p, at)) ** 0.5
+                    if best is None or d < best[0]:
+                        best = (d, show, k)
+            return self._send(200, dict(ok=True, shows=len(shows), distance=round(best[0], 2) if best else None,
+                                        show=best[1] if best else None, frame=best[2] if best else 0))
+
+        if route == "pup_place":
+            # a place no level of the final game has (Bear Mountain's camp, the station and its train): pupset.py
+            from . import pupset as PP
+            try:
+                return self._send_body(PP.place(_data_editor_for(s), one("movie", "")), "application/json",
+                                       headers={"Content-Encoding": "gzip"})
+            except Exception as ex:                        # noqa: BLE001
+                return self._send(404, {"error": str(ex)})
+
+        if route == "pup_prop":
+            # a thing a show moves (a rifle, a bag): its model with its pictures, for the viewers
+            got = _prop_model(s, one("name", ""))
+            return self._send(200 if got else 404, got or {"error": "no such model"})
+
+        if route == "cutscenes":
+            # Level > Cutscenes: the pre-rendered movies that can play as their shows, every show, and what is chosen
+            from . import pupshow as PS
+            from . import realtime as RT
+            if not hasattr(s, "_pupshows"):
+                s._pupshows = PS.list_shows(s.disc)
+            from . import protoset as PT
+            st = RT.state(_data_editor_for(s))
+            have = set(PT.SETS) if PT.looks_right(st["proto"]) else set()
+            return self._send(200, dict(
+                ok=True, on=st["on"], edited=sorted(st["edits"]), proto=st["proto"], proto_ok=bool(have),
+                proto_sets=len(PT.SETS),
+                movies=[dict(movie=m, title=RT.TITLES.get(m, m), level=v[0], show=v[2],
+                             missing_set="" if m in have else v[3], from_proto=m in PT.SETS, ps2=RT.on_ps2(m),
+                             tested=m in RT.TESTED) for m, v in RT.MOVIES.items()],
+                shows=[dict(show=x["show"], seconds=x["seconds"],
+                            title=PS.face_title(x["show"]) if x["show"].startswith("fac_") else "",
+                            people=sum(t["kind"] == "character" for t in x["tracks"])) for x in s._pupshows]
+                + [dict(show=n, seconds=round((e["new"].get("frames") or 0) / 30.0, 1), title=e["new"].get("title") or n, mine=True,
+                        level=e["new"].get("level") or "", people=sum(a["kind"] == "character" for a in e.get("added") or []))
+                   for n, e in sorted(st["edits"].items()) if e.get("new")]))
+
+        if route == "cut_choices":
+            # what a cutscene can be given: the game's characters, weapons and things, animations, sounds and levels
+            return self._send(200, dict(ok=True, **_cut_choices(s)))
+
+        if route in ("pup_scene", "pup_scene.bin"):
+            # a whole show for the viewer: its tracks, shots and cast, and its motion, with the edits made on it
+            from . import pupshow as PS
+            from . import realtime as RT
+            show = one("show", "")
+            edit = RT.state(_data_editor_for(s))["edits"].get(show) or {}
+            try:
+                pup, text, data, mine, left = _show_files(s, show, edit)
+                tracks = PS.parse_pup(pup)
+                if route == "pup_scene.bin":
+                    data = RT.edited_motion(tracks, data, edit)
+                    return self._send_body(data[PS.HEADER:], "application/octet-stream")
+                pup = PS.edit_shots(pup, edit)
+                cast = PS.parse_cast(text)
+            except Exception as ex:                        # noqa: BLE001
+                return self._send(404, {"error": str(ex)})
+            names = {e.name.lower() for e in s.disc.archive(PS.TRACK_ARCHIVE)}
+            known = {n[:-5] for n in names if n.endswith(".skel") and n[:-5] + "_lods.rsc" in names}
+            rows, off = [], 0
+            for n, cnt in tracks:
+                kind = PS.kind_of(n, cnt, cast)
+                who = cast.get(n, ("", "", ""))[0]
+                if kind == "prop" and not who:             # no list with it: its model by the track's own name (rfl02 -> rfl)
+                    who = re.sub(r"\d+$", "", n.lower()) + "_lod_01"
+                rows.append(dict(name=n, floats=cnt, offset=off, kind=kind, actor=who,
+                                 code=mine.get(n) or RT.code_of(n, known) if kind == "character" else None))
+                off += cnt
+            talking = None
+            for r in rows:                                 # whose face a facial track is: by the list's name, else its own
+                if r["kind"] == "facial":
+                    own = PS.face_owner(r["name"])
+                    r["of"] = next((q["name"] for q in rows if q["kind"] == "character" and r["actor"]
+                                    and q["actor"].lower() == r["actor"].lower()), None) or next(
+                        (q["name"] for q in rows if q["kind"] == "character" and own in (q["name"].lower(), (q["code"] or ""))), None)
+                    if not r["of"] and not any(q["kind"] == "character" for q in rows) and RT.code_of(own, known):
+                        talking = r["of"] = "(body)"       # a talking face: on its character, standing
+                        body_code = RT.code_of(own, known)
+            if talking:
+                rows.append(dict(name=talking, floats=0, offset=0, kind="character", actor="", code=body_code))
+            shots = [dict(frames=f, shown=[n for (n, _c), v in zip(tracks, vis) if v] + ([talking] if talking else []))
+                     for f, vis in PS.parse_shots(pup)]
+            level, only, note = PS.place_of(show)
+            if edit.get("new"):
+                level, only, note = edit["new"].get("level") or "", "", ""
+            arc = _area_archive(s, level) if level else None
+            movie = next((m for m, v in RT.MOVIES.items() if v[2] == show), None)
+            from . import pupset as PP
+            own = movie if movie in PP.MOVIES and PP.ready(_data_editor_for(s), RT.state(_data_editor_for(s))) else None
+            if own:
+                note = ""
+            return self._send(200, dict(ok=True, show=show, stride=off, tracks=rows, shots=shots,
+                                        talking=talking,
+                                        place=dict(archive=arc, area=level, only=only, set=own, also=[
+                                            dict(archive=_area_archive(s, x), area=x) for x in PS.TOGETHER.get(level, ())
+                                            if _area_archive(s, x)], note=note if arc or not level else
+                                                   "%s is not on this disc." % level),
+                                        replaced=sorted(edit.get("tracks") or {}),
+                                        moves=edit.get("moves") or [], cuts=edit.get("cuts") or [],
+                                        shot_edits=edit.get("shots") or [], left=left,
+                                        cast=edit.get("cast") or {}, models=edit.get("models") or {},
+                                        added=edit.get("added") or [], removed=edit.get("removed") or [],
+                                        new=edit.get("new"), replaces=edit.get("replaces") or "",
+                                        stream=edit.get("sound") or "", dissolves=edit.get("dissolves") or [],
+                                        sound=bool(edit.get("sound")) or show in PS.SOUNDS or any(v[2] == show for v in RT.MOVIES.values()),
+                                        movie=next((m for m, v in RT.MOVIES.items() if v[2] == show), None)))
+
+        if route == "pup_sound.wav":
+            # a show's sound: a pre-rendered movie's own (pssaudio.py; the station's is only in the Xbox's movie), else the
+            # stream the game's scripts start with it
+            import io as _io
+            import wave as _wave
+            from . import pssaudio as PA
+            from . import pupshow as PS
+            from . import realtime as RT
+            from . import stm as _stm
+            show = one("show") or ""
+            mine = (RT.state(_data_editor_for(s))["edits"].get(show) or {}).get("sound")
+            if mine:
+                try:
+                    rate, _n, chans = _stm.decode(s.disc.archive("STREAMS.DAT").read(mine + ".stm"))
+                except Exception as ex:                    # noqa: BLE001
+                    return self._send(404, {"error": str(ex)})
+            movie = "" if mine else (one("movie") or next((m for m, v in RT.MOVIES.items() if v[2] == show), "")).lower()
+            hit = movie and next((f for f in s.vanilla.iso.files()
+                                  if f.path.split("/")[-1].split(";")[0].lower() == movie + ".pss"), None)
+            if mine:
+                pass
+            elif hit:
+                rate, chans = PA.decode(s.vanilla.iso.read_at(hit.lba * 2048, hit.size))
+            elif movie:
+                try:
+                    from .xboxmode import xbox as _xbox
+                    data = RT.movie_stm_xbox(_xbox(_data_editor_for(s)).state()["backup"], movie)
+                except Exception:                          # noqa: BLE001
+                    data = None
+                if not data:
+                    return self._send(404, {"error": "the PS2 disc has no such movie"})
+                rate, _n, chans = _stm.decode(data)
+            elif show in PS.SOUNDS:
+                try:
+                    rate, _n, chans = _stm.decode(s.vanilla.archive("STREAMS.DAT").read(PS.SOUNDS[show] + ".stm"))
+                except Exception as ex:                    # noqa: BLE001
+                    return self._send(404, {"error": str(ex)})
+            else:
+                return self._send(404, {"error": "the game plays this show without a sound of its own"})
+            flat = chans[0][:0]
+            for pair in zip(*chans):
+                flat.extend(pair)
+            buf = _io.BytesIO()
+            with _wave.open(buf, "wb") as w:
+                w.setnchannels(len(chans))
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                w.writeframes(flat.tobytes())
+            return self._send_body(buf.getvalue(), "audio/wav")
+
+        if route in ("pup_track", "pup_track.bin"):
+            # One track of a show as the game's uncompressed .anim (clip name <track>_pup_<show>.anim): the
+            # Animations tab plays it like any clip, on the skeletons and models SWAT.DAT has for it.
+            from . import pupshow as PS
+            clip = one("name", "")
+            try:
+                track, show, count, frames, fps, flat, own = _pup_clip(s, clip)
+            except Exception as ex:                        # noqa: BLE001
+                return self._send(404, {"error": str(ex)})
+            if route == "pup_track.bin":
+                body = PS.raw_anim(count, frames, flat)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionAbortedError):
+                    pass
+                return None
+            out = dict(ok=True, name=clip, show=show, track=track, magic="raw", channels=count, own=own,
+                       frames=frames, keys=frames, fps=fps)
+            if count >= 6 and (count - 3) % 3 == 0:
+                want = (count - 3) // 3
+                rigs = s.rigs_for_clip(PS.TRACK_ARCHIVE, want, clip)
+                stem = track.lower(), re.sub(r"\d+$", "", track.lower()), PS.face_owner(track)      # rfl02: rfl.skel first
+                rigs = sorted(rigs, key=lambda r: r[0].lower()[:-5] not in stem)
+                out.update(bones=want, skeletons=[lbl for lbl, _b, _n, _w in rigs],
+                           exportable=[lbl for lbl, _b, _n, w in rigs if w],
+                           skeleton_notes={lbl: n for lbl, _b, n, _w in rigs if n})
+            return self._send(200, out)
 
         if route == "anim":
             # A decoded animation: the header, which channels move, and the
@@ -6387,8 +6751,16 @@ class Handler(BaseHTTPRequestHandler):
             lvl = s.level(arc, area=one("area") or None)
             # a level only the mods folder has is read from its own files (the disc does not have it: it showed no
             # doors, cameras, glows or AI spawn points at all)
-            src = _LevelFiles(lvl) if s._mods_folder_of(arc) else s.disc
-            return self._send(200, levelmeta.everything(src, arc, lvl))
+            src = _LevelFiles(lvl, s) if s._mods_folder_of(arc) else s.disc
+            ev = levelmeta.everything(src, arc, lvl)
+            # the doors from one sub area straight to another (Sub Area Links > Doors between sub areas): drawn in the
+            # area each stands in (2026-12-11)
+            try:
+                from . import subdoors as _SD
+                ev["subdoors"] = _SD.all_doors(_SD._home(s).home).get(arc.upper(), [])
+            except Exception:                                   # noqa: BLE001
+                ev["subdoors"] = []
+            return self._send(200, ev)
 
         if route == "level_props":
             # The environment files belonging to one level area, grouped so
@@ -6646,6 +7018,18 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, OSError, KeyError, zipfile.BadZipFile) as ex:
             return self._send(200, dict(ok=False, error_text=str(ex)))
         return self._send(404, {"error": "no such route: %s" % route})
+
+    def _send_body(self, body, ctype, headers=None):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError):
+            pass
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -8464,11 +8848,35 @@ class Handler(BaseHTTPRequestHandler):
                     tris, mats, texs = MA.from_native(nat.get("filename") or "", _b64.b64decode(nat.get("data") or ""))
                 tris = MA.place(tris, [float(v) for v in body.get("pos") or (0, 0, 0)], float(body.get("turn") or 0),
                                 float(body.get("scale") or 1), bool(body.get("keep_place")))
+                from . import movingpart as MP
+                motion = MP.clean_motion(body.get("motion"))
                 r = MA.add_to_level(s, arc, tris, mats, texs, body.get("name") or "custom",
-                                    bool(body.get("collision", True)), body.get("manifest"), body.get("area"))
+                                    bool(body.get("collision", True)), body.get("manifest"), body.get("area"),
+                                    motion=motion)
             except (MA.ModelError, CC.CollError, KeyError, ValueError, TypeError) as ex:
                 return self._send(200, dict(ok=False, error_text=str(ex)))
-            s.note("%s: model %s added (%d triangles)" % (arc, r["name"], r["triangles"]))
+            except Exception as ex:                                     # noqa: BLE001
+                if type(ex).__name__ != "MotionError":
+                    raise
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+            s.note("%s: model %s added (%d triangles)%s" % (arc, r["name"], r["triangles"],
+                                                            (", " + r["motion"]) if r.get("motion") else ""))
+            return self._send(200, dict(ok=True, **r))
+
+        if route == "model_motion":
+            # A moving part's motion changed (movingpart.py): its animation chunk (SAN0, right after its model)
+            # written again on every bundle the level has -- a stock one too (Ranch's windmill faster). The pivot and
+            # the skeleton stay. One Ctrl+Z.
+            from . import movingpart as MP
+            arc = body["archive"]
+            try:
+                motion = MP.clean_motion(body.get("motion"))
+                if motion is None:
+                    raise MP.MotionError("pick a motion: spin, swing or slide")
+                r = MP.set_motion(s, arc, body.get("zone") or "", motion, body.get("manifest"), body.get("area"))
+            except (MP.MotionError, KeyError, ValueError, TypeError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+            s.note("%s: %s now %s" % (arc, r["zone"], r["motion"]))
             return self._send(200, dict(ok=True, **r))
 
         if route == "coll_autogen":
@@ -8596,6 +9004,262 @@ class Handler(BaseHTTPRequestHandler):
             pm = s._mp_partner(arc, "x") if arc else None
             return self._send(200, dict(ok=True, on=s.sync_mp, partner=pm[0] if pm else None))
 
+        if route == "door_make_working":
+            # Sub Area Links: a .sub door made to work in game -- prompt + Square (doorwork.py, 2026-12-10)
+            from . import doorwork as DW
+            try:
+                return self._send(200, DW.make_working(s, body["archive"], body.get("id"), body.get("name") or None))
+            except (DW.DoorError, KeyError, ValueError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "pup_scene_import":
+            # A whole cutscene back from Blender (.glb, glbscene.py): the parts that changed, kept with the cutscene edits
+            import base64 as _b64
+            import numpy as _np
+            from . import glbscene as GB
+            from . import pupshow as PS
+            from . import realtime as RT
+            from . import skeleton as SK
+            show = body.get("show", "")
+            de = _data_editor_for(s)
+            st = RT.state(de)
+            edit = st["edits"].get(show) or {}
+            try:
+                pup, _text, data, _codes, _left = _show_files(s, show, edit)
+                tracks = PS.parse_pup(pup)
+                data = RT.edited_motion(tracks, data, edit)[PS.HEADER:]
+                per = sum(c for _n, c in tracks)
+                motion = _np.frombuffer(data, "<f4", len(data) // 4 // per * per).reshape(-1, per)
+                rows, skels, off = [], {}, 0
+                given = {t["name"]: t for t in body.get("tracks") or []}
+                for n, c in tracks:
+                    g = given.get(n) or {}
+                    rows.append(dict(name=n, floats=c, offset=off, kind=g.get("kind"), of=g.get("of")))
+                    if g.get("kind") == "character" and g.get("code"):
+                        _v, _d, bones, _r = SK.parse(s.disc.read(PS.TRACK_ARCHIVE, g["code"] + ".skel"))
+                        at = {x.name: i for i, x in enumerate(bones)}
+                        skels[n] = [(x.name, at[x.parent] if x.parent in at else -1, tuple(x.offset or (0, 0, 0))) for x in bones]
+                    off += c
+                got, notes = GB.changes(_b64.b64decode(body["glb"]), rows, motion, skels)
+            except Exception as ex:                        # noqa: BLE001
+                return self._send(400, {"error": str(ex)})
+            out = dict(ok=True, show=show, changed=[n for n, _v in got], notes=notes, written=False)
+            if body.get("dry") or not got:
+                return self._send(200, out)
+            mine = st["edits"].setdefault(show, {})
+            for n, rows_ in got:
+                mine.setdefault("tracks", {})[n] = RT.keep_track(de, show, n, rows_.tobytes())
+            names = {n for n, _v in got}                   # what was moved here before is in the new motion
+            mine["moves"] = [m for m in mine.get("moves") or [] if m.get("track") not in names]
+            RT.save_state(de, st)
+            return self._send(200, dict(out, written=True))
+
+        if route == "pup_import":
+            # A cutscene's part edited in Blender: the .bvh back as that track (kept with the cutscene edits)
+            from . import animraw as RA
+            from . import bvh as BVH
+            from . import pupshow as PS
+            from . import realtime as RT
+            from . import skeleton as SK
+            try:
+                track, show, count, frames, _fps, flat, own = _pup_clip(s, body["name"])
+                if "facial" in track.lower():
+                    raise ValueError("A face has no bones to bring back from Blender.")
+                bones = None
+                if body.get("skeleton"):
+                    _v, _d, bones, _r = SK.parse(s.disc.read(PS.TRACK_ARCHIVE, body["skeleton"]))
+                new, rep = BVH.bvh_to_anim(PS.raw_anim(count, frames, flat), body["bvh"], bones=bones, euler=None,
+                                           tolerance=BVH.DCC_TOLERANCE, rounding="nearest", allow_reshape=True,
+                                           reshape_threshold=0)
+                got = RA.parse(new)
+            except Exception as ex:                        # noqa: BLE001
+                return self._send(400, {"error": str(ex)})
+            rows = [list(got.at_key(min(k, got.keys - 1))) for k in range(frames)]
+            changed = sum(abs(v - w) > 1e-5 for r, k in zip(rows, range(frames)) for v, w in zip(r, flat[k * count:]))
+            out = dict(ok=True, name=body["name"], changed_samples=changed, total_samples=count * frames, frames=frames,
+                       given=got.keys, report={k: v for k, v in rep.items() if isinstance(v, (int, float, str, bool, list))})
+            if body.get("dry") or not changed:
+                return self._send(200, dict(out, written=False))
+            import array as _array
+            vals = _array.array("f")
+            for r in rows:                                 # back to the show's own: a root at its place in the level
+                vals.extend([r[0] + own[0], r[1] + own[1], r[2] + own[2]] + r[3:])
+            de = _data_editor_for(s)
+            path = RT.keep_track(de, show, track, vals.tobytes())
+            st = RT.state(de)
+            st["edits"].setdefault(show, {}).setdefault("tracks", {})[track] = path
+            RT.save_state(de, st)
+            return self._send(200, dict(out, written=True))
+
+        if route == "cutscenes_set":
+            # {on: [movies]} and / or {show, moves, shots, add_shots}: kept in cutscenes.json, put in by Build (Xbox)
+            from . import realtime as RT
+            de = _data_editor_for(s)
+            st = RT.state(de)
+            if "on" in body:
+                st["on"] = [m for m in RT.MOVIES if m in set(body["on"])]
+            if "proto" in body:
+                from . import protoset as PT
+                path = (body["proto"] or "").strip().strip('"')
+                if path and not PT.looks_right(path):
+                    path = os.path.join(path, "SWAT.ZIP") if PT.looks_right(os.path.join(path, "SWAT.ZIP")) else ""
+                    if not path:
+                        return self._send(200, dict(ok=False, error_text="That is not the prototype's SWAT.ZIP."))
+                st["proto"] = path
+            if body.get("show"):
+                e = st["edits"].setdefault(body["show"], {})
+                for k in ("moves", "shots", "cuts", "cast", "models", "added", "removed", "sound", "replaces", "dissolves"):
+                    if k in body:
+                        e[k] = body[k]
+                if "new" in body and body["new"]:
+                    e["new"] = dict(e.get("new") or {}, **body["new"])
+                    if "start" not in e["new"]:
+                        e["new"]["start"] = _level_start(s, e["new"].get("level") or "")
+                if body.get("delete") and e.get("new"):
+                    e.clear()
+                for t in body.get("put_back") or []:       # replaced tracks given back; "*": all of them
+                    e["tracks"] = {} if t == "*" else {n: f for n, f in (e.get("tracks") or {}).items() if n != t}
+                for shot, track, shown in body.get("add_shots") or []:
+                    e["shots"] = [x for x in e.get("shots") or [] if x[:2] != [shot, track]] + [[shot, track, shown]]
+                if not any(e.get(k) for k in ("moves", "shots", "cuts", "tracks", "cast", "models", "added", "removed", "sound",
+                                              "replaces", "new", "dissolves")):
+                    st["edits"].pop(body["show"])
+            RT.save_state(de, st)
+            return self._send(200, dict(ok=True, on=st["on"]))
+
+        if route == "level_exit_add":
+            # a level exit: "Press [] to <text>" there, Square ends the level (doorwork.make_exit, 2026-12-10)
+            from . import doorwork as DW
+            try:
+                arc = body["archive"]
+                lvl = s.level(arc, manifest=body.get("manifest"), area=body.get("area"))
+                return self._send(200, DW.make_exit(s, arc, [float(v) for v in body["pos"]], body.get("text") or None,
+                                                    lvl=lvl))
+            except (DW.DoorError, KeyError, ValueError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "level_chain_exit":
+            # one click: the level's own end triggers off, a level exit here, no stats screen, the next chapter's
+            # load show black (doorwork.make_chain_exit, 2026-12-09)
+            from . import doorwork as DW
+            try:
+                arc = body["archive"]
+                lvl = s.level(arc, manifest=body.get("manifest"), area=body.get("area"))
+                return self._send(200, DW.make_chain_exit(s, arc, [float(v) for v in body["pos"]],
+                                                          body.get("text") or None, lvl=lvl))
+            except (DW.DoorError, KeyError, ValueError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "level_auto_end":
+            # does the level end by itself (op1428 in its scripts), or only at its level exits (doorwork, 2026-12-10)
+            from . import doorwork as DW
+            try:
+                if "on" in body:
+                    return self._send(200, DW.set_auto_end(s, body["archive"], bool(body["on"]), hint=body.get("hint"),
+                                                                lock=body.get("lock")))
+                return self._send(200, dict(ok=True, **DW.auto_end(s, body["archive"])))
+            except (DW.DoorError, KeyError, ValueError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "door_skel":
+            # Sub Area Links: the door's character keeps its own proportions (Xbox recomp)
+            from . import loadout as _lo
+            try:
+                return self._send(200, _lo.door_skel_write(s, body["archive"], body.get("id"), body.get("type") or "",
+                                                           body.get("model") or ""))
+            except (KeyError, ValueError, IndexError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "door_loadout":
+            # Sub Area Links: a door's weapons and ammo, given as the player goes through it (Xbox recomp)
+            from . import loadout as _lo
+            try:
+                if "weapons" in body:
+                    return self._send(200, _lo.door_write(s, body["archive"], body.get("id"), body["weapons"],
+                                                          bool(body.get("replace"))))
+                return self._send(200, dict(ok=True, **_lo.door_read(s, body["archive"], body.get("id"))))
+            except (KeyError, ValueError, IndexError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "level_loadout":
+            # Player loadout per chapter (loadout.py): get, or set one chapter with "row"
+            from . import loadout as _lo
+            try:
+                if "row" in body:
+                    return self._send(200, _lo.write(s, body["archive"], body["row"], body.get("character"),
+                                                     body.get("weapons"), body.get("ammo")))
+                return self._send(200, dict(ok=True, **_lo.read(s, body["archive"])))
+            except (KeyError, ValueError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "xbox_seamless":
+            # Remove load screens (Xbox): get, or set with "on" (hookmods.set_seamless)
+            from . import hookmods as _hm
+            de = _data_editor_for(s)
+            if de is None:
+                return self._send(200, dict(ok=False, error_text="The Data Editor folder is not set up"))
+            if "on" in body:
+                _hm.set_seamless(de, bool(body["on"]))
+            return self._send(200, dict(ok=True, on=_hm.seamless(de)))
+
+        if route == "subdoors":
+            # Sub Area Links > Doors between sub areas (Xbox): list, add {from, to, pos, arrive}, remove <index>
+            from . import subdoors as SD
+            try:
+                if body.get("add"):
+                    a = body["add"]
+                    return self._send(200, SD.add(s, body["archive"], a.get("from"), a.get("to"), a.get("pos") or [],
+                                                  a.get("arrive"), a.get("character"), a.get("after_done"),
+                                                  a.get("set_var"), a.get("if_var")))
+                if body.get("set"):
+                    o = body["set"]
+                    return self._send(200, SD.set_options(s, body["archive"], o.get("index"), o.get("after_done"),
+                                                          o.get("set_var"), o.get("if_var"), o.get("character"),
+                                                          o.get("weapons"), o.get("keep_bank"), o.get("conds"),
+                                                          o.get("ck_restart"), o.get("ck_retry")))
+                if body.get("choices"):                         # what a door there can wait for (who, AI states, flags)
+                    return self._send(200, SD.cond_choices(s, body["archive"], body["choices"]))
+                if body.get("remove") is not None:
+                    return self._send(200, SD.remove(s, body["archive"], body["remove"]))
+                return self._send(200, SD.read(s, body["archive"]))
+            except Exception as ex:                             # noqa: BLE001
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "door_levels":
+            # Sub Area Links: the sub area levels brought into an archive; remove: one's files out again
+            from . import doorwork as DW
+            try:
+                if body.get("remove"):
+                    return self._send(200, DW.remove_level_files(s, body["archive"], body["remove"]))
+                return self._send(200, dict(ok=True, levels=DW.added_levels(s, body["archive"])))
+            except (DW.DoorError, KeyError, ValueError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "door_remove":
+            # a door taken out with its rooms and rules; drop_level: the files brought in for its level too
+            from . import doorwork as DW
+            try:
+                return self._send(200, DW.remove_door(s, body["archive"], body.get("id"),
+                                                      drop_level=bool(body.get("drop_level")),
+                                                      dry=bool(body.get("dry"))))
+            except (DW.DoorError, KeyError, ValueError, IndexError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "door_status":
+            from . import doorwork as DW
+            try:
+                return self._send(200, dict(ok=True, **DW.status(s, body["archive"], body.get("id"))))
+            except (DW.DoorError, KeyError, ValueError, IndexError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
+        if route == "door_bring_level":
+            # a door leading to a level of another archive: that level's files copied into this archive's mod folder
+            from . import doorwork as DW
+            try:
+                return self._send(200, DW.bring_level(s, body["archive"], body["level"], dry=bool(body.get("dry"))))
+            except (DW.DoorError, KeyError, ValueError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+
         if route == "event_edit":
             # A light glow, camera shot, AI spawn point or door added or removed (eventedit.py): a text edit of
             # its own file, through Studio.write (Ctrl+Z; a mods folder level's own folder).
@@ -8607,6 +9271,35 @@ class Handler(BaseHTTPRequestHandler):
             if not src:
                 ext = EE.KIND_EXT.get(kind, "")
                 have = [e.name for e in lvl.dave if e.name.lower().endswith(ext)] if ext else []
+                empty_sub = None
+                if have and kind == "transition" and op == "add":
+                    # a .sub with every door removed (NumSubLevels 0): nothing to copy, so made as a first door
+                    # again, its MasterNameDisplay kept (2026-12-09: "this file has no door to copy")
+                    from . import doorwork as _dw0
+                    old_sub = (_dw0._read(s, arc, have[0]) or b"").decode("latin-1")
+                    if not re.search(r"^\s*SubLevel\s*\{", old_sub, re.M):
+                        empty_sub = old_sub
+                if (not have or empty_sub is not None) and kind == "transition" and op == "add":
+                    # a level with no doors yet: its first one makes its .sub (2026-12-10, asked: doors in every level)
+                    from . import doorwork as _dw
+                    master = (getattr(lvl, "lvl_file", None) or ("lvl_" + arc.split("/")[-1].split(".")[0])).rsplit(".", 1)[0]
+                    others = [e.name[:-4] for e in lvl.dave if e.name.lower().endswith(".lvl")
+                              and e.name[:-4].lower() != master.lower()]
+                    try:                                    # a level brought in (not built yet) first
+                        others = [x["level"] for x in _dw.added_levels(s, arc)] + others
+                    except Exception:                       # noqa: BLE001
+                        pass
+                    dest = body.get("level") or (others[0] if others else master)
+                    sub = have[0] if empty_sub is not None else master + ".sub"
+                    shown = master.replace("lvl_", "").capitalize()
+                    if empty_sub:
+                        m_disp = re.search(r"MasterNameDisplay[ 	]+(\S+)", empty_sub)
+                        shown = m_disp.group(1) if m_disp else shown
+                    text = EE.new_sub(master, shown, body.get("pos") or [0, 0, 0], dest)
+                    _dw._put(s, arc, sub, text.encode("latin-1"), "add the level's first door", s.journal.new_group())
+                    s.note("%s: made %s with its first door (to %s)" % (arc, sub, dest))
+                    return self._send(200, dict(ok=True, source=sub, name="the level's first door (to %s)" % dest,
+                                                created=True))
                 if not have:
                     return self._send(200, dict(ok=False, error_text="This level has no %s file to add a %s to"
                                                 % (ext or "?", kind)))
@@ -9565,7 +10258,9 @@ class Handler(BaseHTTPRequestHandler):
                                 own_pose=bool(body.get("own_pose")), weapon=body.get("weapon") or None,
                                 wanims=body.get("wanims") or None,
                                 pose_weapon=body.get("pose_weapon", True) is not False,
-                                scene=body.get("scene") or None)
+                                scene=body.get("scene") or None,
+                                lines=body.get("lines"), line_gap=float(body.get("line_gap") or 0),
+                                line_scale=float(body.get("line_scale") or 0))
             except Exception as ex:                         # noqa: BLE001
                 return self._send(400, {"error": str(ex)})
             de = _data_editor_for(s)
@@ -10470,10 +11165,23 @@ def serve(studio, port=8731, open_browser=True, host="127.0.0.1"):
 class _LevelFiles:
     """levelmeta's game interface (read, toc) over one Level's own archive -- a mods folder level's files."""
 
-    def __init__(self, lvl):
+    def __init__(self, lvl, studio=None):
         self.lvl = lvl
+        self.studio = studio
 
     def read(self, archive, name):
+        # Game: Xbox -- the Xbox's own view first (its Xbox-only edits): perfnew's door file had 26 doors there and 1
+        # in the PS2 copy, so the level editor drew none of them and "Show in the level editor" found nothing
+        # (2026-12-11)
+        st = self.studio
+        if st is not None:
+            try:
+                if st._xbox_side():
+                    data = st._xbox_now(archive, name)
+                    if data is not None:
+                        return data
+            except Exception:                                   # noqa: BLE001
+                pass
         return self.lvl._read(name)
 
     def toc(self, archive):
@@ -10814,6 +11522,193 @@ def _xbox_render(s, lvl, geo):
         swapped += 1
     geo["xbox_view"] = dict(models=swapped, changed=kept)
     return geo
+
+
+PUP_ARC = "@pupshows"                     # the Animations tab's list of cutscene parts
+
+
+def _pup_clip(s, clip):
+    """A cutscene's part as a clip: (track, show, values, frames, fps, [values a frame], the root's own place). A show keeps
+    a root's place in the level, a clip how far it is from where the skeleton has it: that is taken off (`own`), so the
+    part plays, exports and comes back like any clip."""
+    from . import pupshow as PS
+    from . import realtime as RT
+    from . import skeleton as SK
+    track, show = PS.split_clip(clip)
+    edit = RT.state(_data_editor_for(s))["edits"].get(show) or {}
+    if edit.get("moves") or edit.get("tracks"):
+        tracks = PS.parse_pup(s.disc.read(PS.TRACK_ARCHIVE, show + ".pup"))
+        data = RT.edited_motion(tracks, s.disc.read(PS.MOTION_ARCHIVE, show + ".iani"), edit)
+        count, frames, fps, flat = PS.values_of(tracks, data, track)
+    else:
+        count, frames, fps, flat = PS.track_values(s.disc, show, track)
+    if count in (15, 16) and "facial" in track.lower():    # a talking face: its character, standing still
+        import array as _array
+        names = {e.name.lower() for e in s.disc.archive(PS.TRACK_ARCHIVE)}
+        code = RT.code_of(PS.face_owner(track), {n[:-5] for n in names if n.endswith(".skel")})
+        if not code:
+            raise PS.PupError("no character is known for %s" % track)
+        count = 3 + 3 * len(SK.parse(s.disc.read(PS.TRACK_ARCHIVE, code + ".skel"))[2])
+        return track, show, count, frames, fps, _array.array("f", bytes(4 * count * frames)), (0.0, 0.0, 0.0)
+    own = (0.0, 0.0, 0.0)
+    if count >= 100:
+        names = {e.name.lower() for e in s.disc.archive(PS.TRACK_ARCHIVE)}
+        code = RT.code_of(track, {n[:-5] for n in names if n.endswith(".skel")})
+        if code:
+            own = tuple(SK.parse(s.disc.read(PS.TRACK_ARCHIVE, code + ".skel"))[2][0].offset or own)
+    for k in range(0, len(flat), count) if any(own) else ():
+        for i in range(3):
+            flat[k + i] -= own[i]
+    return track, show, count, frames, fps, flat, own
+
+
+def _area_archive(s, area):
+    """The level archive that has an area's models (its own level before one that only visits it)."""
+    if not hasattr(s, "_area_arcs"):
+        s._area_arcs = {}
+    if area not in s._area_arcs:
+        hits = []
+        for a in list_levels(s.disc):
+            try:
+                if any(e.name.lower() == area + ".rsc" for e in s.disc.archive(a)):
+                    hits.append(a)
+            except Exception:                              # noqa: BLE001
+                continue
+        stem = area[4:]
+        hits.sort(key=lambda a: (not a.upper().startswith("LVLS_SNG"), a.rsplit("/", 1)[-1][:-4].lower() != stem[:8], a))
+        s._area_arcs[area] = hits[0] if hits else None
+    return s._area_arcs[area]
+
+
+def _show_files(s, show, edit):
+    """A show as its cast is now: (.pup, .csv text, .iani, {track: character}, [what could not be put in])."""
+    from . import cutcast as CC
+    from . import pupshow as PS
+    from . import realtime as RT
+
+    def read(name):
+        try:
+            return s.disc.read(PS.TRACK_ARCHIVE, name)
+        except Exception:                                  # noqa: BLE001
+            return None
+
+    def base():
+        pup = s.disc.read(PS.TRACK_ARCHIVE, show + ".pup")
+        csv = read(show + ".csv")
+        return pup, csv.decode("latin-1") if csv else PS.default_cast(PS.parse_pup(pup)), s.disc.read(PS.MOTION_ARCHIVE, show + ".iani")
+    if not CC.changed(edit):
+        return base() + ({}, [])
+    key = (show, json.dumps({k: edit.get(k) for k in ("cast", "models", "removed", "added", "new")}, sort_keys=True))
+    if getattr(s, "_show_made", (None,))[0] != key:        # asked for twice in a row: the scene, then its motion
+        names = {e.name.lower() for e in s.disc.archive(PS.TRACK_ARCHIVE)}
+        known = {n[:-5] for n in names if n.endswith(".skel") and n[:-5] + "_lods.rsc" in names}
+        s._show_made = (key, CC.make(read, show, edit, base, lambda t: RT.code_of(t, known)))
+    return s._show_made[1]
+
+
+def _cut_choices(s):
+    from . import cutcast as _CC
+    if not hasattr(s, "_cut_lists"):
+        from . import pupshow as PS
+        files = {e.name.lower() for e in s.disc.archive("SWAT.DAT")}
+        codes = sorted(n[:-5] for n in files if n.endswith(".skel") and n[:-5] + "_lods.rsc" in files and n[:-5] + ".cr" in files)
+        names, models = {}, {}
+        for n in files:                                    # who is who: the casts of the game's shows, then the Showdown list
+            if n.endswith(".csv") and "pupshow" in n:
+                try:
+                    for t, (who, kind, _sk) in PS.parse_cast(s.disc.read("SWAT.DAT", n).decode("latin-1")).items():
+                        if kind == "character" and t.lower() in files_codes(codes) and not re.match(r"(?i)(player|actor)", who):
+                            names.setdefault(t.lower(), who)
+                        elif kind == "model" and who and not who.lower().startswith("kfx"):
+                            models[who.lower()] = models.get(who.lower(), 0) + 1
+                except Exception:                          # noqa: BLE001
+                    continue
+        try:
+            for who, code in re.findall(r"([A-Z][A-Za-z.' -]+?) ?\(m(\w{3})\)", s.disc.read("SWAT.DAT", "snd_98.csv").decode("latin-1")):
+                names[code.lower()] = who.strip()
+        except Exception:                                  # noqa: BLE001
+            pass
+        guns = []
+        try:
+            text = s.disc.read("SWAT.DAT", "swat.guns").decode("latin-1")
+            for name, model in re.findall(r"(?s)TypeName\s+(\S+).*?ModelName\s+(\S+)", text):
+                if model.lower() + ".mod" in files and not name.endswith("_u"):
+                    guns.append(dict(name=name.replace("_", " "), model=model.lower()))
+        except Exception:                                  # noqa: BLE001
+            pass
+        for m in (x[:-4] for x in files if x.endswith(".mod")):
+            if not re.search(r"_face$|_lod_0[2-9]$|^lvl_|_hd\d|_hat|shadow|bound|collision", m) and m.split("_lod_")[0] not in codes:
+                models.setdefault(m, 0)
+        s._cut_lists = dict(
+            characters=[dict(code=c, name=names.get(c, "")) for c in codes], weapons=guns,
+            things=sorted((m for m in models if m + ".mod" in files and m not in _CC.BONELESS), key=lambda m: (-models[m], m)),
+            clips=sorted(n[:-5] for n in files if n.endswith(".anim")),
+            sounds=sorted(set(PS.SOUNDS.values())),
+            levels=[dict(level=k, name=v) for k, v in PS.NAMES.items() if k.startswith("lvl_") and _area_archive(s, k)])
+    return s._cut_lists
+
+
+def _level_start(s, level):
+    """[x, y, z, heading] where a level's player starts (its .spwn), or None."""
+    try:
+        text = s.disc.read(_area_archive(s, level), level + ".spwn").decode("latin-1")
+        return [float(v) for v in re.search(r"Position\s+(\S+)\s+(\S+)\s+(\S+)\s+Heading\s+(\S+)", text).groups()]
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def files_codes(codes, _kept={}):
+    """The codes as a set, made once."""
+    if _kept.get("of") is not codes:
+        _kept.update(of=codes, set=set(codes))
+    return _kept["set"]
+
+
+def _prop_model(s, name):
+    """{positions, uvs, indices, groups: [{start, count, texture}], textures: {name: a .png as a data address}} of a
+    model a show moves (rfl_lod_01), or None."""
+    import base64
+    from . import texture as TX
+    from .modeladd import _lib
+    if not hasattr(s, "_prop_models"):
+        s._prop_models = {}
+    if name in s._prop_models:
+        return s._prop_models[name]
+    out = None
+    try:
+        builder, modfmt = _lib()[:2]
+        from rdrformats import tex as _tex
+
+        def read(f):
+            for arc in s.disc.locate(f) or []:
+                return s.disc.read(arc, f)
+            raise KeyError(f)
+        tris, mats = builder.triangles_of(modfmt.read(read(name + ".mod")))
+        pos, uv, idx, groups, pics = [], [], [], [], {}
+        for m, mat in enumerate(mats):
+            start = len(idx)
+            for t in tris:
+                if t.material == m:
+                    for c in t.corners:
+                        idx.append(len(pos) // 3)
+                        pos.extend(round(v, 4) for v in c.position)
+                        uv.extend(round(v, 4) for v in (c.uv1 or (0.0, 0.0)))
+            tname = (mat.textures or [""])[0].lower()
+            if tname and tname not in pics:
+                try:
+                    im = _tex.read(read(tname + ".tex")).image
+                    pics[tname] = "data:image/png;base64," + base64.b64encode(
+                        TX.encode_png(im.shape[1], im.shape[0], im.tobytes())).decode()
+                except Exception:                          # noqa: BLE001
+                    pics[tname] = None
+            if len(idx) > start:
+                groups.append(dict(start=start, count=len(idx) - start, texture=tname if pics.get(tname) else None))
+        out = dict(ok=True, name=name, positions=pos, uvs=uv, indices=idx, groups=groups,
+                   textures={k: v for k, v in pics.items() if v})
+    except Exception:                                      # noqa: BLE001
+        out = None
+    s._prop_models[name] = out
+    return out
 
 
 def _data_editor_for(studio):

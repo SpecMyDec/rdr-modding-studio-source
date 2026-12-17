@@ -88,6 +88,11 @@ FEATURES = [
     # 2026-12-01: Level > Load screen: a level's load show plays at least its MinLoadTime (codemods_loadhold.py); END
     ("loadhold", "Load Screen Time", "A level's load screen plays for at least the time set in Level > Load screen (MinLoadTime in its .lsh), so its animation can be seen through; the level still waits for its own loading.",
      "Nothing to press. Added by the Data Editor's build when a level has a load screen time."),
+    # 2026-12-16: the Xbox trainer's level pick and turbo, on the PS2; again at the END
+    ("levelsel", "Level Select", "Every chapter of the story book can be opened and started, on any save: turn the pages to the level you want.",
+     "Story > New (or Bounty Hunter): left / right turn the pages, X begins the chapter shown. The game saves from there on, as it does after any chapter."),
+    ("turbo", "Turbo", "The whole game runs at twice the speed, to get through a level or a cutscene quickly. Voices keep their own speed.",
+     "R3+X. (Slow-Mo wins while both are on.)"),
 ]
 KEYS = [f[0] for f in FEATURES]
 # set by the Data Editor's build, not ticked in the Code Mods tab
@@ -139,8 +144,16 @@ ORIG_FILESZ, ORIG_ELF_SIZE = 0x1BD3B3, 0x1BE4E4
 TAG = b"CMOD"                       # + u32 feature mask, after the installer table (our marker)
 
 # controls (the original research's defaults)
-TOGGLE = {"noclip": "L3+R3", "freeze": "R3+TRIANGLE", "camlock": "R3+CIRCLE", "slowmo": "R3+SQUARE"}
+TOGGLE = {"noclip": "L3+R3", "freeze": "R3+TRIANGLE", "camlock": "R3+CIRCLE", "slowmo": "R3+SQUARE", "turbo": "R3+CROSS"}
 SLOW_FACTOR = 0.25
+TURBO_FACTOR = 2.0
+# the story book (bookchapterview): a chapter's byte +0x35 says it was played; turning to one that was not is refused, and
+# to any at all in a new story (game mode 0x79E21C is not 1, Bounty Hunter)
+LEVELSEL = ((0x0011B240, 0x90420035, 0x24020001, "the chapter shown counts as played"),
+            (0x0011B2C8, 0x90420035, 0x24020001, "the next chapter counts as played"),
+            (0x0011B358, 0x90420035, 0x24020001, "the chapter before counts as played"),
+            (0x0011B26C, 0x14620076, 0x00000000, "pages turn on in a new story too"),
+            (0x0011B2F8, 0x14620027, 0x00000000, "pages turn back in a new story too"))
 # extra caves (2026-11-08), in the same free 0x000F0000 block
 CAVE_OWN, CAVE_SLOW = 0x000FD000, 0x000FD200
 CAVE_DMG = 0x000FD400              # god mode / one-hit kills (one shared cave: both hook the same two words)
@@ -185,7 +198,7 @@ class controls:
         global UNLOCKNEW_NAMES
         self.saved = (dict(TOGGLE), dict(CTRL), list(UNLOCKNEW_NAMES))
         UNLOCKNEW_NAMES = list(self.mapping.get("_unlocknew") or [])
-        for k in ("noclip", "freeze", "camlock", "slowmo"):
+        for k in ("noclip", "freeze", "camlock", "slowmo", "turbo"):
             if self.mapping.get(k):
                 mask(self.mapping[k])                           # a name that is not a button: refused here
                 TOGGLE[k] = self.mapping[k]
@@ -213,8 +226,9 @@ D_CAMLOCK, D_CAMLOCK_TOGGLES, D_CAM_KEY, D_CAM_FRAMES, D_CAM_MTX = 0x30, 0x34, 0
 D_MENU_W = 0x74
 DATA_SIZE = 0x80
 D_SLOW, D_SLOW_TOGGLES = 0x90, 0x94         # beyond the menu widget slots (0x74..0x83); zeroed only when slowmo is built
+D_TURBO, D_TURBO_TOGGLES = 0x98, 0x9C
 DATA_SIZE_SLOW = 0xA0
-FLAG_OFF = {"noclip": D_ENABLED, "freeze": D_FREEZE, "camlock": D_CAMLOCK, "slowmo": D_SLOW}
+FLAG_OFF = {"noclip": D_ENABLED, "freeze": D_FREEZE, "camlock": D_CAMLOCK, "slowmo": D_SLOW, "turbo": D_TURBO}
 
 # ---------------------------------------------------------------- assembler (the original research's asm.py)
 REGS = {n: i for i, n in enumerate(
@@ -422,7 +436,7 @@ def build_input(img, feats):
     combo_of = {k: mask(TOGGLE[k]) for k in feats if k in TOGGLE}
     order = [k for k in KEYS if k in combo_of]
     toggles = [(combo_of[k], FLAG_OFF[k], {"noclip": D_TOGGLES, "freeze": D_FREEZE_TOGGLES,
-                                           "camlock": D_CAMLOCK_TOGGLES, "slowmo": D_SLOW_TOGGLES}[k], k) for k in order]
+                                           "camlock": D_CAMLOCK_TOGGLES, "slowmo": D_SLOW_TOGGLES, "turbo": D_TURBO_TOGGLES}[k], k) for k in order]
     fly_buttons = mask(CTRL["up"]) | mask(CTRL["down"]) | mask(CTRL["fast"]) | mask(CTRL["slow"])
     target, w = _target_of_jal(img, site)
     a = Asm(cave)
@@ -735,8 +749,17 @@ def build_cheatsmenu(img):
     return a.assemble(), hooks
 
 
-def build_slowmo(img):
-    """Slow-Mo: wrap the per-frame timer; when on, scale the frame time (and its reciprocal) by SLOW_FACTOR."""
+def build_levelsel(img):
+    """Level Select: the story book's pages all open (LEVELSEL)."""
+    for at, was, _new, _why in LEVELSEL:
+        if img is not None and img.word(at) != was:
+            raise ValueError("Level Select: 0x%08X is %08X, not the vanilla %08X" % (at, img.word(at), was))
+    return [], [(at, new, why) for at, _was, new, why in LEVELSEL]
+
+
+def build_slowmo(img, slow=True, turbo=False):
+    """Slow-Mo and Turbo: wrap the per-frame timer; when on, scale the frame time (and its reciprocal) by SLOW_FACTOR or
+    TURBO_FACTOR."""
     if (img.word(SLOW_FN), img.word(SLOW_FN + 4)) != SLOW_FN_WORDS:
         raise ValueError("0x%08X is not the vanilla frame timer -- not the vanilla executable?" % SLOW_FN)
     a = Asm(CAVE_SLOW)
@@ -745,12 +768,21 @@ def build_slowmo(img):
     a.jal("slow_stub", "run the game's own timer")
     a.nop()
     a.la("t9", DATA)
-    a.lw("t7", D_SLOW, "t9")
-    a.beq("t7", "zero", "slow_done")
+    a.li_s("f1", SLOW_FACTOR)
+    if slow:
+        a.lw("t7", D_SLOW, "t9")
+        a.bne("t7", "zero", "slow_scale")
+        a.nop()
+    if turbo:
+        a.li_s("f1", TURBO_FACTOR)
+        a.lw("t7", D_TURBO, "t9")
+        a.bne("t7", "zero", "slow_scale")
+        a.nop()
+    a.j("slow_done")
     a.nop()
+    a.label("slow_scale")
     a.la("t4", FRAME_TIME)
     a.lwc1("f0", 0, "t4")
-    a.li_s("f1", SLOW_FACTOR)
     a.mul_s("f0", "f0", "f1", "dt *= factor")
     a.swc1("f0", 0, "t4")
     a.li_s("f2", 1.0)
@@ -1033,8 +1065,10 @@ def build(img, feats):
         parts.append(("camera lock", *build_camlock(img)))
     if "cheatsmenu" in feats:
         parts.append(("cheats menu unlock", *build_cheatsmenu(img)))
-    if "slowmo" in feats:
-        parts.append(("slow-mo", *build_slowmo(img)))
+    if "slowmo" in feats or "turbo" in feats:
+        parts.append(("slow-mo", *build_slowmo(img, "slowmo" in feats, "turbo" in feats)))
+    if "levelsel" in feats:
+        parts.append(("level select", *build_levelsel(img)))
     if "infammo" in feats:
         parts.append(("infinite ammo", *build_infammo(img)))
     if any(k in feats for k in DAMAGE_KEYS):
@@ -1085,7 +1119,7 @@ def build(img, feats):
             if clash:
                 raise ValueError("caves %s overlap the memory %s uses while playing" % (', '.join(clash), owner_))
     spans = sorted((min(w[0] for w in p[1]), max(w[0] for w in p[1]), p[0]) for p in parts if p[1])
-    dsize = DATA_SIZE_SLOW if "slowmo" in feats else DATA_SIZE
+    dsize = DATA_SIZE_SLOW if "slowmo" in feats or "turbo" in feats else DATA_SIZE
     if any(s < DATA + dsize and DATA <= e for s, e, _ in spans if s >= CAVE_MOVER):
         raise ValueError("a cave overlaps the data block")
     words, hooks = {}, {}
@@ -1166,6 +1200,7 @@ def verify_addresses(img):
             chk((img.word(a_), img.word(a_ + 4)) == ws and not _is_control_flow(ws[0]) and not _is_control_flow(ws[1]),
                 "%s 0x%08X: first two words %08X %08X, relocatable" % (nm, a_, ws[0], ws[1]))
         chk(_count_jal(img, OWN_FN) >= 10, "ownership test 0x%08X is called by %d `jal`s (one per cheat row)" % (OWN_FN, _count_jal(img, OWN_FN)))
+        chk(all(img.word(x[0]) == x[1] for x in LEVELSEL), "the story book's page turning (%s)" % ", ".join("0x%08X" % x[0] for x in LEVELSEL))
         chk(_count_jal(img, SLOW_FN) + _count_words(img, SLOW_FN) >= 1, "frame timer 0x%08X has a caller" % SLOW_FN)
         w = img.word(AMMO_SITE)
         chk((w >> 26) == 43 and (w & 0xFFFF) == 0x24, "ammo write-back 0x%08X is `sw ..,0x24(..)` (%08X)" % (AMMO_SITE, w))

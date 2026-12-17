@@ -311,11 +311,15 @@ def build_level(base: list, replace_meshes: dict, new_meshes: list, new_textures
 
 def zone_file(nodes: list, ps2: bool = False) -> str:
     """A zone file placing meshes: nodes [(name, chunk number)], each where its mesh is (world space). Xbox
-    (.xznes): the number in resourceIndexXbox; PS2 (.znes): in resourceIndex."""
+    (.xznes): the number in resourceIndexXbox; PS2 (.znes): in resourceIndex. A node (name, num, True) is a moving
+    part (its animation and skeleton chunks follow its mesh): numMatrices 1, right after the numbers -- the game reads
+    the lines in this order (numMatrices before resourceIndex: "Translate(0) Expected SAN0", 2026-12-13)."""
     out = [f'NumInstNodes {len(nodes)} ', '']
-    for name, num in nodes:
+    for node in nodes:
+        name, num = node[0], node[1]
+        moving = len(node) > 2 and node[2]
         out += [f'node {name} {{', '\tnumLods 1 ', f'\tresourceIndex {num if ps2 else 0} ',
-                f'\tresourceIndexXbox {0 if ps2 else num} ', '\tmatrix',
+                f'\tresourceIndexXbox {0 if ps2 else num} '] + (['\tnumMatrices 1 '] if moving else []) + ['\tmatrix',
                 '\t{', '\t\t1.000000 \t0.000000 \t0.000000 ', '\t\t0.000000 \t1.000000 \t0.000000 ',
                 '\t\t0.000000 \t0.000000 \t1.000000 ', '\t\t0.000000 \t0.000000 \t0.000000 ', '\t}',
                 '\tattributes 0 {', '\t}', '}']

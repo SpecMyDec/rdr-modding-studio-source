@@ -231,6 +231,14 @@
       "rung": "measured",
       "build": "both",
       "why": "both halves boot-verified. Replacing rides the journalled patch path every shipped edit uses (undoable, grow honoured). Adding: a brand-new file written into SWAT.DAT at sorted index 47,082 -- shifting 34 TOC entries -- read back exact and PLAYED 185s in PCSX2, 3/6 distinct late frames (2026-08-24). dave.add re-verifies the whole TOC after insertion; adds are marked not-undoable in the plan before any write."
+    },
+    {
+      "id": "codemods_tab",
+      "label": "My Mod > Code Mods tab",
+      "workspace": "PROJECT",
+      "rung": "measured",
+      "build": "personal",
+      "why": "the owner keeps it out of the public releases (2026-12-09): only builds made with build_app.py --personal have it"
     }
   ]
 }

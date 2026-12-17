@@ -34,6 +34,11 @@ SCALARS = {
     "model": "DoorModName",
     "anim": "DoorAnimName",
     "start_level": "StartLevel",
+    # the game's own model swap through a door (2026-12-09, the Xbox's 0x5EEA0 -> 0x97E90): going in, the character
+    # type SubstitutionType (the player's code, "srd") is drawn with SubstitutionModel's model (<code>_lods); coming
+    # out, its own again. "<none>" for no swap
+    "sub_type": "SubstitutionType",
+    "sub_model": "SubstitutionModel",
 }
 VECTORS = {
     "camera_offset": "CameraOffset",
@@ -140,6 +145,8 @@ class Door:
             anim=v.get("anim"),
             camera_offset=v.get("camera_offset"),
             start_level=bool(v.get("start_level")),
+            sub_type=(v.get("sub_type") or "").strip(),
+            sub_model=(v.get("sub_model") or "").strip(),
             headroom=headroom,
             # Every number here was read straight out of the file. Nothing on
             # a door row is inferred.
@@ -183,6 +190,15 @@ def parse(data):
                 raw = fields[p].raw
                 values[name] = (_nums(raw, 3) if out in ("pos", "euler")
                                 else (_nums(raw, 1) or [None])[0])
+        # the top-level LeavePos / LeaveHeading by a name of their own too: where the player comes back out in the
+        # master level (the level editor moves it with the door, 2026-12-10); "leave_pos" means Leave/Pos when the
+        # block has one
+        for key, name in (("LeavePos", "return_pos"), ("LeaveHeading", "return_heading")):
+            p = "SubLevel/%s%s" % (key, s)
+            if p in fields:
+                paths[name] = p
+                raw = fields[p].raw
+                values[name] = _nums(raw, 3) if name.endswith("pos") else (_nums(raw, 1) or [None])[0]
         for key, name in (("LeavePos", "leave_pos"),
                           ("LeaveHeading", "leave_heading")):
             p = "SubLevel/%s%s" % (key, s)

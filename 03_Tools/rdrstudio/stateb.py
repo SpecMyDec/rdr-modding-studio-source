@@ -626,7 +626,12 @@ def from_edit(ed):
         if not name:
             probs.append(where + ': has no name')
         items = []
-        for ii, it in enumerate(st.get('items') or []):
+        src = st.get('items') or []
+        # the event line comes first in every state the game ships (1,315 checked), and a state with lines above it
+        # HUNG the level's load in PCSX2 (2026-12-10: two rules put above "event 5" in woods_playerai_always)
+        if any(it.get('kind') == 'event' for it in src) and src[0].get('kind') != 'event':
+            probs.append(where + ': its event line has to be its first line (the game hangs on the level otherwise)')
+        for ii, it in enumerate(src):
             at = '%s / line %d' % (where, ii + 1)
 
             def cond_of(text, label):

@@ -48,3 +48,6 @@ __pycache__/
 # Local settings
 settings.json
 *.local.*
+
+# the recomp build files the Studio carries (staged by packaging/stage_recomp_patch.py)
+03_Tools/recomp_patch/
