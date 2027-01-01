@@ -39,9 +39,11 @@ def _save(path, d):
     os.replace(tmp, path)
 
 
-def write(z, home, mods, workbench, lists, note='', keep=None, change=None, cache=None):
+def write(z, home, mods, workbench, lists, note='', keep=None, change=None, cache=None,
+          xbox_base=False):
     """The mod into an open ZipFile. keep(name in the zip) -> False leaves a file out; change(list's name, dict) -> the
-    dict to write instead (None: left out). -> files written"""
+    dict to write instead (None: left out). xbox_base: made on a Studio with no PS2 game (mod.ini says so: the levels'
+    numbers are the Xbox game's, xboxbase.rebase). -> files written"""
     n, times = 0, {}
     for root, sub in ((mods, ''), (workbench, 'Workbench/')) + tuple(
             (os.path.join(home, d), 'Settings/%s/' % d) for d in DIRS):
@@ -79,8 +81,8 @@ def write(z, home, mods, workbench, lists, note='', keep=None, change=None, cach
     made = _load(os.path.join(cache, MADE)) if cache else None
     z.writestr('Settings/times.json', json.dumps(
         {'files': times, 'made': {k: v for k, v in (made or {}).items() if k in low}}))
-    z.writestr('mod.ini', '# a Mod exported from the RDR Modding Studio (DISC > Data Editor)\nexported=%s\n%s'
-               % (time.strftime('%Y-%m-%d %H:%M'), note))
+    z.writestr('mod.ini', '# a Mod exported from the RDR Modding Studio (DISC > Data Editor)\nexported=%s\n%s%s'
+               % (time.strftime('%Y-%m-%d %H:%M'), 'base=xbox\n' if xbox_base else '', note))
     return n
 
 

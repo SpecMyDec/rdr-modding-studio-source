@@ -80,6 +80,17 @@ def unswizzle32(data, width, height):
     return bytes(out)
 
 
+def swizzle32(idx, width, height):
+    """Linear rows -> the GS PSMT8 tiling `unswizzle32` undoes."""
+    out = bytearray(width * height)
+    for y in range(height):
+        row = (y & ~0xF) * width + ((((y & ~3) >> 1) + (y & 1)) & 0x7) * width * 2 + ((y >> 1) & 1)
+        swap = (((y + 2) >> 2) & 0x1) * 4
+        for x in range(width):
+            out[row + (x & ~0xF) * 2 + ((x + swap) & 0x7) * 4 + ((x >> 2) & 2)] = idx[y * width + x]
+    return bytes(out)
+
+
 def parse_palette(data):
     """PAL0 -> list of (r, g, b, a) 0..255.
 
@@ -605,14 +616,12 @@ def encode_into(mip_data, pal_data, rgba, width, height):
     if bpp is not None and bpp != 8:
         raise ValueError("target is a %d-bit texture; only 256-colour "
                          "textures can be replaced for now" % bpp)
-    # Writing linear indices into a slot the game reads as tiled produces a
-    # scrambled texture. The write itself is same-length and in-slot, so it
-    # cannot damage the archive -- but it silently ruins the picture, and a
-    # refusal is better than a mess that looks like a decode bug later.
-    if is_swizzled(mip_data):
-        raise ValueError("this texture is stored swizzled, and re-swizzling "
-                         "on import is not implemented yet -- replacing it "
-                         "would scramble the image")
+    # A texture stored in the GS's tiled order gets its pixels back in that
+    # order, every mip level of it (measured on the shipped levels: 23 of 23
+    # tiled textures with mip levels have tiled ones).
+    tiled = is_swizzled(mip_data)
+    if tiled and width < 16:
+        raise ValueError("this texture is stored swizzled and narrower than 16 pixels -- it cannot be replaced")
     if len(pal_data) < 1040:
         raise ValueError("target uses a %d-byte palette; only 256-colour "
                          "textures can be replaced for now" % len(pal_data))
@@ -623,7 +632,7 @@ def encode_into(mip_data, pal_data, rgba, width, height):
     offs = mip_offsets(mip_data)
     out = bytearray(mip_data)
     start = offs[0] if offs else HEADER
-    out[start:start + width * height] = bytes(index)
+    out[start:start + width * height] = swizzle32(index, width, height) if tiled else bytes(index)
 
     # Regenerate the mip chain against the same palette, so lower levels stay
     # consistent with the new artwork instead of showing the old texture.
@@ -641,7 +650,7 @@ def encode_into(mip_data, pal_data, rgba, width, height):
             if j is None:
                 j = cache[col] = _nearest(palette, col)
             small[i] = j
-        out[offs[level]:offs[level] + n] = bytes(small)
+        out[offs[level]:offs[level] + n] = swizzle32(small, cw, ch) if tiled and cw >= 16 and ch >= 16 else bytes(small)
 
     # Write the CLUT back swizzled and with PS2 alpha (0x80 = opaque).
     entries = [(r, g, b, min(128, a // 2)) for r, g, b, a in palette]

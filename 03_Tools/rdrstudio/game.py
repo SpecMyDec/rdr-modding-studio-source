@@ -42,6 +42,8 @@ class Game:
     # Set by the Studio on its working disc: the edits queued for a rebuild
     # (rdrstudio/pendingrebuild.PendingRebuilds), read back through Dave.overlay.
     pending = None
+    # Bytes every file may grow beyond its slot: a game that is only read, with the edits kept in the mod's folders.
+    spare = 0
 
     def archive(self, name):
         key = name.upper()
@@ -50,6 +52,9 @@ class Game:
             if self.pending is not None:
                 d.overlay = self.pending.overlay_for(key)
                 d.on_overlay_drop = self.pending.drop
+            if self.spare:
+                for e in d:
+                    e.slot += self.spare
             self._cache[key] = d
         return self._cache[key]
 

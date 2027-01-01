@@ -94,7 +94,7 @@ hiddenimports = ([
     "rdrformats.ps2rsc", "rdrformats.mod", "rdrformats.builder", "rdrformats.skel", "rdrformats.tex",
     "rdrformats.bnd", "rdrformats.bnd_write", "rdrformats.disc", "rdrformats.zoneanim", "strtbl_tool",
     "rdrstudio.dataeditor", "rdrstudio.dataeditor_more", "rdrstudio.xsound", "rdrstudio.xboxdisc", "rdrstudio.pendingrebuild",
-    "rdrstudio.movingpart", "rdrstudio.blendlevel", "rdrstudio.train_sound",
+    "rdrstudio.movingpart", "rdrstudio.blendlevel", "rdrstudio.train_sound", "rdrstudio.xboxbase",
     # Media > Videos/Pictures: ffmpeg (imageio-ffmpeg brings its own, collected by its hook) for watching the movies
     # and making a PS2 one from any video; and the modules imported inside functions only
     "imageio_ffmpeg", "rdrstudio.movies", "rdrstudio.movieroutes", "rdrstudio.showfx", "rdrstudio.enemyspawn",

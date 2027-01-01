@@ -38,6 +38,13 @@ function apply(st) {
   if (was !== xbox) window.dispatchEvent(new CustomEvent('rdr-platform', { detail: state.platform }));
   const sw = $('#deGameSel');
   if (sw) sw.value = state.platform;
+  // no PS2 game set up (the set-up page's Skip): one game, so nothing of the PS2 disc or the syncing is offered
+  const alone = !!state.ps2_missing;
+  document.body.classList.toggle('xbox-alone', alone);
+  if (sw) {
+    const o = sw.querySelector('option[value="ps2"]');
+    if (o) o.textContent = alone ? 'Game: PS2 (not set up…)' : 'Game: PS2';
+  }
   if (sw) {
     sw.title = xbox
       ? 'Xbox: Build writes the mod into ' + (state.out || 'the recomp\'s mods folder')
@@ -159,12 +166,25 @@ async function refresh() {
   maybeAskBackup();
 }
 
+// The PS2 game added to a Studio set up with the Xbox one alone: the set-up page, at a restart
+async function addPs2() {
+  const shell = window.pywebview && window.pywebview.api;
+  if (!shell || !shell.setup_again) return toast('Setting up the PS2 game needs the Studio app (not a browser tab).', 'warn');
+  const yes = await askInPage('Set up the PS2 game', 'The Studio restarts and asks for your PS2 disc image (.iso). '
+    + 'Your mod is kept. Save your level changes first.', [['Not now', null], ['Restart and set it up', 'yes', 'primary']]);
+  if (yes !== 'yes') return;
+  const r = await shell.setup_again('ps2');
+  if (r && r.ok) shell.restart_app();
+}
+window.rdrAddPs2 = addPs2;
+
 async function pick(p) {
   if (p === state.platform) return;
   const sel = $('#deGameSel');
   const back = () => { if (sel) sel.value = state.platform; };
   try {
     let st = state;
+    if (p === 'ps2' && st.ps2_missing) { back(); addPs2(); return; }
     if (p === 'xbox' && !st.exe_ok) {
       const exe = await askTextInPage('The Xbox recomp', 'Where is the recomp\'s RDR.exe? (its folder or the file)', st.exe || '');
       if (!exe) { back(); return; }
@@ -244,6 +264,12 @@ function buildAfterReset() {
   let tries = 0;
   const go = async () => {
     if (!window.rdrDEStartJob) { if (++tries < 60) setTimeout(go, 500); return; }
+    await refresh();
+    if (state.ps2_missing) {
+      const done = await window.rdrDEStartJob('de_x_xbox_build', {}, 'Build into the Xbox game');
+      toast(done ? 'Reset and rebuilt (Xbox).' : 'The rebuild after the reset stopped (see the Log)', done ? 'good' : 'bad');
+      return;
+    }
     toast('Reset to stock done: building the PS2 game again…');
     let ok = await window.rdrDEStartJob('de_build', {}, 'Build into the PS2 game');
     if (ok && want === 'both') {

@@ -123,9 +123,9 @@ def is_xbox_image(path):
     return False
 
 
-XBOX_MESSAGE = ("That is the Xbox version's disc image. The Studio's game disc is the PS2 ISO of Red Dead "
-                "Revolver (USA). The Xbox game is set separately: the Xbox switch at the bottom right "
-                "(Game: Xbox) takes the Xbox recomp's folder.")
+XBOX_MESSAGE = ("That is the Xbox version's disc image, and this step is about the PS2 version. If you have no "
+                "PS2 disc, press Skip here: the Xbox game has its own step, and it takes the folder of the "
+                "Xbox recomp (the one RDR.exe is in), not a disc image.")
 
 
 def identify(path):

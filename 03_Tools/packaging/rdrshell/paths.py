@@ -167,8 +167,9 @@ def ensure_dirs(s):
 
 
 def configured(s):
-    """True when the app has everything it needs to open the Studio."""
-    return (bool(s.get("vanilla_iso")) and os.path.isfile(s["vanilla_iso"])
+    """True when the app has everything it needs to open the Studio. (With no PS2 game both discs are the one stand-in
+    made from the Xbox game: setupgames.py. `setup_again`: App setup asked for the setup page.)"""
+    return (not s.get("setup_again") and bool(s.get("vanilla_iso")) and os.path.isfile(s["vanilla_iso"])
             and bool(s.get("working_iso")) and os.path.isfile(s["working_iso"])
             and s.get("accepted_disclaimer") is True)
 

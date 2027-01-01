@@ -236,6 +236,9 @@
   body.xbox-mode #statusbar .platsw button.on{background:var(--grn); color:var(--bg)}
   /* a control for one console: shown only while that console is picked (Media > Audio xbox / ps2) */
   body.xbox-mode .ps2-only{display:none !important}
+  /* the Studio set up with the Xbox game alone: what is about the PS2 disc or keeping the two games alike */
+  body.xbox-alone .ps2-game, body.xbox-alone #btnSyncPs2, body.xbox-alone #btnSyncXbox, body.xbox-alone #syncEditsWrap, body.xbox-alone #isopill{display:none !important}
+  body:not(.xbox-alone) .xbox-alone-only{display:none !important}
   body:not(.xbox-mode) .xbox-only{display:none !important}
   #statusbar .sb{white-space:nowrap; font-variant-numeric:tabular-nums}
   #statusbar .sb.dim{color:var(--dim-ink)}
@@ -3385,6 +3388,15 @@ try {
     </div>
 
     <div id="asBody">
+      <div class="xbox-alone-only">
+      <h3 style="font-size:13px;margin:12px 0 4px">PS2 game</h3>
+      <div class="dim" style="font-size:12px">Not set up: this Studio works with the Xbox game alone.</div>
+      <div class="bar" style="display:flex;gap:8px;margin:6px 0 0">
+        <button id="asAddPs2" title="Restarts the Studio on the set-up page, which asks for your PS2 disc image">Set up the PS2 game&hellip;</button>
+        <button id="asReadXbox" title="The Studio reads the Xbox game's files once, at set-up. Read them again when you have put other game files there.">Read the Xbox game again&hellip;</button>
+      </div>
+      </div>
+      <div class="ps2-game">
       <h3 style="font-size:13px;margin:12px 0 4px">PS2 original disc (never written)</h3>
       <div class="mono dim" id="asVanilla" style="word-break:break-all">&mdash;</div>
       <div class="bar" style="display:flex;gap:8px;margin:6px 0 0">
@@ -3392,6 +3404,7 @@ try {
         <span class="dim" style="font-size:11px;align-self:center">
           The pristine copy: restore source and the baseline every diff is
           measured against.</span>
+      </div>
       </div>
 
       <h3 style="font-size:13px;margin:12px 0 4px">Xbox original disc (unedited game files)</h3>
@@ -3402,6 +3415,7 @@ try {
       </div>
       <div class="dim" style="font-size:11px;margin-top:4px">A copy of the Xbox game files as they came, never built into: Reset to stock (Xbox) puts the game files back from it, and the Studio reads the game's own files from it. It must be a separate copy, not the Xbox game files folder (below).</div>
 
+      <div class="ps2-game">
       <h3 style="font-size:13px;margin:16px 0 4px">Working disc (your edits)</h3>
       <div class="mono dim" id="asWorking" style="word-break:break-all">&mdash;</div>
       <div class="bar" style="display:flex;gap:8px;margin:6px 0 0">
@@ -3419,12 +3433,13 @@ try {
         <button id="asClearPcsx2" class="ghost">Forget</button>
       </div>
       <div id="asPcsx2Note" class="dim" style="font-size:11px;margin-top:4px"></div>
+      </div>
 
       <h3 style="font-size:13px;margin:16px 0 4px">Xbox recomp (Game: Xbox)</h3>
       <div class="mono dim" id="asRecomp" style="word-break:break-all">&mdash;</div>
       <div class="bar" style="display:flex;gap:8px;margin:6px 0 0">
         <button id="asPickRecomp">Choose folder&hellip;</button>
-        <button id="asClearRecomp" class="ghost">Forget</button>
+        <button id="asClearRecomp" class="ghost ps2-game">Forget</button>
       </div>
       <div class="dim" style="font-size:11px;margin-top:4px">The folder with the recomp's RDR.exe: Play starts it and Build (Xbox) writes the mod into its mods folder.</div>
       <h3 style="font-size:13px;margin:12px 0 4px">Xbox game files (the Xbox side's working disc)</h3>
@@ -3438,8 +3453,8 @@ try {
       <div id="asFolders"></div>
       <div class="dim" style="font-size:11px">Changing a folder restarts the Studio; nothing is moved for you.</div>
       <div class="bar" style="display:flex;gap:8px;margin:6px 0 0">
-        <button id="asOpenWorking" class="ghost" style="font-size:11px">Open working disc folder</button>
-        <button id="asOpenVanilla" class="ghost" style="font-size:11px">Open original disc folder</button>
+        <button id="asOpenWorking" class="ghost ps2-game" style="font-size:11px">Open working disc folder</button>
+        <button id="asOpenVanilla" class="ghost ps2-game" style="font-size:11px">Open original disc folder</button>
       </div>
     </div>
 

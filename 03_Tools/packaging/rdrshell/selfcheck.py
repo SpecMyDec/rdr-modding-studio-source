@@ -174,13 +174,18 @@ def run(server, url, out=sys.stdout):
     # costs under a second. Read-only: Game(writable=False).
     try:
         from rdrshell import verify as _verify
-        from rdrstudio import config as _cfg
+        from rdrstudio import config as _cfg, xboxbase as _xb
         t0 = time.perf_counter()
         v = _verify.identify(_cfg.VANILLA_ISO)
-        check("disc identification says SLUS-20500",
-              v.get("boot", "").upper().startswith("SLUS_205"),
-              "%s, %s archives, %.2f s" % (v.get("boot"), v.get("archives"),
-                                           time.perf_counter() - t0))
+        if _xb.is_stand_in(_cfg.VANILLA_ISO):
+            # Only the Xbox game is set up: what it reads was made from that game's files.
+            check("the Xbox game's files open in place of a disc", bool(v.get("archives")),
+                  "%s archives, %.2f s" % (v.get("archives"), time.perf_counter() - t0))
+        else:
+            check("disc identification says SLUS-20500",
+                  v.get("boot", "").upper().startswith("SLUS_205"),
+                  "%s, %s archives, %.2f s" % (v.get("boot"), v.get("archives"),
+                                               time.perf_counter() - t0))
     except Exception as ex:                                # noqa: BLE001
         check("disc identification says SLUS-20500", False, str(ex))
 

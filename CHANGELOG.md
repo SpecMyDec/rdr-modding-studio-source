@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.6.2 -- 2027-01-01
+
+Setup with only the PS2 version or only the Xbox version of the game.
+
+- **Setup: skip the game you don't have.** The PS2 game and the Xbox game each have a step of their own with a Skip button, so
+  only one of the two is needed. With only the Xbox version, the Studio reads that game's files once (about 2 minutes, 1.1 GB) and
+  everything works from those: levels, models, textures, sounds, text, new levels and characters, game modes, Build and Play.
+  What is about the PS2 disc is put away. The other game can be added later under **Settings**: your mod stays as it is.
+- A mod exported with only the Xbox version set up can be imported where the PS2 version is set up too, and the other way round.
+  One exception: a level of the game itself whose models, textures or collision were changed stays with the setup it was made in.
+  The import names it and keeps its files in the Workbench. Levels of your own go over whole.
+- A new level nobody has edited yet goes into the Xbox game too. Build left it out without saying so.
+- Fixed: **Reset to stock (Xbox)** with "save my mod first" stopped half way: the game files were put back, the mod stayed.
+- **More of a level's textures can be replaced**: the ones stored in tiled order too (they said "not replaceable yet").
+
 ## 2.6.1 -- 2027-01-01
 
 One mod file that can bring RDR Online with it, a switch that hides the Zombies options, and fixes.

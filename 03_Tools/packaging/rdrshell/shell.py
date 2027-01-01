@@ -28,7 +28,7 @@ PKG = os.path.dirname(HERE)
 if PKG not in sys.path:
     sys.path.insert(0, PKG)
 
-from rdrshell import linux, paths, pcsx2, verify, webview2  # noqa: E402
+from rdrshell import linux, paths, pcsx2, setupgames, verify, webview2  # noqa: E402
 from rdrshell.server import StudioServer, add_toolkit_to_path  # noqa: E402
 from rdrshell.dpi import make_dpi_aware                    # noqa: E402
 
@@ -190,9 +190,9 @@ class FirstRunApi:
         """
         near = os.path.join(os.path.dirname(iso), "RDR Modding Studio")
         free_near = _free(os.path.dirname(iso))
-        if free_near > 6 << 30:
-            return self._work_info(near)
-        return self._work_info(os.path.join(paths.APP_DIR, "working"))
+        if free_near > 6 << 30 or os.path.isfile(os.path.join(near, "RDR_WORKING.iso")):
+            return self._work_info(near, iso)
+        return self._work_info(os.path.join(paths.APP_DIR, "working"), iso)
 
     def pick_work_dir(self, iso=None):
         res = self.window[0].create_file_dialog(webview.FOLDER_DIALOG)
@@ -218,13 +218,14 @@ class FirstRunApi:
         # 2.2 GB over a perfectly good copy. Offer to keep it instead.
         info["reusable"] = False
         try:
+            # (a disc mods were built onto is a little bigger than the original: kept too, never copied over by default)
             if iso and os.path.isfile(p) and os.path.isfile(iso) \
-                    and os.path.getsize(p) == os.path.getsize(iso):
+                    and os.path.getsize(p) >= os.path.getsize(iso):
                 info["reusable"] = True
                 info["reuse_note"] = (
-                    "There is already a working copy here, exactly the size of "
-                    "your disc image -- almost certainly the one this tool made "
-                    "before. You can keep it and skip the 2.2 GB copy.")
+                    "There is already a working copy here -- almost certainly "
+                    "the one this tool made before, with what was built onto "
+                    "it. You can keep it and skip the 2.2 GB copy.")
         except OSError:
             pass
         return info
@@ -236,6 +237,7 @@ class FirstRunApi:
 
     def _adopt(self, iso, dst):
         """Keep a working copy that is already there, instead of remaking it."""
+        setupgames.before_change(self.s)
         self.s["vanilla_iso"] = iso
         self.s["working_iso"] = dst
         paths.ensure_dirs(self.s)
@@ -251,7 +253,7 @@ class FirstRunApi:
         dst = os.path.join(work_dir, "RDR_WORKING.iso")
         try:
             if reuse and os.path.isfile(dst) and os.path.isfile(iso) \
-                    and os.path.getsize(dst) == os.path.getsize(iso):
+                    and os.path.getsize(dst) >= os.path.getsize(iso):
                 return self._adopt(iso, dst)
             os.makedirs(work_dir, exist_ok=True)
             total = os.path.getsize(iso)
@@ -278,6 +280,7 @@ class FirstRunApi:
             TIMINGS["first_run_copy"] = round(secs, 1)
             self._push(100, "copied in %.0f s" % secs)
 
+            setupgames.before_change(self.s)
             self.s["vanilla_iso"] = iso
             self.s["working_iso"] = dst
             paths.ensure_dirs(self.s)
@@ -352,7 +355,56 @@ class FirstRunApi:
     def finish(self):
         """Leave first run and open the Studio. Called after step 4, whether
         the user pointed at PCSX2 or skipped it."""
+        setupgames.finish(self.s)
         self.on_done()
+        return True
+
+    # ---- step 5 (2027-01-01): the Xbox game, and a Studio with no PS2 game at all (setupgames.py)
+    def setup_state(self):
+        return setupgames.state(self.s)
+
+    def cancel_setup(self):
+        setupgames.cancel(self.s)
+        self.on_done()
+        return True
+
+    def find_xbox(self):
+        return setupgames.find_xbox(self.s)
+
+    def pick_xbox(self):
+        res = self.window[0].create_file_dialog(webview.FOLDER_DIALOG)
+        if not res:
+            return None
+        return setupgames.describe_xbox(res[0] if isinstance(res, (list, tuple)) else res)
+
+    def use_xbox(self, path):
+        return setupgames.use_xbox(self.s, path)
+
+    def xbox_work_dir(self, path, folder=""):
+        return setupgames.work_info(self.s, path, folder)
+
+    def pick_xbox_work_dir(self):
+        res = self.window[0].create_file_dialog(webview.FOLDER_DIALOG)
+        if not res:
+            return None
+        return setupgames.work_info(self.s, "", os.path.join(res[0] if isinstance(res, (list, tuple)) else res,
+                                                             "RDR Modding Studio"))
+
+    def begin_xbox(self, path, folder):
+        def run():
+            def push(pct, text):
+                try:
+                    self.window[0].evaluate_js("window.xboxProgress && window.xboxProgress(%.2f, %s)"
+                                               % (pct, _js_str(text)))
+                except Exception:                          # noqa: BLE001
+                    pass
+            if not setupgames.make(self.s, path, folder, push):
+                return
+            try:
+                self.window[0].evaluate_js("window.xboxDone && window.xboxDone()")
+            except Exception:                              # noqa: BLE001
+                self.finish()
+        threading.Thread(target=run, daemon=True).start()
         return True
 
     def _push(self, pct, text):
@@ -420,6 +472,7 @@ class AppApi:
         w = self.s.get("working_iso") or ""
         p = self.s.get("pcsx2_exe") or ""
         return {
+            "xbox_only": setupgames.xbox_only(self.s),
             "vanilla": v, "vanilla_ok": os.path.isfile(v),
             "working": w, "working_ok": os.path.isfile(w),
             "pcsx2": p, "pcsx2_ok": bool(p) and os.path.isfile(p),
@@ -602,6 +655,14 @@ class AppApi:
                 if candidate and candidate not in known:
                     known.append(candidate)
             self.s["known_working"] = known[-8:]
+        paths.save(self.s)
+        return {"ok": True, "restart": True}
+
+    def setup_again(self, game):
+        """App setup > Set up the PS2 game / Read the Xbox game again: the setup page opens at the restart."""
+        if game not in ("ps2", "xbox"):
+            return {"ok": False, "error": "unknown game"}
+        self.s["setup_again"] = game
         paths.save(self.s)
         return {"ok": True, "restart": True}
 
@@ -805,6 +866,9 @@ class FirstRunThenApp(FirstRunApi):
 
     def restart_app(self, *a, **kw):
         return self._app.restart_app(*a, **kw)
+
+    def setup_again(self, game):
+        return self._app.setup_again(game)
 
     # the Data Editor's native pickers and App setup's folders, on a first run too
     def pick_open_file(self):
@@ -1367,11 +1431,16 @@ def _verify_firstrun(win, argv):
                 time.sleep(hold)              # screen 1, for the camera
             win.evaluate_js("step(4)")
             res["step4"] = json.loads(win.evaluate_js(_FR_STEP4))
-            res["ok"] = bool(res["screens"].get("panels") == 4
-                             and res["screens"].get("steps") == 4
-                             and res["bridge"])
             if hold:
                 time.sleep(hold)              # screen 4, for the camera
+            win.evaluate_js("noPs2 = true; toXbox()")      # the PS2 game skipped: the Xbox step
+            time.sleep(1.5)
+            res["step5"] = json.loads(win.evaluate_js(_FR_STEP5))
+            res["ok"] = bool(res["screens"].get("panels") == 5
+                             and res["screens"].get("steps") == 5
+                             and res["step5"].get("visible") and res["bridge"])
+            if hold:
+                time.sleep(hold)              # screen 5, for the camera
         except Exception as ex:                            # noqa: BLE001
             res["error"] = "%s: %s" % (type(ex).__name__, ex)
         try:
@@ -1414,6 +1483,17 @@ JSON.stringify({
   emu_path: (document.getElementById('emuPath')||{}).textContent,
   note: (document.getElementById('emuNote')||{}).textContent,
   skip_button: !!document.getElementById('skipEmu')
+})
+"""
+
+
+_FR_STEP5 = r"""
+JSON.stringify({
+  visible: document.getElementById('p5').classList.contains('on'),
+  skip_ps2: !!document.getElementById('skipPs2'),
+  skip_xbox: !!document.getElementById('skipXbox'),
+  makes_disc: document.getElementById('xboxMake').style.display,
+  path: document.getElementById('xboxPath').textContent
 })
 """
 

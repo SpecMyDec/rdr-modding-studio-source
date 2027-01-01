@@ -166,7 +166,7 @@ class More:
         return self.de._safe(rel or '', self.base(where))
 
     def _busy_check(self, where):
-        if where != 'workbench' and self.de.job['state'] == 'running':
+        if where != 'workbench' and self.de.busy():
             raise Busy('A build is running: wait for it to finish before changing the mods folder.')
 
     def tree(self, where):
@@ -3503,7 +3503,8 @@ class More:
         from . import modfile as MF
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
-            MF.write(z, self.de.home, self.de.mods, self.de.workbench, self.MOD_SETTINGS, cache=self.de.cache)
+            MF.write(z, self.de.home, self.de.mods, self.de.workbench, self.MOD_SETTINGS, cache=self.de.cache,
+                     xbox_base=getattr(self.de.s, 'xbox_only', False))
             from . import onlineadd as OA
             OA.write(z, self.de.home)                       # (RDR Online with it: Online > Add Online to build)
         return buf.getvalue()
@@ -3560,6 +3561,28 @@ class More:
             note += ', its settings (%d lists)' % lists
             if aside:
                 note += '; what they replaced is in %s' % aside
+        # a mod from a Studio with the other game as its base (mod.ini base=xbox: one with no PS2 game set up)
+        here = bool(getattr(self.de.s, 'xbox_only', False))
+        try:
+            there = 'base=xbox' in z.read('mod.ini').decode('utf-8', 'replace').split()
+        except KeyError:
+            there = False
+        if here != there:
+            from . import xboxbase
+            n, stuck = xboxbase.rebase(self.de.mods, self.de.s.vanilla, here, got)
+            if n:
+                note += ', %d file(s) fitted to this game' % n
+            for rel in stuck:                               # (a wrong model on every node is worse than none)
+                src = os.path.join(self.de.mods, *rel.split('/'))
+                dst = os.path.join(self.de.workbench, stem, 'Not used', *rel.split('/'))
+                os.makedirs(dst, exist_ok=True)
+                for f in os.listdir(src):
+                    if rel + '/' + f.lower() in got:
+                        os.replace(os.path.join(src, f), os.path.join(dst, f))
+            if stuck:
+                note += ('. NOT USED: %s. The mod adds models to these shipped levels on a Studio made with the %s game, '
+                         'and they cannot be moved to this one; the files are in Workbench\\%s\\Not used'
+                         % (', '.join(stuck), 'Xbox' if there else 'PS2', stem))
         from . import onlineadd as OA
         if online and OA.read(z, self.de.home):
             note += ', and RDR Online'

@@ -422,6 +422,9 @@ class DataEditor:
     def _take_disc(self):
         """The working disc to ourselves: the Studio's handles closed (it reopens them after), refused when PCSX2
         or another writer has it."""
+        if getattr(self.s, 'xbox_only', False):
+            from .studio import NO_PS2
+            raise Busy(NO_PS2)
         self.check_pcsx2()
         lock_file = self.s.modded_path + Iso9660.LOCK_SUFFIX
         self.s.close()
@@ -1184,7 +1187,7 @@ class DataEditor:
 
     def add_files(self, folder, files):
         """files [{name, data (base64)}] into a folder of the mods folder (master, an archive, a new archive)."""
-        if self.job['state'] == 'running':
+        if self.busy():
             raise Busy('A build is running: wait for it to finish before adding files.')
         dest = self.folder_path(folder)
         os.makedirs(dest, exist_ok=True)
@@ -1200,7 +1203,7 @@ class DataEditor:
 
     def delete_files(self, keys, permanent=False):
         """The mods folder's files: to the Recycle Bin, or deleted outright when the user chose so."""
-        if self.job['state'] == 'running':
+        if self.busy():
             raise Busy('A build is running: wait for it to finish before deleting files.')
         from .dataeditor_more import recycle as _recycle
         gone, paths = [], []
@@ -1340,7 +1343,7 @@ class DataEditor:
     def import_archive(self, name, data, into='', replace=False):
         """An uploaded .dat into the mods folder as its .dat folder. For an archive the game has, only the files that
         differ from the working disc's copy are kept (so the Studio's edits are not counted as changes)."""
-        if self.job['state'] == 'running':
+        if self.busy():
             raise Busy('A build is running: wait for it to finish before importing.')
         rel = self.place_archive(name, into)
         if replace:                            # the mods folder's copy of the archive goes first (to the Recycle Bin)
@@ -1448,6 +1451,8 @@ class DataEditor:
         self.job['log'].append(line)
         del self.job['log'][:-2000]
 
+    _worker = None                                  # the running job's thread
+
     def start(self, label, fn, *args):
         if not self.lock.acquire(blocking=False):
             raise Busy('The Data Editor is already busy (%s).' % self.job.get('label'))
@@ -1473,7 +1478,8 @@ class DataEditor:
             finally:
                 self.job['seconds'] = round(time.time() - self.job['started'], 1)
                 self.lock.release()
-        threading.Thread(target=run, name='dataeditor', daemon=True).start()
+        self._worker = threading.Thread(target=run, name='dataeditor', daemon=True)
+        self._worker.start()
         return True
 
     def cancel(self):
@@ -1485,6 +1491,11 @@ class DataEditor:
         self.job['cancel'] = True
         self._log('Cancel asked: stopping at the next safe point...')
         return {'state': 'running', 'cancel': True}
+
+    def busy(self):
+        """Whether a job is running that the caller is not a part of (a reset saves the mod itself, as one of its
+        steps: it was refused by its own job, and the mod stayed, 2027-01-01)."""
+        return self.job['state'] == 'running' and threading.current_thread() is not self._worker
 
     def _stop_point(self, where=''):
         """A place a Build can stop without harm: nothing written to the disc yet."""
@@ -1500,12 +1511,16 @@ class DataEditor:
         return os.path.join(self.cache, 'ps2_waiting.json')
 
     def ps2_waiting(self):
+        if getattr(self.s, 'xbox_only', False):             # no PS2 game: nothing waits for it
+            return {}
         try:
             return json.load(open(self._waiting_path(), encoding='utf-8'))
         except (OSError, ValueError):
             return {}
 
     def ps2_waiting_set(self, archive, name, on=True):
+        if getattr(self.s, 'xbox_only', False):
+            return
         w = self.ps2_waiting()
         k = '%s/%s' % (archive.lower(), name.replace('\\', '/').lower())
         if on:
@@ -2556,6 +2571,7 @@ class DataEditor:
         if not plan['archives'] and not plan['mods']:
             raise ValueError('No character %s on the working disc' % code)
         names = set(plan['files'])
+        xbox_only = getattr(self.s, 'xbox_only', False)
         # 1. the mods folder: out of the way, kept in the Workbench
         if plan['mods']:
             dest = os.path.join(self.workbench, 'Deleted character %s' % code)
@@ -2565,6 +2581,11 @@ class DataEditor:
                 os.makedirs(os.path.dirname(out), exist_ok=True)
                 shutil.move(src, out)
             log('%d file(s) of %s moved from the mods folder to the Workbench (Deleted character %s)' % (len(plan['mods']), code, code))
+        if xbox_only:                                       # it was in the mod's folders and nowhere else
+            self.s._side_cache_clear()
+            self.s._assets = None
+            log('%s deleted: the next Build takes it out of the Xbox game.' % code)
+            return {'code': code, 'archives': plan['archives']}
         # 2. the Data Editor's base copies: without it, so a Build from them does not carry it
         st = self.state()
         stripped = []

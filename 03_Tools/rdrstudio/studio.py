@@ -1384,6 +1384,12 @@ class Studio:
     def __init__(self, vanilla, modded, pcsx2=None, emulog=None):
         self.vanilla_path = vanilla
         self.modded_path = modded
+        # no PS2 game set up (2027-01-01): the unedited disc is a stand-in made from the Xbox game's files
+        # (xboxbase.py). It is never written: every edit goes to the mod's folders, as with Game: Xbox picked
+        from . import xboxbase
+        self.xbox_only = xboxbase.is_stand_in(vanilla)
+        if self.xbox_only:
+            self.modded_path = vanilla
         self.pcsx2 = pcsx2
         # Fall back to the configured log rather than leaving it None. With no
         # log path, boot_test reads nothing, finds neither "is executing" nor
@@ -1536,14 +1542,20 @@ class Studio:
         with self.lock:
             self.close()
             try:
+                if self.xbox_only:
+                    self.game = _XboxOnlyGame(self, self.vanilla_path)
+                    raise _NoWorkingDisc
                 self.game = Game(self.modded_path, writable=True)
                 self.game.overflow_hook = (self._overflow_batch
                                            if self.rebuild_on_overflow else None)
                 self.game.pending = self.pending
+            except _NoWorkingDisc:
+                pass
             except PermissionError:
                 self.game = None
                 self.note(self._locked_reason())
             self.vanilla = Game(self.vanilla_path, writable=False)
+            self.vanilla.spare = NO_LIMIT if self.xbox_only else 0
             from . import zombie_swing_blob as _ZS             # the zombies' clips stand on the disc's own steps
             _ZS.READ = self._clean_swat
             self._levels = {}
@@ -1955,6 +1967,15 @@ class Studio:
         Holds the lock; the disc handles are closed and reopened around the
         write."""
         from . import dataeditor
+        if self.xbox_only:                          # the files go to the mod; the Xbox build makes the archive
+            group, done = self.journal.new_group(), None
+            for n, d in list((replace or {}).items()) + list((add or {}).items()):
+                r = self._xbox_write(archive, n, d, "add %s" % n, group)
+                done = done or r
+            self._side_cache_clear()
+            self._levels = {}
+            self._assets = None
+            return done or (0, 0)
         with self.lock:
             de = _data_editor(self)
             q_rep, q_add = self.pending.take(archive)
@@ -2070,6 +2091,8 @@ class Studio:
 
     def _sync_on(self):
         from .sideonly import sync_on
+        if self.xbox_only:                          # one game: nothing to keep apart
+            return True
         de = _data_editor_for(self)
         return de is not None and sync_on(de)
 
@@ -2228,6 +2251,7 @@ class Studio:
             self.game = None
             if self.vanilla is None:
                 self.vanilla = Game(self.vanilla_path, writable=False)
+                self.vanilla.spare = NO_LIMIT if self.xbox_only else 0
             # Every cached Level holds a Dave bound to the handle just closed.
             # Reading a stale one raises "short read ... got 0" rather than
             # anything that names the real cause. `open()` already clears this
@@ -2306,6 +2330,8 @@ class Studio:
 
     def _xbox_side(self):
         """Whether Game: Xbox is picked (data_editor/xbox_game.json, read again when it changes)."""
+        if self.xbox_only:
+            return True
         de = _data_editor_for(self)
         if de is None:
             return False
@@ -3144,7 +3170,8 @@ class Studio:
         out = (None, 0)
         with self.lock:
             self.close()
-            shutil.copyfile(self.vanilla_path, self.modded_path)
+            if not self.xbox_only:            # (no PS2 game: the history and, when asked, the mod's files only)
+                shutil.copyfile(self.vanilla_path, self.modded_path)
             self.pending.clear()              # queued edits of the disc just replaced
             try:
                 _data_editor(self).mirror_reset()
@@ -3196,7 +3223,7 @@ class Studio:
                     v = bmap.get(e.name)
                     if v is None:
                         continue
-                    if (e.size_comp == v.size_comp
+                    if (e.name.lower() not in getattr(a, "_files", ()) and e.size_comp == v.size_comp
                             and a.backing.read_at(e.offset, e.size_comp)
                             == b.backing.read_at(v.offset, v.size_comp)):
                         continue  # identical on disc, nothing to decompress
@@ -3904,7 +3931,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, dict(
                 vanilla=s.vanilla_path, modded=s.modded_path,
                 pcsx2=s.pcsx2, emulog=s.emulog,
-                modded_exists=os.path.exists(s.modded_path),
+                modded_exists=os.path.exists(s.modded_path), xbox_only=s.xbox_only,
                 pcsx2_exists=bool(s.pcsx2 and os.path.exists(s.pcsx2)),
             ))
 
@@ -5604,8 +5631,8 @@ class Handler(BaseHTTPRequestHandler):
             # rdr-fmt measured the split; CAPABILITIES.md C-027.
             #
             # Both conditions mirror texture.encode_into's own refusals
-            # (texture.py, "only 256-colour textures" and "re-swizzling on
-            # import is not implemented yet"). That module owns the policy --
+            # (texture.py: only 256-colour textures, and no tiled one under
+            # 16 pixels wide). That module owns the policy --
             # this is a second reading of it, which is exactly the kind of
             # copy that drifts, so a `can_replace()` there would be better and
             # is asked for in LANE-REQUESTS.md.
@@ -5618,7 +5645,7 @@ class Handler(BaseHTTPRequestHandler):
                     swizzled = bool(_tex.is_swizzled(head))
                 except Exception:                          # noqa: BLE001
                     bpp, swizzled = None, False
-                refused = ("swizzled" if swizzled
+                refused = ("swizzled" if swizzled and info["width"] < 16
                            else "bpp" if (bpp is not None and bpp != 8)
                            else None)
                 rows.append(dict(i=i, name=info["name"], chunk=mip.index,
@@ -7437,6 +7464,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_post(self, route, body):
         s = self.studio
+
+        if s.xbox_only and route in _PS2_ROUTES:
+            return self._send(200, dict(ok=False, error=NO_PS2, error_text=NO_PS2))
 
         if not _feature_allows(route):
             return self._send(404, {"error": "no such route: %s" % route})
@@ -11920,13 +11950,17 @@ class _LevelFiles:
         return list(self.lvl.dave)
 
 
+NO_LIMIT = 64 << 20              # room a file has to grow in, where no disc limits it
+
+
 class _SideEntry:
     """A file a .dat folder adds to an archive (Studio.disc's view): what Level asks of a Dave entry."""
     __slots__ = ("index", "name", "name_offset", "offset", "size_full", "size_comp", "slot")
 
     def __init__(self, name, size):
         self.index, self.name, self.name_offset, self.offset = -1, name, 0, 0
-        self.size_full = self.size_comp = self.slot = size
+        self.size_full = self.size_comp = size
+        self.slot = size + NO_LIMIT                         # a file in a folder: it may grow
 
     compressed = False
 
@@ -11995,6 +12029,89 @@ class _OverlayDave:
 
     def __getattr__(self, attr):
         return getattr(self._d, attr)
+
+
+class _NoWorkingDisc(Exception):
+    """Studio.open: no PS2 game set up, so there is no working disc to open."""
+
+
+NO_PS2 = ("No PS2 game is set up in this Studio (only the Xbox one), so there is no PS2 disc to do this with. To add "
+          "your PS2 disc: Settings (top bar) > Set up the PS2 game.")
+# requests that are about the PS2 working disc or PCSX2 only
+_PS2_ROUTES = {"play", "boot", "release", "checkpoint", "checkpoint_restore", "export_patch", "export_iso",
+               "codemods_build", "rebuild_pending", "de_build", "de_restore", "mod_load"}
+
+
+class _XboxOnlyGame:
+    """Studio.game with no PS2 game set up: the stand-in disc with the mod's folders read over it. Nothing writes it:
+    Studio.write puts edits in the mod's folders."""
+
+    writable = False
+
+    def __init__(self, studio, path):
+        self._s = studio
+        self._base = Game(path, writable=False)
+        self._base.spare = NO_LIMIT                         # no PS2 disc whose free space could run out
+
+    def _view(self):
+        de = _data_editor_for(self._s)
+        if de is None:
+            return self._base
+        g = _SideGame(self._base, de.mods, None, self._s._side_cache())
+        g._layer = self._s._xbox_layer()
+        return g
+
+    def archive(self, name):
+        return self._view().archive(name)
+
+    def read(self, archive, name):
+        return self.archive(archive).read(name)
+
+    def toc(self, archive):
+        return list(self.archive(archive))
+
+    def build_index(self, progress=None):
+        idx = self._base.build_index(progress)
+        extra = {}
+        for arc in self._base.archives():
+            new = getattr(self.archive(arc), "_new", None)
+            for e in new or ():
+                extra.setdefault(e.name, []).append(arc)
+        if not extra:
+            return idx
+        out = dict(idx)
+        for n, arcs in extra.items():
+            out[n] = list(out.get(n, [])) + arcs
+        return out
+
+    def locate(self, filename):
+        return self.build_index().get(filename.lower(), [])
+
+    def glob(self, pattern):
+        import fnmatch
+        pat = pattern.lower()
+        return {n: a for n, a in self.build_index().items() if fnmatch.fnmatch(n, pat)}
+
+    def patch(self, archive, filename, fn, **_kw):
+        return self._s.write(archive, filename, fn(self.read(archive, filename)), "edit %s" % filename)
+
+    def patch_everywhere(self, filename, fn, dry=False, **_kw):
+        done, skipped, group = [], [], self._s.journal.new_group()
+        for arc in self.locate(filename):
+            try:
+                new = fn(self.read(arc, filename))
+                if not dry:
+                    self._s.write(arc, filename, new, "edit %s" % filename, group)
+                done.append((arc, len(new), len(new)))
+            except Exception as ex:                         # noqa: BLE001 - reported, as Game.patch_everywhere does
+                skipped.append((arc, "%s: %s" % (type(ex).__name__, ex)))
+        return done, skipped
+
+    def close(self):
+        self._base.close()
+
+    def __getattr__(self, attr):
+        return getattr(self._base, attr)
 
 
 class _SideGame:

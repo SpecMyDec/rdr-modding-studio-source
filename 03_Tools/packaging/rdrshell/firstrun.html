@@ -29,6 +29,7 @@
   }
   .steps div.on{background:var(--accent-bg); color:var(--accent-fg); border-color:var(--gold)}
   .steps div.done{color:var(--ok)}
+  .steps div.skipped{opacity:.5; text-decoration:line-through}
   .panel{display:none}
   .panel.on{display:block}
   button{
@@ -49,7 +50,7 @@
   .legal strong{color:var(--title)}
   label.chk{display:flex; gap:8px; align-items:flex-start; margin-top:14px; cursor:pointer}
   label.chk input{margin-top:3px}
-  .path{
+  .path{ margin-top:10px;
     font:12px Consolas,monospace; background:var(--well);
     border:1px solid var(--line); border-radius:4px; padding:7px 9px;
     word-break:break-all; color:var(--dim-ink); min-height:32px;
@@ -79,9 +80,10 @@
 
   <div class="steps">
     <div id="s1" class="on">1 &nbsp;Before you start</div>
-    <div id="s2">2 &nbsp;Your disc</div>
+    <div id="s2">2 &nbsp;PS2 game</div>
     <div id="s3">3 &nbsp;Working copy</div>
-    <div id="s4">4 &nbsp;Play it</div>
+    <div id="s4">4 &nbsp;PCSX2</div>
+    <div id="s5">5 &nbsp;Xbox game</div>
   </div>
 
   <!-- ------------------------------------------------------ 1 disclaimer -->
@@ -89,16 +91,18 @@
     <div class="legal">
       <p><strong>This tool ships with no game data whatsoever.</strong> It contains
       no code, art, audio, text or level data from Red Dead Revolver. Everything
-      it shows you is read live out of a disc image that you supply.</p>
+      it shows you is read live out of a game that you supply.</p>
 
-      <p><strong>You need your own copy of the game.</strong> Red Dead Revolver
-      (PlayStation 2, USA, SLUS-20500) is owned by Take-Two Interactive. You must
-      dump the disc image yourself from a disc you own. This tool will not help
-      you obtain one and no download link will ever be provided.</p>
+      <p><strong>You need your own copy of the game.</strong> The PlayStation 2
+      version (USA, SLUS-20500), the Xbox version, or both: one of them is
+      enough, and the next screens let you skip the one you don't have. Red Dead
+      Revolver is owned by Take-Two Interactive. You must dump the game yourself
+      from a disc you own. This tool will not help you obtain one and no
+      download link will ever be provided.</p>
 
-      <p><strong>Your original is never modified.</strong> The file you point at
-      is opened read-only and copied once. All editing happens on that copy. If
-      the copy breaks, you make a new one in one click.</p>
+      <p><strong>Your original PS2 disc image is never modified.</strong> The
+      file you point at is opened read-only and copied once. All editing happens
+      on that copy. If the copy breaks, you make a new one in one click.</p>
 
       <p><strong>It can still break your copy.</strong> Every write is previewed
       before it happens and recorded so it can be undone, but this is a tool for
@@ -119,7 +123,7 @@
 
     <label class="chk">
       <input type="checkbox" id="agree">
-      <span>I own a copy of Red Dead Revolver, I dumped the image myself, and I
+      <span>I own a copy of Red Dead Revolver, I dumped the game myself, and I
       understand this tool comes with no warranty.</span>
     </label>
 
@@ -131,9 +135,11 @@
 
   <!-- ------------------------------------------------------------ 2 disc -->
   <div id="p2" class="panel">
-    <h2>Point at your Red Dead Revolver disc image</h2>
+    <h2>PS2 game: point at your Red Dead Revolver disc image</h2>
     <p class="note">A <code>.iso</code> dumped from your own PS2 disc. About 2.2&nbsp;GB.
     It is opened read-only and never written to.</p>
+    <p class="note" id="ps2SkipNote">Only have the Xbox version? Skip this: the Studio then works with
+    the Xbox game alone. You can add the PS2 game later.</p>
 
     <div class="bar" style="margin:12px 0 0">
       <button id="pick">Choose ISO&hellip;</button>
@@ -146,6 +152,7 @@
     <div class="bar">
       <button id="back2">Back</button>
       <span class="spacer"></span>
+      <button id="skipPs2">Skip: I don't have the PS2 version</button>
       <button class="primary" id="go2" disabled>Continue</button>
     </div>
   </div>
@@ -206,8 +213,53 @@
     <div class="bar">
       <button id="skipEmu">Skip for now</button>
       <span class="spacer"></span>
-      <button class="primary" id="go4">Finish setup</button>
+      <button class="primary" id="go4">Continue</button>
     </div>
+  </div>
+
+  <!-- ------------------------------------------------------------ 5 xbox -->
+  <div id="p5" class="panel">
+    <h2>Xbox game: point at the recomp's folder</h2>
+    <p class="note">The folder with the Xbox recomp's <code>RDR.exe</code> and your own game's files
+    beside it (<code>assets</code>). The Studio builds your mod into it, and
+    <b>Play</b> starts it.</p>
+    <p class="note" id="xboxSkipNote">Only have the PS2 version? Skip this. You can add the Xbox game
+    later, with the game switch at the bottom right of the Studio (Game: Xbox).</p>
+
+    <div class="bar" style="margin:12px 0 0">
+      <button id="pickXbox">Choose folder&hellip;</button>
+      <span class="spacer"></span>
+    </div>
+
+    <div class="path" id="xboxPath">no folder chosen</div>
+    <div id="xboxVerdict"></div>
+
+    <!-- only with the PS2 game skipped: the Studio's editors read the game through one unedited disc, made here from
+         the Xbox game's files (rdrstudio/xboxbase.py) -->
+    <div id="xboxMake" style="display:none">
+      <p class="note" style="margin-top:14px">With no PS2 game, the Studio reads the Xbox game's files once and keeps
+      them in a file of its own (about 1.1&nbsp;GB, two or three minutes). Your game's files are not changed by this.</p>
+      <div class="path set" id="xboxWork">&mdash;</div>
+      <div class="mono" id="xboxFree"></div>
+      <div class="bar" style="margin:10px 0 0">
+        <button id="pickXboxWork">Choose another place&hellip;</button>
+      </div>
+      <div id="xboxBox" style="display:none">
+        <div class="progress"><i id="xboxBar"></i></div>
+        <div class="mono" id="xboxText">starting&hellip;</div>
+      </div>
+    </div>
+
+    <div class="bar">
+      <button id="back5">Back</button>
+      <span class="spacer"></span>
+      <button id="skipXbox">Skip: I don't have the Xbox version</button>
+      <button class="primary" id="go5" disabled>Finish setup</button>
+    </div>
+  </div>
+
+  <div class="bar" id="keepRow" style="display:none">
+    <button id="keepAll">Cancel: keep the Studio as it was</button>
   </div>
 </div>
 
@@ -221,11 +273,18 @@
   const on = (id, ev, fn) => { const e = $(id); if (e) e[ev] = fn; };
   let iso = null, workDir = null, verified = null;
 
+  // The two games are each optional, but not both: a skipped PS2 game takes its
+  // working copy and PCSX2 steps with it.
+  let noPs2 = false, again = '';
+
   function step(n) {
-    for (const i of [1, 2, 3, 4]) {
-      $('p' + i).classList.toggle('on', i === n);
+    for (const i of [1, 2, 3, 4, 5]) {
+      const skipped = noPs2 && i > 1 && i < 5;
+      if ($('p' + i)) $('p' + i).classList.toggle('on', i === n);
+      if (!$('s' + i)) continue;
       $('s' + i).classList.toggle('on', i === n);
-      $('s' + i).classList.toggle('done', i < n);
+      $('s' + i).classList.toggle('done', i < n && !skipped);
+      $('s' + i).classList.toggle('skipped', skipped);
     }
   }
 
@@ -270,6 +329,7 @@
   };
 
   $('go2').onclick = async () => {
+    noPs2 = false;
     const d = await pywebview.api.suggest_work_dir(iso);
     showWork(d);
     step(3);
@@ -362,12 +422,103 @@
   });
   on('skipEmu', 'onclick', async () => {
     await pywebview.api.set_pcsx2('');
-    pywebview.api.finish();
+    toXbox();
   });
   on('go4', 'onclick', async () => {
     await pywebview.api.set_pcsx2(emuPath);
-    pywebview.api.finish();
+    toXbox();
   });
+
+  // ---- step 2's Skip, and step 5: the Xbox game (2027-01-01)
+  let xbox = null, xboxDir = '';
+
+  on('skipPs2', 'onclick', () => { noPs2 = true; toXbox(); });
+
+  async function toXbox() {
+    // the PS2 game added to a Studio that has the Xbox one already: nothing left to ask
+    if (again === 'ps2') { pywebview.api.finish(); return; }
+    if (!$('p5')) { pywebview.api.finish(); return; }
+    step(5);
+    $('skipXbox').style.display = noPs2 ? 'none' : '';
+    $('xboxSkipNote').textContent = noPs2
+      ? 'The Studio needs at least one of the two games. No Xbox game either? Go Back and choose your PS2 disc image.'
+      : 'Only have the PS2 version? Skip this. You can add the Xbox game later, with the game switch at the bottom '
+        + 'right of the Studio (Game: Xbox).';
+    $('xboxMake').style.display = noPs2 ? 'block' : 'none';
+    if (!xbox) {
+      try { showXbox(await pywebview.api.find_xbox(), true); } catch (e) { showXbox(null, true); }
+    } else showXbox(xbox);
+  }
+
+  async function showXbox(d, guessed) {
+    xbox = (d && d.ok) ? d : null;
+    $('xboxPath').textContent = d && d.path ? d.path : 'no folder chosen';
+    $('xboxPath').classList.toggle('set', !!xbox);
+    $('xboxVerdict').className = (d && d.message) ? 'verdict ' + (d.ok ? 'match' : 'reject') : '';
+    $('xboxVerdict').textContent = d && d.message ? d.message : '';
+    $('go5').disabled = !xbox;
+    if (noPs2 && xbox && !xboxDir) showXboxWork(await pywebview.api.xbox_work_dir(xbox.path, ''));
+  }
+
+  function showXboxWork(w) {
+    if (!w) return;
+    xboxDir = w.dir;
+    $('xboxWork').textContent = w.path;
+    $('xboxFree').textContent = w.free;
+  }
+
+  on('pickXbox', 'onclick', async () => {
+    const d = await pywebview.api.pick_xbox();
+    if (d) { xboxDir = ''; showXbox(d); }
+  });
+  on('pickXboxWork', 'onclick', async () => {
+    showXboxWork(await pywebview.api.pick_xbox_work_dir());
+  });
+  on('back5', 'onclick', () => { if (noPs2) { noPs2 = false; step(2); } else step(4); });
+  on('skipXbox', 'onclick', () => pywebview.api.finish());
+  on('go5', 'onclick', async () => {
+    if (!xbox) return;
+    if (!noPs2) {
+      const r = await pywebview.api.use_xbox(xbox.path);
+      if (r && r.ok === false) { showXbox(Object.assign({}, r, { path: xbox.path })); return; }
+      pywebview.api.finish();
+      return;
+    }
+    for (const id of ['go5', 'back5', 'pickXbox', 'pickXboxWork']) $(id).disabled = true;
+    if ($('keepAll')) $('keepAll').disabled = true;
+    $('xboxBox').style.display = 'block';
+    pywebview.api.begin_xbox(xbox.path, xboxDir);
+  });
+
+  // pct === -1: it did not work out; the controls come back (as the working copy's do)
+  window.xboxProgress = (pct, text) => {
+    const failed = pct < 0;
+    $('xboxBar').style.width = (failed ? 0 : pct) + '%';
+    $('xboxText').textContent = text;
+    $('xboxText').style.color = failed ? '#e8836f' : '';
+    if (!failed) return;
+    for (const id of ['go5', 'back5', 'pickXbox', 'pickXboxWork']) $(id).disabled = false;
+    if ($('keepAll')) $('keepAll').disabled = false;
+    $('go5').textContent = 'Try again';
+  };
+  window.xboxDone = () => pywebview.api.finish();
+
+  // ---- setup opened again from App setup: straight to the game being added
+  on('keepAll', 'onclick', () => pywebview.api.cancel_setup());
+  async function resume() {
+    let st = null;
+    try { st = await pywebview.api.setup_state(); } catch (e) { return; }
+    if (!st || !st.again) return;
+    again = st.again;
+    $('keepRow').style.display = 'flex';
+    if (again === 'xbox') { noPs2 = true; $('back5').style.display = 'none'; toXbox(); return; }
+    $('back2').style.display = 'none';
+    $('skipPs2').style.display = 'none';
+    $('ps2SkipNote').textContent = st.note || '';
+    step(2);
+  }
+  if (window.pywebview && window.pywebview.api) resume();
+  else window.addEventListener('pywebviewready', resume);
 
   // The copy ends -> the emulator step begins, seeded by auto-detect.
   // If the page somehow has no step 4 (a stripped build), finish directly --

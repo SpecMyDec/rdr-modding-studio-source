@@ -5,8 +5,9 @@ START
   1. Unzip the whole folder. Keep "_internal" next to the .exe.
   2. Double-click "RDR Modding Studio.exe". If Windows says "Windows protected
      your PC", click "More info" > "Run anyway" (the app is not code-signed).
-  3. Answer the setup screens once: point it at your own disc image, and it
-     makes a working copy that every edit goes to.
+  3. Answer the setup screens once. You need the PS2 version (a disc image),
+     the Xbox version (the folder of the Xbox recomp), or both: each has a
+     Skip button. Every edit goes to a copy or to your mod's own folder.
 
 The full user guide, modding guide and custom-models guide are inside the
 app: the "Guides" button in the bottom bar.

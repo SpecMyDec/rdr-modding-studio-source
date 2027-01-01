@@ -1635,6 +1635,8 @@ def iso_state(iso_path):
     """Read-only: which mods does this ISO carry?  -> {"features": [...]|None, "crc": "XXXXXXXX", "archives_with_rows": n, "archives": n}"""
     with open(iso_path, "rb") as f:
         files, _ = iso_files(f)
+        if "slus_205.00" not in files:       # the stand-in disc of a Studio with no PS2 game (xboxbase.py): no program
+            return {"features": None, "crc": "", "archives": 0, "archives_with_rows": 0}
         off, size = files["slus_205.00"]
         f.seek(off)
         e = f.read(size)

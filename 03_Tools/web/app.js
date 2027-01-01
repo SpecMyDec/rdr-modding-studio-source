@@ -15440,8 +15440,7 @@ async function loadTextures(archive, area) {
       if (t.replaceable === false) {
         img.style.opacity = '.5';
         img.title = (t.refused === 'swizzled'
-          ? 'Stored swizzled (GS tiled order), so not replaceable yet: writing '
-            + 'linear pixels into it would scramble the picture.'
+          ? 'Stored swizzled (GS tiled order) and narrower than 16 pixels, so it cannot be replaced.'
           : `${t.bpp === 4 ? '16-colour' : `${t.bpp}-bit`}, not replaceable yet. `
             + 'Only 256-colour (8bpp) textures can be replaced so far.');
       }
@@ -19235,6 +19234,12 @@ function chooseReset(hasXbox) {
       + '</div>';
     const keep = box.querySelector('#resetKeepMod'), sv = box.querySelector('#resetSave');
     box.querySelector('#resetSaveName').value = defName;
+    // no PS2 game set up: the Xbox one only
+    const alone = document.body.classList.contains('xbox-alone');
+    if (alone) {
+      box.firstChild.textContent = 'Reset to stock';
+      box.children[1].textContent = 'The Xbox game files are put back from your copy of the unedited ones, and the Studio files are taken out of the recomp\'s mods folder.';
+    }
     const sync = () => {
       box.querySelector('#resetSaveBox').style.display = keep.checked ? 'none' : '';
       box.querySelector('#resetSaveOpts').style.display = sv.checked ? '' : 'none';
@@ -19251,7 +19256,7 @@ function chooseReset(hasXbox) {
     const esc = (e) => { if (e.key === 'Escape') done(null); };
     // Sync edits on: both consoles carry the same mod, so both go back (the user, 2026-12-17: "Resetting to stock with
     // Sync edits should reset both to stock")
-    const synced = hasXbox && !!document.querySelector('#syncEdits')?.checked;
+    const synced = !alone && hasXbox && !!document.querySelector('#syncEdits')?.checked;
     if (synced) {
       const p = document.createElement('p');
       p.className = 'muted';
@@ -19259,7 +19264,7 @@ function chooseReset(hasXbox) {
       p.textContent = 'Sync edits is on: the PS2 disc and the Xbox game are both reset.';
       box.append(p);
     }
-    const buttons = synced ? [['Cancel', null, ''], ['Reset both', 'both', 'danger']]
+    const buttons = alone ? [['Cancel', null, ''], ['Reset the Xbox game', 'xbox', 'danger']] : synced ? [['Cancel', null, ''], ['Reset both', 'both', 'danger']]
       : hasXbox ? [['Cancel', null, ''], ['PS2 (PCSX2)', 'ps2', 'danger'], ['Xbox (recomp)', 'xbox', 'danger'], ['Both', 'both', 'danger']]
                 : [['Cancel', null, ''], ['Reset the PS2 disc', 'ps2', 'danger']];
     for (const [label, v, cls] of buttons) {
@@ -19277,6 +19282,9 @@ $('#btnRestore').onclick = async () => {
   if (!window.__resetConfirmed) {
     let xs = null;
     try { xs = await post('de_x_xbox_state', {}); } catch { /* no Xbox side */ }
+    if (xs && xs.ps2_missing && !xs.backup_exists) {
+      return toast('Reset to stock needs a copy of the unedited Xbox game files, and there is none yet: App setup (the gear) > Xbox original disc.', 'bad');
+    }
     {
       const which = await chooseReset(!!(xs && xs.backup_exists));
       if (!which) return;
@@ -19681,7 +19689,7 @@ window.rdrAskPs2Build = askPs2Downscale;
     show('Sync edits', TIP);
   };
   async function tick() {
-    if (!box.checked || running || building) return;
+    if (!box.checked || running || building || document.body.classList.contains('xbox-alone')) return;
     const st = await stampNow();
     if (!st) return;
     if (base === null && last === null) { base = st.stamp; last = st.stamp; since = Date.now(); return; }
@@ -20097,6 +20105,14 @@ if ($('#asClearRecompAssets')) $('#asClearRecompAssets').onclick = async () => {
   appSetupRefresh();
 };
 
+// a Studio set up with the Xbox game alone (xboxmode.js, packaging/rdrshell/setupgames.py)
+if ($('#asAddPs2')) $('#asAddPs2').onclick = () => { if (window.rdrAddPs2) window.rdrAddPs2(); };
+if ($('#asReadXbox')) $('#asReadXbox').onclick = async () => {
+  const api = shellApi(); if (!api || !api.setup_again) return;
+  if (!confirm('The Studio restarts and reads the Xbox game\'s files again (two or three minutes). Your mod is kept. Go on?')) return;
+  const r = await api.setup_again('xbox');
+  if (r && r.ok) api.restart_app();
+};
 if ($('#asPickWorking')) $('#asPickWorking').onclick = async () => {
   const api = shellApi(); if (!api) return;
   const v = await api.pick_iso('working');

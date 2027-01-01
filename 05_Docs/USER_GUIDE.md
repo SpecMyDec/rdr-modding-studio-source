@@ -23,7 +23,7 @@ START IT
    costs a few hundred pounds a year that this project does not have. Click
    "More info", then "Run anyway".
 
-4. Answer the four setup screens once (below). After that it opens
+4. Answer the five setup screens once (below). After that it opens
    straight into the tool.
 
 You do not need Python, or any other install. Everything it needs is in the
@@ -37,15 +37,19 @@ reason: start it with RDR_SOFTWARE=1 in front. Settings are in
 program: to play it you need Wine, or Steam with Proton.
 
 
-THE FOUR SETUP SCREENS, ONCE
+THE FIVE SETUP SCREENS, ONCE
 ----------------------------
+
+You need one of the two games, the PS2 version or the Xbox version, or both.
+Each has its own screen with a Skip button for the one you don't have.
 
   1  Before you start   The disclaimer, and a box to tick.
 
-  2  Your disc          Point at your Red Dead Revolver .iso. It is opened
+  2  PS2 game           Point at your Red Dead Revolver .iso. It is opened
                         read-only. It checks the file really is the right
                         game -- it reads the disc's own boot ID and opens the
-                        archives -- and tells you what it found.
+                        archives -- and tells you what it found. No PS2
+                        version? Press Skip: screens 3 and 4 are left out.
 
   3  Working copy       It copies your disc once, and every edit happens on
                         that copy. Takes 15-30 seconds. It suggests the drive
@@ -55,8 +59,21 @@ THE FOUR SETUP SCREENS, ONCE
   4  PCSX2 (optional)   Point at your emulator if you have one, and the Play
                         and Boot test buttons start working. Skip it and
                         everything else in the tool behaves exactly the same;
-                        you can add it later from App setup, the gear button
+                        you can add it later from App setup, the Settings button
                         in the top bar.
+
+  5  Xbox game          Point at the folder of the Xbox recomp, the one
+                        RDR.exe is in. No Xbox version? Press Skip. If you
+                        skipped the PS2 game, the Studio reads the Xbox game's
+                        files once here and keeps them in its own format:
+                        about 2 minutes and 1.1 GB.
+
+Got the other version later? App setup, the Settings button in the top bar, has a
+button for each game. Your mod files stay as they are.
+
+With only the Xbox version, everything that is about the PS2 disc is put away:
+Play in PCSX2, code mods, and exporting a PS2 disc or patch. A mod made this
+way can be shared and imported like any other.
 
 
 

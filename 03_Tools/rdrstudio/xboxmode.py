@@ -80,7 +80,9 @@ class Xbox:
         # the backup of the unedited game files: one set (a backup the user has already, 2026-11-24), else
         # "unedited assets" beside the game files
         backup = s.get('backup') or self.backup_dir(assets)
-        return {'platform': s.get('platform') if s.get('platform') in ('ps2', 'xbox') else 'ps2',
+        only = bool(getattr(self.de.s, 'xbox_only', False))      # no PS2 game set up: always the Xbox one
+        return {'platform': 'xbox' if only else s.get('platform') if s.get('platform') in ('ps2', 'xbox') else 'ps2',
+                'ps2_missing': only,
                 'exe': exe, 'exe_ok': bool(exe and os.path.isfile(exe)),
                 'out': self.out_dir(exe) if exe else '',
                 'reference': ref[0] if ref else '',
@@ -390,6 +392,9 @@ class Xbox:
 
     def set(self, platform=None, exe=None, assets=None, backup_asked=None, backup=None):
         s = self._read()
+        if platform == 'ps2' and getattr(self.de.s, 'xbox_only', False):
+            from .studio import NO_PS2
+            raise ValueError(NO_PS2)
         if platform in ('ps2', 'xbox'):
             s['platform'] = platform
         if exe is not None:
@@ -713,6 +718,7 @@ class Xbox:
         made = self.made()
         out = {}          # archive ('' for files every archive takes by name) -> {inner path: bytes}
         convert = []      # (archive or '', inner, path): PS2 files to convert
+        base_geo = {}     # archive -> {name: bytes}: a new level's geometry that is still the base map's
         kept_x = 0
         pck_left = []     # Flash screens (.pck): the Xbox's are .xck, not converted yet
         for arch, items in sorted(targeted.items()):
@@ -754,12 +760,14 @@ class Xbox:
                 out.setdefault(arch, {})[inner] = data
                 used.add(sib)
                 kept_x += 1
+            base_own = []                                       # the base map's, as New .dat laid them in
             for inner, path in items:                           # the PS2 ones
                 low = inner.lower()
                 if os.path.splitext(low)[1] in XBOX_FILES or low in used:
                     continue
                 data = open(path, 'rb').read()
                 if self._ps2_own(arch, inner, data, src, in_ps2):
+                    base_own.append((inner, path))
                     continue
                 if low.endswith('.pck'):
                     # a Flash screen: the Xbox's are .xck -- the same objects at Xbox addresses, its pictures in
@@ -767,6 +775,8 @@ class Xbox:
                     pck_left.append(inner)
                     continue
                 convert.append((arch, inner, path))
+            if base_own and not in_ps2 and arch_l not in {a.lower() for a in tgt.archives}:
+                self._base_geometry(arch, base_own, {i.lower() for i, _p in items}, tgt, base_geo, convert)
         for group in (master, loose):                           # by name, into every archive that has it
             for low, path in group.items():
                 data = open(path, 'rb').read()
@@ -935,6 +945,9 @@ class Xbox:
         if groups:
             log('  %d file(s) are the Xbox game\'s own, %d from earlier conversions (Workbench > Converted files), %d '
                 'converted now' % (own_n, cache.hits, converted_n))
+        for arch, files in base_geo.items():                    # (after the conversions: the mod's own files go first)
+            have = {i.lower().rsplit('/', 1)[-1] for i in out.get(arch, {})}
+            out.setdefault(arch, {}).update({n: b for n, b in files.items() if n not in have})
         self.de._stop_point('before writing the Xbox game files')
         self._name_alternates(out, log)
         # Level > Load screen's MinLoadTime is the PS2 code mod's key: the recomp gets the seconds from
@@ -1682,6 +1695,35 @@ class Xbox:
 
     def platform(self):
         return self._read().get('platform') if self._read().get('platform') in ('ps2', 'xbox') else 'ps2'
+
+    def _base_geometry(self, arch, base_own, names, tgt, base_geo, convert):
+        """A new level whose geometry (bundle, zones, collision lists) is still the base map's, all of it or a part:
+        the rest of the base's files come from the Xbox game (_complete_new_levels), these did not, and the level was
+        left out of the game or had no zones (2026-12-31: a New .dat story level nobody had edited yet). All of it
+        unchanged: the Xbox game's own, renamed. Some edited: the others converted with them."""
+        group, _, name = arch.lower().rpartition('/')
+        stem = 'lvl_' + name[:-4]
+        if group not in self._XBOX_BASES or stem + '.xrsc' in names:
+            return
+
+        def geometry(low):
+            low = low.rsplit('/', 1)[-1]
+            return low == stem + '.rsc' or (low.startswith(stem) and low.endswith(('.znes', '.bnds')))
+        mine = [(i, p) for i, p in base_own if geometry(i.lower())]
+        if not mine:
+            return
+        bp, bstem = self._XBOX_BASES[group]
+        if {i.lower() for i, _p in mine} != {n for n in names if geometry(n)} or bp not in tgt.archives:
+            convert.extend((arch, i, p) for i, p in mine)
+            return
+        pat = re.compile(r'(?<![a-z0-9])' + re.escape(bstem) + r'(?=[_.]|$)', re.I)
+        for n in tgt.archives[bp]['names']:
+            low = n.lower()
+            if low == bstem + '.xrsc' or (low.startswith(bstem) and low.endswith(('.znes', '.xznes', '.bnds'))):
+                b = tgt.get(bp, n)
+                if not low.endswith('.xrsc'):
+                    b = pat.sub(stem, b.decode('latin-1')).encode('latin-1')
+                base_geo.setdefault(arch, {})[pat.sub(stem, low)] = b
 
     def _ps2_own(self, arch, inner, data, src, in_ps2):
         """Whether a PS2 file of the mods folder is only the PS2 game's own: the disc archive's copy, or in an

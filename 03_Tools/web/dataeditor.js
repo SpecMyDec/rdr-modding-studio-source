@@ -2297,6 +2297,7 @@ async function newModDialog() {
   let xs = null;
   try { xs = await post('de_x_xbox_state', {}); } catch { /* no Xbox side */ }
   const hasX = !!(xs && xs.backup_exists);
+  const alone = !!(xs && xs.ps2_missing);                          // no PS2 game set up
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const stamp = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + ' ' + pad(now.getHours()) + pad(now.getMinutes());
@@ -2315,9 +2316,10 @@ async function newModDialog() {
     saveName.value = box._current || ('Before new mod ' + stamp);
     saveBox.onchange = () => { saveName.disabled = !saveBox.checked; };
     b.append(l, saveName);
-    b.append(el('p', 'muted', 'Then ' + (hasX ? 'both games go back to the base game: the PS2 working disc copied from the stock disc and the Xbox game files from their backup'
+    b.append(el('p', 'muted', 'Then ' + (alone ? (hasX ? 'the Xbox game files go back to the base game, from their backup'
+      : 'the Xbox game files are left as they are (no copy of the unedited ones is set in App setup)') : hasX ? 'both games go back to the base game: the PS2 working disc copied from the stock disc and the Xbox game files from their backup'
       : 'the PS2 working disc goes back to the base game (copied from the stock disc; no Xbox backup is set, so the Xbox side is left as it is)')
-      + ', the mods folder and the Studio\'s edits are emptied, and the new Mod starts empty as the current Mod. Close PCSX2 and the Xbox game first.'));
+      + ', the mods folder and the Studio\'s edits are emptied, and the new Mod starts empty as the current Mod. Close ' + (alone ? '' : 'PCSX2 and ') + 'the Xbox game first.'));
   }, [{ label: 'Cancel' }, { label: 'Make the new Mod', cls: 'danger', run: async () => {
     const bad = /[<>:"\/\\|?*]/;
     const name = nameIn.value.trim();
@@ -2335,11 +2337,11 @@ async function newModDialog() {
         const okx = await startJob('de_x_xbox_reset', { clear_mods: true, save: false }, 'Reset to stock (Xbox)');
         if (!okx) { toast('The Xbox reset stopped (see the Log): nothing else was changed', 'bad'); return; }
       }
-      toast('Putting the PS2 working disc back to the base game (copying 2.2 GB)…');
+      if (!alone) toast('Putting the PS2 working disc back to the base game (copying 2.2 GB)…');
       await post('restore', { clear_mods: true, save: false });
       await post('de_x_mod_save', { name });
       try { localStorage.setItem('rdr.buildAfterReset', hasX ? 'both' : 'ps2'); } catch { /* no rebuild */ }
-      alert('New Mod "' + name + '" started from the base game' + (hasX ? ' (PS2 and Xbox).' : ' (PS2).')
+      alert('New Mod "' + name + '" started from the base game' + (alone ? '.' : hasX ? ' (PS2 and Xbox).' : ' (PS2).')
         + (keep ? '\n\nYour previous files are the Saved Mod "' + keep + '".' : ''));
       location.reload();
     } catch (e) { toast('New Mod stopped: ' + e.message, 'bad'); }
@@ -2529,10 +2531,15 @@ async function settingsView() {
     c.append(r);
   };
   const appSetup = ['App setup…', () => { const b = document.querySelector('#btnAppSetup'); if (b) b.click(); else toast('App setup is in the desktop app', 'bad'); }, 'Change it in App setup (the Studio restarts)'];
-  let c = card('Game', 'The Data Editor builds into the Studio\'s working disc and reads the unedited disc for the game\'s own files. PS2 (USA).');
-  row(c, 'Clean ISO (unedited)', s.vanilla, !!s.vanilla, [appSetup]);
-  row(c, 'Working disc (test ISO)', s.working, !!s.working, [['Open folder', () => openFolder('disc', ''), 'Show the working disc\'s folder'], appSetup]);
-  row(c, 'PCSX2', s.pcsx2, !!s.pcsx2, [appSetup]);
+  const alone = document.body.classList.contains('xbox-alone');     // no PS2 game set up
+  let c = card('Game', alone ? 'No PS2 game is set up: the Data Editor builds into the Xbox game and reads the game\'s own files from a copy made at set-up.'
+    : 'The Data Editor builds into the Studio\'s working disc and reads the unedited disc for the game\'s own files. PS2 (USA).');
+  if (alone) row(c, 'The Xbox game\'s files, as read at set-up', s.vanilla, !!s.vanilla, [appSetup]);
+  else {
+    row(c, 'Clean ISO (unedited)', s.vanilla, !!s.vanilla, [appSetup]);
+    row(c, 'Working disc (test ISO)', s.working, !!s.working, [['Open folder', () => openFolder('disc', ''), 'Show the working disc\'s folder'], appSetup]);
+    row(c, 'PCSX2', s.pcsx2, !!s.pcsx2, [appSetup]);
+  }
   c = card('Data Editor folders', 'Beside the working disc unless App setup > Folders > Data Editor says otherwise.');
   row(c, 'Data Editor folder', s.home, true, [['Open', () => openFolder('home', '')], appSetup]);
   row(c, 'Mods folder (RDRMods)', s.mods, true, [['Open', () => openFolder('mods', '')]]);

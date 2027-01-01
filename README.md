@@ -7,8 +7,8 @@ Windows and Linux (Python + pywebview).
 
 **Download:** the ready-made app is on this repository's [Releases](../../releases) page:
 
-- **Windows:** `RDR-Modding-Studio-2.6.1-full.zip` -- unzip anywhere and run `RDR Modding Studio.exe`.
-- **Linux** (x86-64): `RDR-Modding-Studio-2.6.1-x86_64.AppImage` -- mark it executable
+- **Windows:** `RDR-Modding-Studio-2.6.2-full.zip` -- unzip anywhere and run `RDR Modding Studio.exe`.
+- **Linux** (x86-64): `RDR-Modding-Studio-2.6.2-x86_64.AppImage` -- mark it executable
   (`chmod +x RDR-Modding-Studio-*.AppImage`, or the file's properties) and run it. If its window stays away because of a
   graphics driver, start it with `RDR_SOFTWARE=1`. The PS2 side plays in PCSX2. The Xbox side edits and builds the same;
   the recomp itself (`RDR.exe`) is a Windows program and needs Wine or Steam's Proton to play.
@@ -30,6 +30,9 @@ Everything it changed, and the research behind it: [05_Docs/RESEARCH/FORK-CHANGE
 This repository contains **no game data**. Every tool reads a disc image you supply, dumped
 from a copy of the game you own. Do not commit, upload or link game files (ISOs, `.dat`,
 `.rsc`, `.mod`, `.tex`, ...). `.gitignore` blocks the common ones.
+
+The app works with the PS2 version, with the Xbox version (the folder of the Xbox recomp, `RDR.exe`), or with both:
+setup has a Skip button for the one you don't have. From source, with the PS2 version:
 
 Put your image at `01_Vanilla/RDR_VANILLA.iso`. The working copy that edits go to is
 `02_Modded/RDR_MODDED.iso` (made on first run).
