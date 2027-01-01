@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.6.1 -- 2027-01-01
+
+One mod file that can bring RDR Online with it, a switch that hides the Zombies options, and fixes.
+
+- **Online** (new tab): tick **Add Online to build** and the `.rdrmod` you export carries RDR Online and your map packs with it. Whoever
+  imports it gets the mod in their game and RDR Online in a folder of its own beside it, set up with their own game files. Each Build
+  (Xbox) keeps the packs up to date. Game files, online name, password, addresses and server list are never in the file.
+- **Settings > Hide Zombies options**: one tick takes every Zombies part out of the pages (the 3D editor's Zombies tab and pieces, the
+  Zombies modes, stun, dismemberment). Nothing is deleted: untick it and all of it is back.
+- **3D editor: models no object uses can be deleted.** A skybox could stay behind in the level after its object was gone: drawn in the
+  editor, never in the game, and Delete did nothing on it. Select it and press Delete, or use the Delete button in the Inspector.
+- **Zombies climb over fences** at vaults, with an animation where your mod has one.
+- **Music > Game over (escaped)**: its own track for the game over screen when the players paid for the buyable ending and got away,
+  for every map or for one map (Xbox). Empty: the Game over track, as before.
+- Sound banks that had sounds added can be read and changed again.
+
 ## 2.6.0 -- 2026-12-31
 
 Zombies and Survival modes for Showdown, a Game Modes workspace, abilities and weapons of your own, movies and sounds from

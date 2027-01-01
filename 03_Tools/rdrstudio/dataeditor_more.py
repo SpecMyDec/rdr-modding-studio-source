@@ -3504,9 +3504,11 @@ class More:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
             MF.write(z, self.de.home, self.de.mods, self.de.workbench, self.MOD_SETTINGS, cache=self.de.cache)
+            from . import onlineadd as OA
+            OA.write(z, self.de.home)                       # (RDR Online with it: Online > Add Online to build)
         return buf.getvalue()
 
-    def import_mod(self, name, data):
+    def import_mod(self, name, data, online=False):
         """A .rdrmod: its .dat folders into the mods folder, its Workbench into a new Workbench folder, its lists
         (Settings/, modfile.py) into the project's."""
         from . import modfile as MF
@@ -3558,6 +3560,9 @@ class More:
             note += ', its settings (%d lists)' % lists
             if aside:
                 note += '; what they replaced is in %s' % aside
+        from . import onlineadd as OA
+        if online and OA.read(z, self.de.home):
+            note += ', and RDR Online'
         if xbox and not lists:
             note += ('. %d are Xbox files: the PS2 game does not use them (convert the Mod with the RDR Data Editor '
                      'app\'s Convert Mod first)' % xbox)
@@ -5210,7 +5215,10 @@ def handle_get(h, route, q):
     if route == 'de_x_saved':
         return 200, m.saved_mods(), None
     if route == 'de_x_export_mod':
-        return 200, m.export_mod(), 'application/zip'
+        try:
+            return 200, m.export_mod(), 'application/zip'
+        except ValueError as ex:                            # (Online is ticked and its folder is not right)
+            return 400, {'error': str(ex)}, None
     if route == 'de_x_strtbls':
         return 200, {'tables': m.strtbls(one('archive') or None)}, None
     if route == 'de_x_strtbl':
@@ -5376,6 +5384,36 @@ def handle_post(h, route, body):
                                              g('include_new') is not False))
             except Busy as ex:
                 return dict(ok=False, error_text=str(ex))
+        if route.startswith('de_x_xbox_online'):            # the Online tab (rdrstudio/onlineadd.py)
+            from . import onlineadd as OA, survival as SVV
+            from .dataeditor import Busy
+            st = X.state()
+            modes = []
+            for md in SVV.load(de).get('modes') or []:
+                maps = [str(x).lower() for x in ((md.get('survival') or {}).get('maps') or [])]
+                if md.get('base') == 'survival' and maps:
+                    modes.append(dict(name=md.get('name') or '', maps=maps))
+            try:
+                if route == 'de_x_xbox_online_set':
+                    OA.set_conf(de.home, g('on'), g('folder', ''))
+                elif route == 'de_x_xbox_online_pack':
+                    md = next((x for x in modes if x['name'] == g('mode')), None)
+                    OA.new_pack(OA.conf(de.home)['folder'], g('mode'), [(x, SVV.MAP_NAMES.get(x, x.title())) for x in (md or {}).get('maps') or []])
+                elif route == 'de_x_xbox_online_install':
+                    ref = next((p for p in (st.get('backup'), st.get('reference')) if p and os.path.isfile(os.path.join(p, 'default.xbe'))),
+                               st.get('backup') or '')
+                    try:
+                        return dict(started=de.start('Install RDR Online', lambda: {'folder': OA.install(de.home, st.get('exe'), ref, de._log)}))
+                    except Busy as ex:
+                        return dict(ok=False, error_text=str(ex))
+                elif route == 'de_x_xbox_online_play':
+                    exe = os.path.join(OA.target_of(st.get('exe')), 'RDR.exe')
+                    if not os.path.isfile(exe):
+                        raise ValueError('RDR Online is not installed.')
+                    X.start_exe(exe)
+            except (ValueError, OSError) as ex:
+                return dict(ok=False, error_text=str(ex))
+            return dict(OA.state(de.home, st.get('exe') or '', modes), fresh=X.fresh())
         if route == 'de_x_xbox_build':
             from .dataeditor import Busy
             try:
@@ -5424,7 +5462,7 @@ def handle_post(h, route, body):
     if route == 'de_x_mod_delete':
         return dict(ok=m.delete_mod(g('name', ''), bool(g('permanent'))))
     if route == 'de_x_mod_import':
-        note = m.import_mod(g('name', ''), base64.b64decode(g('data') or ''))
+        note = m.import_mod(g('name', ''), base64.b64decode(g('data') or ''), bool(g('online')))
         return dict(ok=True, note=note, undo_dropped=_levels_again(h.studio))      # (as a loaded Mod: its levels read again)
     if route == 'de_x_hud_open':
         return dict(ok=True, **m.hud_open(g('archive', ''), g('name', '')))

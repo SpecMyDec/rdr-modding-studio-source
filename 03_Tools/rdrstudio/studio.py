@@ -8223,6 +8223,31 @@ class Handler(BaseHTTPRequestHandler):
                 s.note("%s: could not delete %s: %s" % (body["archive"], f["name"], f["error"]))
             return self._send(200, dict(applied=bool(deleted), deleted=deleted, failed=failed))
 
+        if route == "delete_surface":
+            # A drawn model no object of the level names any more (2027-01-01, the user: "I can't delete the night skybox I
+            # added for some reason": its zone was gone, its model still in the bundle -- the game draws it nowhere, the editor
+            # did, and Delete knew objects only). Its chunk is emptied as a deleted model's is; one Ctrl+Z.
+            from . import collcreate as _CC, modeladd as _MA
+            arc, num = body["archive"], int(body["chunk"]) + 1          # (numbers are one-based)
+            lvl = s.level(arc, manifest=body.get("manifest"), area=body.get("area"))
+            store = _CC.folder_store(_data_editor_for(s), arc) if s._mods_folder_of(arc) else None
+            if store is None:
+                return self._send(200, dict(applied=False, error="this model is part of the original level and no object "
+                                            "places it, so there is nothing to take away"))
+            r = lvl._load_rsc()
+            if r is None or not 0 < num <= len(r.chunks) or r.chunks[num - 1].tag != "MOD0":
+                return self._send(200, dict(applied=False, error="there is no model with that number"))
+            plat = "xbox" if str(lvl.rsc_name).lower().endswith(".xrsc") else "ps2"
+            if _MA.chunk_users(store).get(("zone", plat, num)):
+                return self._send(200, dict(applied=False, error="an object of the level still uses this model: delete that one"))
+            label = "delete a loose model"
+            group = s.journal.new_group()
+            store.writer = lambda n, d: s.write(arc, n, d, label, group)
+            _MA.empty_model_chunks(store, [{plat: num}])
+            s._drop_level(arc)
+            s.note("%s: deleted the loose model %d" % (arc, num - 1))
+            return self._send(200, dict(applied=True))
+
         if route == "env_preset":
             # A whole look, applied across the level's lighting and fog files
             # as ONE undo step. Dry-run everything before writing anything --

@@ -542,9 +542,13 @@ class Xbox:
         if not st['exe_ok']:
             raise ValueError('No Xbox game set: point the Studio at the recomp\'s RDR.exe (the Xbox switch, bottom right)')
         r = self.recomp_ready(st)
-        from . import system
-        system.start([st['exe']] if os.name == 'nt' else system.windows_program(st['exe']), cwd=os.path.dirname(st['exe']))
+        self.start_exe(st['exe'])
         return {'ok': True, 'launched': st['exe'], 'recomp': r}
+
+    @staticmethod
+    def start_exe(exe):
+        from . import system
+        system.start([exe] if os.name == 'nt' else system.windows_program(exe), cwd=os.path.dirname(exe))
 
     # ------------------------------------------------------------------ which PS2 copies the Studio made
     def _made_path(self):
@@ -1074,6 +1078,11 @@ class Xbox:
             _op.refresh(st['exe'], st['assets'], dest, per, _sv2.zombie_maps(self.de), log)
         except Exception as ex:                                 # noqa: BLE001
             log('The online packs were not looked at: %s' % ex)
+        try:                       # the RDR Online folder of the Online tab, while Add Online to build is ticked
+            from . import onlineadd as _oa, survival as _sv3
+            _oa.after_build(self.de.home, st['assets'], dest, per, _sv3.zombie_maps(self.de), log)
+        except Exception as ex:                                 # noqa: BLE001
+            log('The RDR Online folder was not looked at: %s' % ex)
         self.record_build(every)
         try:                       # what the mod was as this build ended: Play starts the game without building again
             self.save_fingerprint()

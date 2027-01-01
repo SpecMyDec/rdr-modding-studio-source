@@ -547,6 +547,9 @@ def xhd_parse(xhd):
     table = [struct.unpack_from('<H', xhd, start + 2 * i)[0] for i in range(n)]
     pos = start + 2 * n
     splits_at, samples_at = set(table), set()
+    for p in table:                       # (every split's samples known first: in a bank sounds were added to, a sample can
+        if p < len(xhd) and p + 7 + 2 * xhd[p] <= len(xhd):        # stand before its split -- 2027-01-01)
+            samples_at.update(struct.unpack_from('<H', xhd, p + 7 + 2 * k)[0] for k in range(xhd[p]))
     blocks = []
     while pos < len(xhd):
         if pos in splits_at:

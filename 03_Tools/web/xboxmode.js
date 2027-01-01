@@ -258,10 +258,11 @@ function buildAfterReset() {
 
 // Import mod (dataeditor.js) reloads the page too: what came in is said, and the game picked at the top is built with it
 function afterImport() {
-  let want = null, note = '';
+  let want = null, note = '', online = false;
   try {
     want = localStorage.getItem('rdr.afterImport'); note = localStorage.getItem('rdr.importNote') || '';
-    localStorage.removeItem('rdr.afterImport'); localStorage.removeItem('rdr.importNote');
+    online = localStorage.getItem('rdr.importOnline') === '1';
+    localStorage.removeItem('rdr.afterImport'); localStorage.removeItem('rdr.importNote'); localStorage.removeItem('rdr.importOnline');
   } catch { return; }
   if (!want) return;
   let tries = 0;
@@ -270,9 +271,14 @@ function afterImport() {
     await refresh();                                              // (which game is picked)
     const game = state.platform === 'xbox' ? 'Xbox' : 'PS2';
     if (note) toast(note, 'good');
-    if (want !== 'build') { toast('Imported. Build (' + game + ') at the top puts the mod in the game.', 'good'); return; }
+    const more = async () => {                                    // (RDR Online, when the mod brought it and it was ticked)
+      if (!online || !window.rdrOnlineInstall) return;
+      toast('Installing RDR Online…');
+      await window.rdrOnlineInstall();
+    };
+    if (want !== 'build') { toast('Imported. Build (' + game + ') at the top puts the mod in the game.', 'good'); await more(); return; }
     toast('Building the mod into the ' + game + ' game: a big one takes a few minutes…');
-    if (await window.rdrBuild()) toast('The mod is in the ' + game + ' game: Play starts it.', 'good');
+    if (await window.rdrBuild()) { toast('The mod is in the ' + game + ' game: Play starts it.', 'good'); await more(); }
   };
   setTimeout(go, 800);
 }

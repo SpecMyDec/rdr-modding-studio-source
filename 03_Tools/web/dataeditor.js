@@ -2361,8 +2361,34 @@ async function deleteMod() {
 
 async function exportMod() {
   const n = ($('#deModBox')._current || 'My RDR Mod') + '.rdrmod';
+  // (Online > Add Online to build: its packs come from the Xbox build, so a build of what the project has now comes first)
+  try {
+    const on = window.rdrOnlineState ? await window.rdrOnlineState() : null;
+    if (on && on.on && (on.problem || !on.folder)) { toast('Online: ' + (on.problem || 'pick your RDR Online folder') + ' (Online tab)', 'bad'); return; }
+    if (on && on.on && !on.fresh && !(await onlineStale())) return;
+  } catch (e) { toast(e.message, 'bad'); return; }
   if (A && A.saveFile) { if (await A.saveFile('/api/de_x_export_mod', n)) toast('Exported ' + n, 'good'); }
   else location.href = '/api/de_x_export_mod';
+}
+
+// The mod changed since the last Xbox build: the Online packs would have the older one. -> true: export all the same
+function onlineStale() {
+  return new Promise((done) => {
+    dialog('The Online part is older than your mod', (b) => {
+      b.append(el('p', null, 'You changed something since your last Build (Xbox). The RDR Online map packs are made by that build, so they would '
+        + 'not have your latest changes.'));
+    }, [{ label: 'Cancel', run: () => done(false) }, { label: 'Export anyway', run: () => done(true) },
+      { label: 'Build now', cls: 'primary', run: () => { done(false); if (window.rdrDEStartJob) window.rdrDEStartJob('de_x_xbox_build', {}, 'Build into the Xbox game')
+        .then((ok) => { if (ok) toast('Built. Export Mod again to get it with Online.', 'good'); }); } }]);
+  });
+}
+
+// Does a .rdrmod bring RDR Online? (the names are in the list at the end of the file)
+async function bringsOnline(file) {
+  try {
+    const tail = new Uint8Array(await file.slice(Math.max(0, file.size - (4 << 20))).arrayBuffer());
+    return new TextDecoder('latin1').decode(tail).toLowerCase().includes('settings/online/rdr.exe');
+  } catch { return false; }
 }
 
 // A whole Mod (.rdrmod), from here and from Import mod at the top: the files in the project kept first as a Saved Mod, the
@@ -2375,7 +2401,8 @@ async function importMod(file) {
   try { have = ((await get('de_overview')).files || []).length; } catch { have = -1; }
   const game = window.rdrPlatform && window.rdrPlatform() === 'xbox' ? 'Xbox' : 'PS2';
   const d = new Date(), p2 = (x) => String(x).padStart(2, '0');
-  let keep, name, build;
+  const withOnline = await bringsOnline(file);
+  let keep, name, build, online;
   dialog('Import ' + file.name.replace(/\.(rdrmod|zip)$/i, ''), (b) => {
     const tick = (text, on) => {
       const l = el('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;margin:4px 0;cursor:pointer';
@@ -2392,9 +2419,14 @@ async function importMod(file) {
       b.append(name);
     }
     build = tick('Build it into the ' + game + ' game straight away (a big mod takes a few minutes)', true);
+    if (withOnline) {
+      online = tick('Install RDR Online with it, in its own folder beside your RDR.exe', game === 'Xbox');
+      b.append(el('p', 'muted', 'This mod brings RDR Online, a program made by whoever sent you the mod. Only install it if you trust them.'
+        + (game === 'Xbox' ? '' : ' It is for the Xbox PC recomp: pick Xbox at the bottom right first, or install it later in the Online tab.')));
+    }
   }, [{ label: 'Cancel' }, { label: 'Import', cls: 'primary de-import-ok', run: async (_b, btn) => {
     btn.disabled = true;
-    const then = build.checked;
+    const then = build.checked, on = !!(online && online.checked);
     try {
       if (keep && keep.checked) {
         if (!name.value.trim()) { toast('Give the save of your current files a name', 'bad'); btn.disabled = false; return true; }
@@ -2403,8 +2435,8 @@ async function importMod(file) {
       }
       status('Importing ' + file.name + '…');
       btn.textContent = 'Importing…';
-      const r = await post('de_x_mod_import', { name: file.name, data: await readAsB64(file) });
-      try { localStorage.setItem('rdr.importNote', r.note); } catch { /* not said */ }
+      const r = await post('de_x_mod_import', { name: file.name, data: await readAsB64(file), online: withOnline });
+      try { localStorage.setItem('rdr.importNote', r.note); localStorage.setItem('rdr.importOnline', on ? '1' : ''); } catch { /* not said */ }
     } catch (e) { toast(e.message, 'bad'); status(''); btn.textContent = 'Import'; btn.disabled = false; return true; }
     status('');
     afterImport(then);
@@ -2418,6 +2450,7 @@ function afterImport(build) {
   location.reload();
 }
 window.rdrImportWholeMod = importMod;
+window.rdrExportMod = exportMod;      // (the Online tab)
 
 // ------------------------------------------------------------------ the manual page
 

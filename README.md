@@ -7,8 +7,8 @@ Windows and Linux (Python + pywebview).
 
 **Download:** the ready-made app is on this repository's [Releases](../../releases) page:
 
-- **Windows:** `RDR-Modding-Studio-2.6.0-full.zip` -- unzip anywhere and run `RDR Modding Studio.exe`.
-- **Linux** (x86-64): `RDR-Modding-Studio-2.6.0-x86_64.AppImage` -- mark it executable
+- **Windows:** `RDR-Modding-Studio-2.6.1-full.zip` -- unzip anywhere and run `RDR Modding Studio.exe`.
+- **Linux** (x86-64): `RDR-Modding-Studio-2.6.1-x86_64.AppImage` -- mark it executable
   (`chmod +x RDR-Modding-Studio-*.AppImage`, or the file's properties) and run it. If its window stays away because of a
   graphics driver, start it with `RDR_SOFTWARE=1`. The PS2 side plays in PCSX2. The Xbox side edits and builds the same;
   the recomp itself (`RDR.exe`) is a Windows program and needs Wine or Steam's Proton to play.

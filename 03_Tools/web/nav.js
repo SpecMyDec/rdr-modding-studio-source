@@ -74,7 +74,7 @@ const WHERE = {
   csv: 'TEXT', hudtext: 'TEXT', pck: 'TEXT', rig: 'BALANCE',
   anim: 'ANIMATION', audio: 'MEDIA', movies: 'MEDIA', menus: 'TEXT',
   text: 'DISC', hidden: 'DISC', archives: 'DISC', dataeditor: 'DISC',
-  versions: 'PROJECT', mods: 'PROJECT', codemods: 'PROJECT', hookmods: 'HOOKS',
+  versions: 'PROJECT', mods: 'PROJECT', codemods: 'PROJECT', hookmods: 'HOOKS', online: 'ONLINE',
   assets: 'LEVEL', saves: 'SAVE',
 };
 
@@ -565,6 +565,7 @@ function extendPalette() {
     ['DATA EDITOR ▸ Data Editor ▸ Manual .dat/.zip extracting/building', 'Extract or build an archive by hand', 'dataeditor'],
     ['MY MOD ▸ Versions', 'Saved copies: save, restore, compare', 'versions'],
     /* @feature:codemods_tab */ ['MY MOD ▸ Code Mods', 'Noclip, freeze, camera lock, slow-mo, cheats menu', 'codemods'], /* @end:codemods_tab */
+    ['ONLINE', 'RDR Online in the .rdrmod you share, and the one a mod brought', 'online'],
     ['SCRIPT HOOKS', 'Trainer, unlock added maps and characters: on / off per game; trainer controls', 'hookmods'],
     ['MY MOD ▸ Changes', 'Changed files and edit history', 'mods'],
     ['SAVE ▸ Save Editor', 'Money and progress on a PS2 memory card', 'saves'],

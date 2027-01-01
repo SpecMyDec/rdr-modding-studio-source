@@ -325,11 +325,11 @@ def default_survival():
 
 # the settings of 2026-12-21 (lives, health back, the game-over screen, perk machines): an older mode gets these
 MORE_DEFAULTS = dict(lives=0, regen_delay=5.0, regen_rate=0.0, end_music="", end_secs=18.0, perks=[],
-                     intro_music="", loop_music="", round_music="", music_off=False)
+                     intro_music="", loop_music="", round_music="", music_off=False, win_music="")
 # the mode's music slots (2026-12-23): its stream list rows' music ID -- the game-over one as the levels' own music (124, the
 # one faded out as the game ends); the intro and level loop 126 (the level's own 124 is faded while they play), a round
 # change 127 (over the loop)
-MUSIC_SLOTS = (("end_music", 124), ("intro_music", 126), ("loop_music", 126), ("round_music", 127))
+MUSIC_SLOTS = (("end_music", 124), ("win_music", 124), ("intro_music", 126), ("loop_music", 126), ("round_music", 127))
 
 
 # downed and revived (2026-12-26, the user: "a whole bleed out system of going into a crawl animation, being able to shoot
@@ -725,7 +725,7 @@ def check_paths(d):
                 where[0] = "m%d.%s" % (i, mk)
                 if sv.get(mk) and not re.match(r"^[\w\-]{1,60}$", str(sv[mk])):
                     probs.append("%s: pick the %s again (a stream of the game's)." % (
-                        name, {"end_music": "game-over music", "intro_music": "intro song", "loop_music": "level music",
+                        name, {"end_music": "game-over music", "win_music": "game-over music after an escape", "intro_music": "intro song", "loop_music": "level music",
                                "round_music": "round change music"}[mk]))
             perks = sv.get("perks") or []
             where[0] = "m%d.perks" % i
@@ -1361,6 +1361,10 @@ def spawn_clips(d, zmaps, read):
 # climbing in at a window whose boards are down (2026-12-30, the user: "I've been meaning to have an animation added of the
 # zombie actually climbing in"): the game plays one of them once and carries the zombie along with it (survival_rise.inl
 # RiseWindow); without them the duck walk's clip as before
+# over a fence at a vault (2027-01-01, the user: "zombies coming into brimstone on the south side from out of bounds, get stuck jumping
+# over and over. Make it so they climb over the fences with an animation instead"): the game takes the one made for about that height,
+# r a runner's, w a walker's (survival_rise.inl RiseFence); without them the hop as before
+FENCE_CLIPS = ("zmb_fen_r48", "zmb_fen_r72", "zmb_fen_r96", "zmb_fen_w72", "zmb_fen_w96")
 WINDOW_CLIPS = {"walk": ("zmb_win_w1", "zmb_win_w2"), "run": ("zmb_win_r1", "zmb_win_s1")}
 
 
@@ -3262,6 +3266,13 @@ def recomp_files(d, read=None, zmaps=None):
             # it can also be per level"; -1: the mode's)
             end = codes.get(str(own.get("end_music") or "").lower(), -1) if own.get("end_music") else -1
             L.append("musicmap %s %d %d %d %d %d %d" % ((mp.lower(),) + tuple(music_codes(own, codes, read)) + (end,)))
+            # (the game over screen after an escape: this map's own, 2027-01-01)
+            if own.get("win_music") and codes.get(str(own["win_music"]).lower(), -1) >= 0:
+                L.append("winmusicmap %s %d" % (mp.lower(), codes[str(own["win_music"]).lower()]))
+        # (2027-01-01, the user: "Add another Music option for Game Over (escaped)": the buyable ending paid and won; not
+        # set: the game over track plays there too)
+        if sv.get("win_music") and codes.get(str(sv["win_music"]).lower(), -1) >= 0:
+            L.append("winmusic %d" % codes[str(sv["win_music"]).lower()])
         # ambience (2026-12-24): the mode's own sound, and each zone of its maps (its sound while a player is inside)
         if sv.get("ambience") and codes.get(str(sv["ambience"]).lower(), -1) >= 0:
             L.append("ambience %d" % codes[str(sv["ambience"]).lower()])
@@ -3567,6 +3578,9 @@ def recomp_files(d, read=None, zmaps=None):
         if sv.get("zombies"):   # which kinds are zombies -- whatever the maps have (2026-12-24: a mode on the mansion alone,
             # no windows yet, wrote none: no zombie's hit was known -- no double hits, the player stunned, no crawlers)
             L.append("ztiers %s" % ",".join(e["id"] for e in sv["enemies"] if AI[e["ai"]].get("melee")))
+            fen = [n for n in FENCE_CLIPS if n in window_clips()]
+            if fen:
+                L.append("zfence %s" % " ".join(fen))
         if zwins or zdoors:   # the Zombies map: the keeper, the crawl command, each window (this level's only), each board
             p = _prefix(m)
             L.append("zkeeper %08x %08x" % (u32(name_hash("G%s_zk" % p)), u32(name_hash(ZCRAWL))))
@@ -7190,7 +7204,7 @@ def write_xbox(de, folder, read=None):
     for name in os.listdir(folder):   # (the rules just written ask for them)
         if re.fullmatch(r"survival_mode\d+\.txt", name):
             with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
-                with_windows.update(x for line in f if line.startswith("zwinclips ") for x in line.split()[2:])
+                with_windows.update(x for line in f if line.startswith(("zwinclips ", "zfence ")) for x in line.split()[1:])
     files.update({SPAWN_CLIP_FILE % n: b for n, b in window_clips().items() if n in with_windows})
     if any(m.get("base") == "survival" and power_rules(m["survival"])["on"] for m in d.get("modes") or []):
         for k, p in csnd.items():

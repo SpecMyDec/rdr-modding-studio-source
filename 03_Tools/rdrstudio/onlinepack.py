@@ -16,6 +16,8 @@ SKIP = {'mpmode.swui', 'postermultiview.swui'}      # the select screens: RDR On
 # files a map brings itself (its gun list has the Pack-a-Punch's own guns, 87 to SWAT.DAT's 55): a loose copy of SWAT.DAT's
 # would hide the map's, and an upgraded gun then has no place in the player's storage: the game crashed (2026-12-28)
 MAP_OWN = ('swat.guns', 'data.plyr')
+# written by hand in a pack, not part of any build: its maps' rows in the Showdown map list (2027-01-01: a build dropped it)
+KEEP = ('showdown_maps.txt',)
 OLD = 'packs_old'                                   # beside packs/, which the game reads whole
 
 
@@ -156,6 +158,11 @@ def refresh(exe, assets, dest, per, all_maps, log=print):
             others = {m.lower() for m in all_maps} - set(maps)
             own = map_own([os.path.join(new, 'files', g, f) for g, f in arcs])
             files = loose_files(dest, per, no, maps, others, own)
+            for n in KEEP:
+                p = os.path.join(folder, 'mods', n)
+                if n not in files and os.path.isfile(p):
+                    with open(p, 'rb') as f:
+                        files[n] = f.read()
             for n, b in files.items():
                 with open(os.path.join(new, 'mods', n), 'wb') as f:
                     f.write(b)

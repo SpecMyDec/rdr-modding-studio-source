@@ -65,6 +65,7 @@ DEFAULTS = {
     "gridOn": False,
     "xray": False,
     "helpersFirst": False,
+    "hideZombies": False,        # Settings > Hide Zombies options: the Zombies parts of the pages not shown
     "worldMode": "off",
     "renderMode": "textured",
     "trackLayout": False,

@@ -685,6 +685,8 @@
      Scoped to the modal: nothing else uses these names, and the values are
      the same ink and type the rest of the product already reads in. */
   #appSetup .dim{color:var(--dim-ink)}
+  /* Settings > Hide Zombies options (2027-01-01) */
+  body.nozm .zm-only{display:none !important}
   #appSetup .mono{font:var(--t-mono)}
 
   /* A dockable 3D preview. Same box wherever a panel wants to show the
@@ -1219,6 +1221,11 @@ try {
               title="Noclip, Freeze World, Camera Lock, Slow-Mo and the Cheats menu unlock, built into the game">Code Mods</button>
       <!-- @end:codemods_tab -->
     </span>
+    <span class="ws" data-ws="ONLINE">
+      <span class="wslabel">Online</span>
+      <button data-tab="online" data-ws="ONLINE"
+              title="RDR Online (the Xbox recomp's multiplayer) with your mod: put it in the .rdrmod you share, or install the one a mod brought">Online</button>
+    </span>
     <span class="ws" data-ws="HOOKS">
       <span class="wslabel">Script Hooks</span>
       <button data-tab="hookmods" data-ws="HOOKS"
@@ -1303,8 +1310,8 @@ try {
         <h2>Click selects</h2>
         <div class="pad" id="selFilter" style="padding-top:4px;font-size:12px;display:flex;flex-wrap:wrap;gap:2px 10px"></div>
         <!-- 2026-12-24, the user: "Make a Zombies tab for all zombie related objects in the 3D Editor" -->
-        <h2 id="zmHead" style="display:none">Zombies</h2>
-        <div class="pad" id="zmTab" style="display:none;padding-top:5px"></div>
+        <h2 id="zmHead" class="zm-only" style="display:none">Zombies</h2>
+        <div class="pad zm-only" id="zmTab" style="display:none;padding-top:5px"></div>
         <h2>Add to level</h2>
         <div class="pad" id="addPanel" style="padding-top:5px"></div>
         <h2>Collision editor</h2>
@@ -2210,7 +2217,7 @@ try {
           <div class="pad" style="display:flex;flex-direction:column;gap:6px">
             <div style="display:flex;gap:6px">
               <button id="gmAddSurv" style="flex:1" title="Add a Survival mode: rounds of enemies, a store in the breaks, perk machines">+ Survival</button>
-              <button id="gmAddZomb" style="flex:1" title="Add a Zombies mode: Survival with zombies, ready made">+ Zombies</button>
+              <button id="gmAddZomb" class="zm-only" style="flex:1" title="Add a Zombies mode: Survival with zombies, ready made">+ Zombies</button>
             </div>
             <button id="gmAdd" title="A new mode in the Game Modes list, on the rules of one of the four">Add a mode…</button>
             <button id="gmReset" class="ghost" title="Back to the game's own three modes (Survival and Zombies only when you add them)">Reset to defaults…</button>
@@ -2999,6 +3006,13 @@ try {
       </div>
     </section>
 
+    <section class="tab" id="tab-online">
+      <div style="flex:1;display:flex;flex-direction:column;min-width:0">
+        <div class="bar"><b>Online</b><span class="muted" style="margin-left:10px">RDR Online with your mod, in one file to share</span></div>
+        <div class="scroll" id="onBody" style="flex:1;padding:12px 18px;max-width:900px"></div>
+      </div>
+    </section>
+
     <section class="tab" id="tab-hookmods">
       <div style="flex:1;display:flex;flex-direction:column;min-width:0">
         <div class="bar"><b>Script Hooks</b><span class="muted" style="margin-left:10px">trainer &middot; unlock added maps and characters, per game, and the trainer&rsquo;s controls</span></div>
@@ -3272,8 +3286,8 @@ try {
                 <option value="xrsc">Level files for the Xbox (.xrsc, .xznes ...)</option>
               </select></label>
             <div id="lvlExportBlend" style="font-size:12px;margin-bottom:8px">
-              <div class="muted">What the 3D editor has loaded, as it stands now: buildings, collision, characters, spawns, paths, volumes
-                and every Zombies piece, each kind in its own collection. Layers switched off here come hidden (their eye in Blender).</div>
+              <div class="muted">What the 3D editor has loaded, as it stands now: buildings, collision, characters, spawns, paths, volumes<span class="zm-only">
+                and every Zombies piece</span>, each kind in its own collection. Layers switched off here come hidden (their eye in Blender).</div>
               <label style="display:flex;align-items:center;gap:6px;margin-top:8px"
                      title="A project saved by a newer Blender may not open in an older one."> Made with
                 <select id="lvlExportBlender" style="flex:1"></select></label>
@@ -3358,6 +3372,11 @@ try {
       <button id="asCheckUpdate" title="Look on GitHub for a newer RDR Modding Studio, and update this one to it">Check for updates</button>
       <span id="asUpdateNote" class="dim" style="font-size:12px"></span>
     </div>
+    <label style="display:flex;gap:7px;align-items:center;cursor:pointer;font-size:13px;margin:12px 0 2px"
+           title="Ticked: the Studio shows no Zombies modes, map pieces or weapon settings. Nothing is taken out of your mod.">
+      <input type="checkbox" id="asHideZombies"> Hide Zombies options</label>
+    <p class="dim" style="margin:0 0 14px;font-size:11px">Takes the Zombies parts out of Gamemodes, the 3D editor and the Weapons tab.
+      It only hides them: Zombies modes and maps you have stay in your mod, and Build still puts them in the game.</p>
     <p class="dim" style="margin:0 0 16px;font-size:12px">
       The discs this Studio uses. Changing one restarts the app.</p>
 
@@ -3479,6 +3498,7 @@ try {
 <script type="module" src="./cutscenes.js"></script>
 <script type="module" src="./xboxmode.js"></script>
 <script type="module" src="./hookmods.js"></script>
+<script type="module" src="./online.js"></script>
 <script type="module" src="./showdown.js"></script>
 <script type="module" src="./abilities.js"></script>
 <script type="module" src="./sndmore.js"></script>

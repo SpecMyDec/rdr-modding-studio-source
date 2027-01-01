@@ -163,6 +163,14 @@ function small(label, fn, title) {
 }
 
 // ---------------------------------------------------------------- the list
+// Settings > Hide Zombies options (2027-01-01): a Zombies mode stays in the list's data, it is only not shown
+const noZ = () => !!(window.rdrHideZombies && window.rdrHideZombies());
+const hiddenMode = (i) => noZ() && !!data.modes[i]?.survival?.zombies && data.modes[i].base === 'survival';
+function zombiesHidden() {
+  if (!data) return;
+  if (hiddenMode(at)) at = 0;
+  drawList(); drawMode();
+}
 function drawList() {
   const box = $('#gmList');
   box.innerHTML = '';
@@ -177,7 +185,9 @@ function drawList() {
     b.style.opacity = has ? '0.45' : '';
     b.title = has ? `There is a ${what} mode already (Add a mode… makes another)` : b.dataset.tip;
   }
+  const away = data.modes.filter((m, i) => i !== at && hiddenMode(i)).length;
   data.modes.forEach((m, i) => {
+    if (i !== at && hiddenMode(i)) return;   // (the one shown because something in it has to change stays in the list)
     const r = el('div', 'row' + (i === at ? ' sel' : ''));
     r.style.cssText = 'padding:6px 10px;cursor:pointer;height:auto;display:block';
     const bad = problems.some((p) => p.field && (p.field === 'm' + i || p.field.startsWith('m' + i + '.')) && !p.warn);
@@ -189,6 +199,11 @@ function drawList() {
     r.onclick = () => { at = i; drawList(); drawMode(); };
     box.append(r);
   });
+  if (away) {
+    const n = el('div', 'muted', `${away} Zombies mode${away > 1 ? 's' : ''} hidden (Settings > Hide Zombies options). Still in your mod.`);
+    n.style.cssText = 'font-size:11px;padding:6px 10px';
+    box.append(n);
+  }
 }
 
 // ---------------------------------------------------------------- one mode
@@ -293,7 +308,7 @@ function drawSurvival(body, m) {
   bozOff(sv, tag(endlessNum(sv, 'endless_limit'), 'endless_limit'), 'Black Ops sets how many come'),
   el('span', 'muted', 'enemies in a round (0: no limit)'));
   // Black Ops' own rounds (2026-12-28, the user: "Add a 'BOZ' Checkbox option for the way rounds work, use this calculator")
-  const lz = tag(el('div'), 'boz');
+  const lz = tag(el('div', sv.zombies || sv.boz ? '' : 'zm-only'), 'boz');   // (hidden with the Zombies options unless it is on)
   lz.style.cssText = 'font-size:13px;margin-top:10px';
   const bz = check(!!sv.boz, 'BOZ: rounds as in Black Ops zombies', (v) => { sv.boz = v; mark(); drawMode(); });
   bz.title = 'How many zombies, their health and how fast they come follow Black Ops, by the round and the number of players (zombacus.com\'s calculator, "Normal"). '
@@ -345,6 +360,7 @@ function drawSurvival(body, m) {
   const boState = (on) => { hs.disabled = hc.disabled = on; hk.disabled = on; bop.disabled = bc40.disabled = !on; bpl.style.opacity = bcl.style.opacity = on ? 1 : 0.5; };
   boState(!!sv.bo_health || !!sv.boz);
   for (const x of [hs, hk, hc]) bozOff(sv, x, 'Black Ops sets their health');
+  if (!sv.zombies && !sv.bo_health && !sv.boz) for (const x of [bo, bop, bpl, bcl, bc40]) x.classList.add('zm-only');
   if (sv.boz) { bo.style.display = 'none'; bpl.textContent = '% of the Black Ops health (BOZ)'; }
   l4.append(el('span', 'muted', 'Enemies\' health: each round'), hs, hk, el('span', 'muted', 'more, up to round'), hc,
     ...(zDef ? [] : [el('span', 'muted', '(0: no end)')]), bo, bop, bpl, bcl, bc40);
@@ -1865,7 +1881,8 @@ function drawMusic(body, sv) {
   const s = section('Music', 'The music while you play. Level music: the map\'s own (empty), none at all, or a stream played '
     + 'over and over in its place. Game start: once as the game starts (a Level music you picked comes in after it ends; '
     + 'the first round\'s Round change track is left out). Round change: once as each round begins, over the level music. '
-    + 'Game over: on the game over screen. Any stream of the game (Find… searches them all).');
+    + 'Game over: on the game over screen. Game over (escaped): there instead when the players paid for the buyable ending and got '
+    + 'away (Xbox version). Any stream of the game (Find… searches them all).');
   // each map its own (2026-12-24, the user: "Music option should be a per level option"): All maps = the mode's; a map
   // picked can have music of its own (sv.music_maps[map]), else the mode's plays there
   sv.music_maps = sv.music_maps || {};
@@ -1888,7 +1905,7 @@ function drawMusic(body, sv) {
     const own = !!sv.music_maps[forMap];
     const ownBox = check(own, 'This map has music of its own (unticked: the mode\'s, All maps)', (v) => {
       if (v) sv.music_maps[forMap] = { loop_music: sv.loop_music || '', intro_music: sv.intro_music || '',
-        round_music: sv.round_music || '', end_music: sv.end_music || '', music_off: !!sv.music_off };
+        round_music: sv.round_music || '', end_music: sv.end_music || '', win_music: sv.win_music || '', music_off: !!sv.music_off };
       else delete sv.music_maps[forMap];
       mark(); drawMode();
     });
@@ -1901,6 +1918,8 @@ function drawMusic(body, sv) {
     ['Game start', musicPick(tgt, 'intro_music', 'Game start (once)')],
     ['Round change', musicPick(tgt, 'round_music', 'Round change music')],
     ['Game over', musicPick(tgt, 'end_music', 'Game over music', forMap ? 'the mode\'s' : 'none')],
+    // (2027-01-01, the user: "Add another Music option for Game Over (escaped)")
+    ['Game over (escaped)', musicPick(tgt, 'win_music', 'Game over (escaped) music', forMap ? 'the mode\'s' : 'same as Game over')],
   ];
   // ambience (2026-12-24): the mode's own sound, looped, under the music -- the maps' Ambience zones (3D editor > Add to
   // level) play theirs while a player is inside
@@ -1919,6 +1938,7 @@ function drawMusic(body, sv) {
     const line = el('div');
     line.style.cssText = 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px;margin:3px 0';
     const lab = el('span', 'muted', label); lab.style.minWidth = '110px';
+    if (label === 'Game over (escaped)' && !sv.zombies && !tgt.win_music) line.classList.add('zm-only');
     line.append(lab, pick);
     s.append(line);
   }
@@ -2150,7 +2170,7 @@ function drawEnemies(body, sv) {
       n.style.cssText = 'font-size:11px;margin-top:6px';
       panel.append(t, n);
     } else if (!sv.zombies) {
-      const n = el('div', 'muted', 'Crawler, Dismember and Stun are for a Zombies mode.');
+      const n = el('div', 'muted zm-only', 'Crawler, Dismember and Stun are for a Zombies mode.');
       n.style.cssText = 'font-size:11px;margin-top:6px';
       panel.append(t, n);
     } else panel.append(t);
@@ -2177,6 +2197,7 @@ function drawEnemies(body, sv) {
       data = null; await openModes();
     } catch (err) { toast(err.message, 'bad'); }
   }, 'Your WAVs as the zombies\' battle cries, hurts, deaths, taunts and groans: a sound bank of their own on both consoles'));
+  if (!sv.zombies) bar.lastChild.classList.add('zm-only');
   s.append(wrap, bar);
   body.append(s);
 }
@@ -2758,6 +2779,7 @@ async function openModes() {
     cardSounds = d.card_sounds || {};
   } catch (e) { $('#gmBody').textContent = 'The game modes could not be read: ' + e.message; return; }
   at = Math.min(at, data.modes.length - 1);
+  if (hiddenMode(at)) at = 0;
   drawList(); drawMode();
 }
 
@@ -2798,12 +2820,12 @@ function addMode() {
   body.innerHTML = '';
   $('#gmTitle').textContent = 'A new mode';
   const s = section('A new mode', 'It goes at the end of the Game Modes list. Its rules are those of the mode it is based on: '
-    + 'a Survival-based one starts as a copy of the first Survival mode\'s rounds, enemies and store. Zombie Horde is Survival with zombies, ready made.');
+    + 'a Survival-based one starts as a copy of the first Survival mode\'s rounds, enemies and store.' + (noZ() ? '' : ' Zombie Horde is Survival with zombies, ready made.'));
   const line = el('div');
   line.style.cssText = 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px';
   const name = txt('My mode', () => {}, 180);
   let base = 'survival';
-  const b = pick([...cat.bases, ['zombie', 'Zombie Horde (ready made)']], base, (v) => {
+  const b = pick([...cat.bases, ...(noZ() ? [] : [['zombie', 'Zombie Horde (ready made)']])], base, (v) => {
     base = v;
     if (v === 'zombie' && name.value === 'My mode') name.value = 'Zombie Horde';
   });
@@ -2904,4 +2926,4 @@ function perkRemoved(mode, i) {
   if (list && list[i]) { list.splice(i, 1); try { drawMode(); } catch { /* the page not drawn yet */ } }
 }
 
-window.rdrShowdown = { openModes, openChars, perkSpotChanged, perkRemoved };
+window.rdrShowdown = { zombiesHidden, openModes, openChars, perkSpotChanged, perkRemoved };

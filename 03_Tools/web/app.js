@@ -161,6 +161,22 @@ const LOCAL_NO_SAVE = /^(move|geom_moves|object_groups|settings|note|geom_shape|
 let prefsReady = false;      // true once the first GET has been applied
 let prefsQueue = null;       // changed, not yet accepted by the server
 let prefsTimer = null;
+// Settings > Hide Zombies options (2027-01-01, the user: "add a tick box to hide zombies options"): a matter of looks only.
+// What belongs to Zombies alone carries the class zm-only; the modes and the map's pieces stay in the project and the Build
+let hideZombies = false;
+try { hideZombies = localStorage.getItem('rdr.hidezombies') === '1'; } catch { /* no storage */ }
+window.rdrHideZombies = () => hideZombies;
+document.body.classList.toggle('nozm', hideZombies);
+function setHideZombies(v, keep = true) {
+  hideZombies = !!v;
+  try { localStorage.setItem('rdr.hidezombies', hideZombies ? '1' : '0'); } catch { /* no storage */ }
+  document.body.classList.toggle('nozm', hideZombies);
+  const box = $('#asHideZombies');
+  if (box) box.checked = hideZombies;
+  if (keep) remember('hideZombies', hideZombies);
+  try { if (level) { zmDraw(); renderAddPanel(); } } catch (e) { console.error('[hide zombies]', e); }
+  try { window.rdrShowdown?.zombiesHidden(); } catch (e) { console.error('[hide zombies]', e); }
+}
 
 // Called by each setter beside the localStorage write it already did. Silent
 // until boot has finished applying, so replaying the saved state does not
@@ -238,6 +254,7 @@ function applyPrefs(s) {
 
   // Keep the localStorage mirror agreeing with the file, so a later launch
   // that cannot reach the Studio still comes up the way it was left.
+  setHideZombies(bool('hideZombies', hideZombies), false);
   mirror('rdr.xray', xray ? '1' : '0');
   mirror('rdr.grid', gridOn ? '1' : '0');
   mirror('rdr.pickhelpers', helpersFirst ? '1' : '0');
@@ -3345,6 +3362,7 @@ function drawSelFilter() {
     const head = document.createElement('div');
     head.style.cssText = 'flex:1 1 100%;display:flex;gap:6px;align-items:center;margin-top:3px';
     const b = document.createElement('b'); b.textContent = title; head.append(b);
+    if (title === 'Zombies') head.className = 'zm-only';
     for (const [t, v] of [['All', true], ['None', false]]) {
       const bt = document.createElement('button');
       bt.textContent = t; bt.style.cssText = 'font-size:10px;padding:0 6px'; bt.title = `${v ? 'Tick' : 'Untick'} every kind here`;
@@ -3354,6 +3372,7 @@ function drawSelFilter() {
     box.append(head);
     for (const [k, label] of kinds) {
       const l = document.createElement('label');
+      if (title === 'Zombies') l.className = 'zm-only';
       l.style.cssText = 'display:inline-flex;gap:4px;align-items:center;cursor:pointer';
       const c = document.createElement('input');
       c.type = 'checkbox'; c.checked = selOn[k] !== false; c.dataset.sel = k;
@@ -6320,7 +6339,7 @@ function renderObjectList() {
 // open-ground spawns, as drawn in the view. Click selects one as a click on it in the view does (its handle on it);
 // double click looks at it; the eye hides it (and keeps clicks off it); Delete takes the selected one away.
 function zmObjectRows(box, filter) {
-  if (!zmShowdown() || !zmData) return;
+  if (hideZombies || !zmShowdown() || !zmData) return;
   const order = ['window', 'spawn', 'door', 'wall', 'box', 'shieldtable', 'shieldpart', 'trap', 'ending', 'boss', 'perk', 'amb', 'climb', 'ladder', 'open'];
   // (a climb: one row, its bottom end selected by it -- its top is clicked in the view or picked in the Zombies section)
   const items = zmGroup.children.filter((c) => c.userData.zm && !(c.userData.zm.kind === 'climb' && c.userData.zm.end))
@@ -6572,7 +6591,11 @@ function showInspectorChunk(chunk) {
   const fly = el('button', '', 'Fly to it');
   fly.style.fontSize = '11px';
   fly.onclick = () => focusChunk(chunk);
-  bar.append(fly);
+  const del = el('button', '', 'Delete');
+  del.style.fontSize = '11px';
+  del.title = 'No object of the level uses this model. Delete takes it out of the level (Ctrl+Z undoes it).';
+  del.onclick = () => deleteSurface(chunk);
+  bar.append(fly, del);
   box.append(bar);
 
   shapeControlsForChunk(box, chunk);
@@ -8490,6 +8513,8 @@ function zmDrawInner() {
       zmGroup.children[zmGroup.children.length - 1].computeLineDistances();
     }
   });
+  zmGroup.visible = !hideZombies;
+  if (hideZombies && zmSel) { zmSel = null; zmBaked = []; gizmo.detach(); }
   for (const c of zmGroup.children) {
     if (c.userData.zm && zmHidden.has(zmKey(c.userData.zm))) c.visible = false;
     if (c.userData.zmLine !== undefined && zmHidden.has(c.userData.zmLine)) c.visible = false;   // (a climb's jump)
@@ -8699,7 +8724,7 @@ function zmToolButtons() {
     + 'after moving the shells into place. The shells stay; one Ctrl+Z undoes it.';
   syncB.style.cssText = 'font-size:11px';
   syncB.onclick = () => syncModelsToCollision();
-  const doorB = el('button', 'ghost', 'Make it a zombie door…');
+  const doorB = el('button', 'ghost zm-only', 'Make it a zombie door…');
   doorB.title = 'The selected model becomes a door the player buys open in the Zombies modes ($1000; set its price below): '
     + 'its own model, at its place and size, swinging open when bought -- the model itself is taken out of the level.';
   doorB.style.cssText = 'font-size:11px';
@@ -9627,6 +9652,7 @@ async function zmPerkPlace(sub, p, at) {
 }
 // Gamemodes' "Show in 3D Editor" (2026-12-23): the map in the editor, looking at a perk machine or a mystery box
 window.rdrShowZombies = async (archive, focus) => {
+  if (hideZombies) { toast('The Zombies options are hidden. Untick "Hide Zombies options" in Settings to see them in the 3D editor.', 'warn'); return; }
   showTab('editor');
   if (!level || String(level.archive).toUpperCase() !== String(archive).toUpperCase()) {
     await loadLevelByRef(archive, null, null);
@@ -9731,7 +9757,7 @@ function renderAddPanelNow() {
   // (2026-12-27, the user: the zombie objects "only ... in the zombies tab": while one of those is being placed, s.add is
   // its kind and this list keeps its own pick, s.addHere)
   const zk = /^z/.test(s.add.kind);
-  if (zk && !zmShowdown()) { if (s.tool === 'addnode') { s.tool = null; renderer.domElement.style.cursor = ''; } s.add = s.addHere || { kind: 'box', sub: '' }; }
+  if (zk && (hideZombies || !zmShowdown())) { if (s.tool === 'addnode') { s.tool = null; renderer.domElement.style.cursor = ''; } s.add = s.addHere || { kind: 'box', sub: '' }; }
   const placingZ = zk && zmShowdown() && s.tool === 'addnode';
   if (zk && !placingZ) s.add = s.addHere || { kind: 'box', sub: '' };
   const mine = placingZ ? (s.addHere = s.addHere || { kind: 'box', sub: '' }) : (s.addHere = s.add);
@@ -9947,7 +9973,7 @@ function ccBoxSelectObjects(x0, y0, x1, y1, add) {
   // the Zombies pieces in the box: one is selected at a time (its handle moves it), so the nearest one when the box
   // caught nothing else
   const zms = [];
-  if (zmGroup.visible || !only)
+  if (!hideZombies && (zmGroup.visible || !only))
     for (const g of zmGroup.children) {
       const z = g.userData.zm;
       if (!z || (only && g.visible === false)) continue;
@@ -12396,6 +12422,23 @@ async function duplicateSelected() {
   refreshHistory();
   const first = level.nodes.find((x) => x.name === made[0]);
   if (first) { select(first.uid); focusOn(first.uid); }
+}
+
+// A drawn model no object places (the night sky left behind by its deleted zone, 2027-01-01): Delete did nothing on it
+async function deleteSurface(chunk) {
+  const rec = renderInfo?.meshes?.find((m) => m.chunk === chunk);
+  const what = rec?.texture_name || rec?.name || `model ${chunk}`;
+  if (localCount() && !(await savePending('before deleting'))) return;
+  if (!confirm(`Delete ${what}?\n\nNo object of this level uses this model.`)) return;
+  try {
+    const res = await post('delete_surface', { archive: level.archive, manifest: level.manifest, area: level.area, chunk });
+    if (!res.applied) return toast(`Could not delete ${what}: ${res.error || 'the file would not take it'}`, 'bad');
+    toast(`Deleted ${what}. Ctrl+Z undoes it.`, 'good');
+  } catch (e) { return toast('Delete failed: ' + e.message, 'bad'); }
+  select(null);
+  chunkSel = null;
+  await reloadLevel(true, true);
+  refreshHistory();
 }
 
 async function deleteSelected() {
@@ -15691,8 +15734,8 @@ async function gunExtrasBox(box, name) {
   ri.style.borderColor = Math.abs(v.rate - 1) > 1e-6 ? 'var(--gold)' : '';
   rateRow.append(rl, ri, el('span', 'muted', 'the firing animation\'s speed with it in hand (2 = twice as fast) — every mode'));
   box.append(rateRow);
-  const check = (k, label, blurb) => {
-    const row = el('div', 'wrow');
+  const check = (k, label, blurb, cls = '') => {
+    const row = el('div', 'wrow' + cls);
     const lab = el('label', null, label);
     lab.title = blurb;
     const cb = el('input');
@@ -15718,7 +15761,7 @@ async function gunExtrasBox(box, name) {
     box.append(row);
   }
   {   // its stun chance by body part (2026-12-24, the user: "a stun percent per body part ... override the flinch percent")
-    const row = el('div', 'wrow');
+    const row = el('div', 'wrow zm-only');
     const lab = el('label', null, 'Stun % head / body / arms / legs');
     lab.title = 'The chance a hit from this weapon staggers a zombie, by where it hits -- over the zombie kind\'s own Flinch %. Empty: the kind\'s. Zombies / Survival, Xbox.';
     row.append(lab);
@@ -15737,9 +15780,9 @@ async function gunExtrasBox(box, name) {
     row.append(el('span', 'muted', 'empty: the zombie\'s own Flinch %'));
     box.append(row);
   }
-  check('dismember', 'Dismemberment', 'its shots can take limbs off (Zombies / Survival modes with Dismemberment on; a leg off makes a crawler)');
+  check('dismember', 'Dismemberment', 'its shots can take limbs off (Zombies / Survival modes with Dismemberment on; a leg off makes a crawler)', ' zm-only');
   {   // its own chance (2026-12-23, the user: "options per weapons ... for Dismemberment chance")
-    const row = el('div', 'wrow');
+    const row = el('div', 'wrow zm-only');
     const lab = el('label', null, 'Dismember chance %');
     const inp = el('input');
     inp.type = 'number'; inp.min = '0'; inp.max = '100'; inp.step = '5';
@@ -15756,7 +15799,7 @@ async function gunExtrasBox(box, name) {
     for (const [k, label, blurb] of [['arm', 'Arm %', 'an arm shot takes the forearm off (empty: the chance above)'],
                                      ['leg', 'Leg %', 'a leg shot takes it off -- the zombie crawls on (empty: the chance above)'],
                                      ['head', 'Head %', 'a headshot kill takes the head off (empty: always)']]) {
-      const r2 = el('div', 'wrow');
+      const r2 = el('div', 'wrow zm-only');
       const i2 = el('input');
       i2.type = 'number'; i2.min = '0'; i2.max = '100'; i2.step = '5';
       i2.placeholder = k === 'head' ? 'always' : 'as above';
@@ -19947,6 +19990,7 @@ function wireProfiles() {
 }
 
 if ($('#btnAppSetup')) $('#btnAppSetup').addEventListener('click', () => { wireProfiles(); renderProfiles(); });
+if ($('#asHideZombies')) { $('#asHideZombies').checked = hideZombies; $('#asHideZombies').onchange = (e) => setHideZombies(e.target.checked); }
 if ($('#btnAppSetup')) $('#btnAppSetup').onclick = () => {
   $('#appSetup').style.display = 'block';
   appSetupRefresh();
@@ -21060,6 +21104,7 @@ addEventListener('keydown', (e) => {
   }
   if (e.key === 'Delete' && zmSel) { zmDeleteSel(); return; }
   if (e.key === 'Delete' && selected != null) deleteSelected();
+  else if (e.key === 'Delete' && chunkSel != null && $('#tab-editor').classList.contains('on')) deleteSurface(chunkSel);
   if (e.key === 'Escape') select(null);
 });
 
@@ -21120,7 +21165,7 @@ async function initAnimTab() {
         arcSel.append(o);
         // the puppet shows (cutscenes): each character's part as a clip (rdrstudio/pupshow.py)
         if (a === 'SWAT.DAT') { const p = el('option', null, 'Puppet shows (cutscenes)'); p.value = PUP_ARC; arcSel.append(p); }
-        if (a === 'SWAT.DAT') { const c = el('option', null, 'Custom animations'); c.value = CUSTOM_ARC; arcSel.append(c); }
+        if (a === 'SWAT.DAT') { const c = el('option', 'zm-only', 'Custom animations'); c.value = CUSTOM_ARC; arcSel.append(c); }
       }
     } catch (e) { $('#animMsg').textContent = 'Could not list archives: ' + e.message; }
     arcSel.onchange = () => loadAnimList(arcSel.value);
