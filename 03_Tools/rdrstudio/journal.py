@@ -15,14 +15,16 @@ import base64
 import hashlib
 import json
 import os
+import threading
 import time
 from typing import Any
 
 FORMAT = "rdrmod/1"
+_JOIN = threading.local()       # .token: the request running on this thread belongs to that action (new_group)
 
 
 class Entry:
-    __slots__ = ("seq", "when", "archive", "file", "label", "data", "group", "side")
+    __slots__ = ("seq", "when", "archive", "file", "label", "data", "group", "side", "before")
 
     def __init__(self, seq, archive, file, data, label="", when=None, group=None):
         self.seq = seq
@@ -36,6 +38,9 @@ class Entry:
         self.group = group
         # 'xbox': made with Game: Xbox picked -- into the mod's .dat folder, not the PS2 working disc (2026-11-29)
         self.side = None
+        # what the file held just before, when that is not what the history says (it was changed outside the Studio): a
+        # Ctrl+Z put the history's older copy back over that work (2026-12-27). This session only.
+        self.before = None
 
     @property
     def key(self):
@@ -107,6 +112,16 @@ class Journal:
         return e
 
     def new_group(self):
+        # several requests of one action (Save Level: the reshaped models, then the moved objects) share one group:
+        # one Ctrl+Z (2026-12-27)
+        tok = getattr(_JOIN, "token", None)
+        if tok:
+            held = self.__dict__.setdefault("_joined", {})
+            if tok not in held:
+                self._group_seq = getattr(self, "_group_seq", 0) + 1
+                held.clear()
+                held[tok] = "g%d" % self._group_seq
+            return held[tok]
         self._group_seq = getattr(self, "_group_seq", 0) + 1
         return "g%d" % self._group_seq
 
@@ -121,6 +136,8 @@ class Journal:
     def state_before(self, index):
         """What (archive, file) held just before entries[index] was applied."""
         e = self.entries[index]
+        if e.before is not None:
+            return e.before
         for prev in reversed(self.entries[:index]):
             if prev.key == e.key:
                 return prev.data

@@ -268,7 +268,8 @@ def _key(v):
 def orient(mesh: Mesh, tris_of: list) -> list:
     """Triangles of a mesh without normals (levels), turned to agree with their neighbours: its strips start either
     way round (the GS culls nothing), so each triangle is matched to the ones sharing its edges (by place), and
-    each connected piece then faces up (game +y) more than down."""
+    each connected piece then faces up (game +y) more than down -- and a small one with as much of both (a closed
+    crate: placed from the Library it came in inside out, 2026-12-29) outwards."""
     from collections import deque
     tris = [(bi, tuple(t)) for bi, ts in enumerate(tris_of) for t in ts]
     keys = [[_key(mesh.batches[bi].vertices[i]) for i in t] for bi, t in tris]
@@ -301,12 +302,22 @@ def orient(mesh: Mesh, tris_of: list) -> list:
                     flip[tj] = (a2 == a) != flip[ti]
                     comp.append(tj)
                     todo.append(tj)
-        up = 0.0
+        up = area = vol = 0.0
+        pts = [mesh.batches[tris[ti][0]].vertices[i].position for ti in comp for i in tris[ti][1]]
+        lo, hi = [min(p[k] for p in pts) for k in range(3)], [max(p[k] for p in pts) for k in range(3)]
+        mid = [(lo[k] + hi[k]) / 2 for k in range(3)]
         for ti in comp:
             bi, t = tris[ti]
             p = [mesh.batches[bi].vertices[i].position for i in t]
             ny = (p[1][2] - p[0][2]) * (p[2][0] - p[0][0]) - (p[1][0] - p[0][0]) * (p[2][2] - p[0][2])
-            up += -ny if flip[ti] else ny
+            nx = (p[1][1] - p[0][1]) * (p[2][2] - p[0][2]) - (p[1][2] - p[0][2]) * (p[2][1] - p[0][1])
+            nz = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0])
+            sign = -1 if flip[ti] else 1
+            up += sign * ny
+            area += (nx * nx + ny * ny + nz * nz) ** 0.5
+            vol += sign * ((p[0][0] - mid[0]) * nx + (p[0][1] - mid[1]) * ny + (p[0][2] - mid[2]) * nz)
+        if abs(up) <= 0.05 * area and max(hi[k] - lo[k] for k in range(3)) < 6.0 and abs(vol) > 1e-3 * area:
+            up = vol
         if up < 0:
             for ti in comp:
                 flip[ti] = not flip[ti]

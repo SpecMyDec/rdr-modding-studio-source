@@ -29,6 +29,13 @@ START IT
 You do not need Python, or any other install. Everything it needs is in the
 folder.
 
+ON LINUX the download is one file, RDR-Modding-Studio-...-x86_64.AppImage. Mark
+it as a program (chmod +x, or the file's properties) and start it; the setup
+screens are the same. If no window appears, a graphics driver is the usual
+reason: start it with RDR_SOFTWARE=1 in front. Settings are in
+~/.local/share/RDR Modding Studio. The Xbox recomp, RDR.exe, is a Windows
+program: to play it you need Wine, or Steam with Proton.
+
 
 THE FOUR SETUP SCREENS, ONCE
 ----------------------------

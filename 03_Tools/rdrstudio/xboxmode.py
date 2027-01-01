@@ -53,6 +53,9 @@ def default_exe():
 XRSC_LIMIT = 4_200_000  # bytes: the largest shipped Xbox level bundle is 4.06 MB (lvl_shernite)
 
 
+_RUNNING_CACHE = {}   # exe -> (when, running): Xbox.running kept 5 s
+
+
 class Xbox:
     def __init__(self, de):
         from .dataeditor_more import more
@@ -85,7 +88,7 @@ class Xbox:
                 'backup': backup, 'backup_exists': bool(backup and os.path.isdir(backup)),
                 'backup_set': bool(s.get('backup')),
                 'backup_asked': bool(s.get('backup_asked')),
-                'running': self.running()}
+                'running': self.running(exe)}
 
     def reset(self, clear_mods=True, save=True, save_name=None, include_new=True):
         """Reset to stock on the Xbox side: the recomp's game files put back as "unedited assets" has them (a file
@@ -98,7 +101,7 @@ class Xbox:
         src, dst = st['backup'], st['assets']
         if not st['backup_exists']:
             raise ValueError('There is no backup of the unedited Xbox game files (%s)' % src)
-        if self.running():
+        if self.running(self.state().get('exe')):
             raise ValueError('The Xbox game (RDR.exe) is running: quit it first')
         files = [os.path.relpath(os.path.join(r, f), src) for r, _d, fs in os.walk(src) for f in fs]
         have = {os.path.normcase(r) for r in files}
@@ -144,7 +147,11 @@ class Xbox:
     def stock_names(src, files):
         """Every file name of the unedited Xbox game (lower case, no folder): its loose files and the files inside
         each .dat archive (read from the archive's header only)."""
-        from .dataeditor_lib.ps2build import archive_info
+        import sys
+        from .dataeditor import _LIB
+        if _LIB not in sys.path:
+            sys.path.insert(0, _LIB)
+        from ps2build import archive_info   # (top-level: see altlooks.shrink_bundle's note)
         out = {os.path.basename(r).lower() for r in files}
         for rel in files:
             if not rel.lower().endswith('.dat'):
@@ -447,12 +454,87 @@ class Xbox:
         return os.path.join(os.path.dirname(exe), 'mods', OUT_NAME)
 
     @staticmethod
-    def running():
+    def running(exe=None):
+        """Is THIS game running (the RDR.exe set in the Studio)? Another copy of RDR.exe elsewhere (a test build, a
+        second game folder) does not read this one's files and does not stop a build (2026-12-18, the user: "do a
+        check to see if it's specifically the working [game]"). No exe given, or its path cannot be read: any RDR.exe.
+        (Kept 5 s: every file a build step reads asked this -- two programs started a read, 2026-12-22: "applying the
+        saved modes" spent 2 minutes of its 2 here.)"""
+        import time as _time
+        key = os.path.normcase(os.path.abspath(exe)) if exe else ''
+        hit = _RUNNING_CACHE.get(key)
+        if hit and _time.time() - hit[0] < 5.0:
+            return hit[1]
+        r = Xbox._running(exe)
+        _RUNNING_CACHE[key] = (_time.time(), r)
+        return r
+
+    @staticmethod
+    def _running(exe=None):
+        if os.name != 'nt':                                 # Linux: RDR.exe runs under Wine, its name in the command
+            from . import system
+            return any(a.replace('\\', '/').rsplit('/', 1)[-1].lower() == 'rdr.exe'
+                       for args in system.command_lines() for a in args)
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        if exe:
+            try:
+                r = subprocess.run(['powershell', '-NoProfile', '-Command',
+                                    "Get-Process -Name RDR -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }"],
+                                   capture_output=True, text=True, timeout=15, creationflags=flags)
+                if r.returncode == 0:
+                    want = os.path.normcase(os.path.abspath(exe))
+                    paths = [os.path.normcase(os.path.abspath(p.strip())) for p in r.stdout.splitlines() if p.strip()]
+                    return want in paths
+            except Exception:                                   # noqa: BLE001
+                pass
         try:
             r = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq RDR.exe', '/NH'], capture_output=True, text=True,
-                               timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                               timeout=10, creationflags=flags)
             return 'rdr.exe' in r.stdout.lower()
         except Exception:                                       # noqa: BLE001
+            return False
+
+    # ---- Play without building again (2026-12-22, the user: "Why does pressing Play always cause the Xbox version to
+    # build again?"): the mod's files, the Data Editor's settings and the working disc as the last good build left
+    # them -- the same now: nothing to build
+    def fingerprint(self):
+        import hashlib
+        h = hashlib.sha1()
+        for root, dirs, files in os.walk(self.de.mods):
+            dirs.sort()
+            for f in sorted(files):
+                try:
+                    st = os.stat(os.path.join(root, f))
+                except OSError:
+                    continue
+                h.update(("%s|%d|%d\n" % (os.path.relpath(os.path.join(root, f), self.de.mods), st.st_size,
+                                          st.st_mtime_ns)).encode("utf-8", "replace"))
+        for f in sorted(os.listdir(self.de.home)):
+            p = os.path.join(self.de.home, f)
+            if f.lower().endswith(".json") and os.path.isfile(p):
+                st = os.stat(p)
+                h.update(("%s|%d|%d\n" % (f, st.st_size, st.st_mtime_ns)).encode("utf-8", "replace"))
+        for p in (getattr(self.de.s, "modded_path", None),):
+            if p and os.path.isfile(p):
+                st = os.stat(p)
+                h.update(("disc|%d|%d\n" % (st.st_size, st.st_mtime_ns)).encode())
+        st = self.state()
+        h.update(("exe|%s\n" % st.get("exe")).encode("utf-8", "replace"))
+        return h.hexdigest()
+
+    def _fp_path(self):
+        return os.path.join(self.de.cache, 'xbox_built_fingerprint.txt')
+
+    def save_fingerprint(self):
+        os.makedirs(self.de.cache, exist_ok=True)
+        with open(self._fp_path(), 'w', encoding='utf-8') as f:
+            f.write(self.fingerprint())
+
+    def fresh(self):
+        """True when nothing changed since the last good Xbox build."""
+        try:
+            return open(self._fp_path(), encoding='utf-8').read().strip() == self.fingerprint()
+        except OSError:
             return False
 
     def play(self):
@@ -460,7 +542,8 @@ class Xbox:
         if not st['exe_ok']:
             raise ValueError('No Xbox game set: point the Studio at the recomp\'s RDR.exe (the Xbox switch, bottom right)')
         r = self.recomp_ready(st)
-        subprocess.Popen([st['exe']], cwd=os.path.dirname(st['exe']))
+        from . import system
+        system.start([st['exe']] if os.name == 'nt' else system.windows_program(st['exe']), cwd=os.path.dirname(st['exe']))
         return {'ok': True, 'launched': st['exe'], 'recomp': r}
 
     # ------------------------------------------------------------------ which PS2 copies the Studio made
@@ -513,6 +596,15 @@ class Xbox:
             raise ValueError('No Xbox game set: point the Studio at the recomp\'s RDR.exe (the Xbox switch, bottom right)')
         if st['running']:
             raise ValueError('The Xbox game (RDR.exe) is running: quit it first (it reads the mods folder)')
+        try:   # the game kept as an .iso in assets: an older recomp reads only the image, never the files built here
+            a = st.get('assets') or ''
+            if a and os.path.isdir(a) and not os.path.isfile(os.path.join(a, 'default.xbe')) and \
+                    any(f.lower().endswith('.iso') for f in os.listdir(a)):
+                log('NOTE: %s holds the game as an .iso, not its files. The recomp that comes with this Studio reads the '
+                    'files built here before the .iso\'s; an older RDR.exe reads only the .iso and shows none of your '
+                    'changes -- extract the .iso into assets (default.xbe and its folders) if they do not show.' % a)
+        except OSError:
+            pass
         self.recomp_ready(st)
         # the build writes into the recomp's game files (assets), as the PS2 build writes the working disc: the
         # unedited ones are read from their backup ("unedited assets", made now the first time) or the reference
@@ -525,6 +617,44 @@ class Xbox:
         xroot = st['reference'] or st['backup']
         ps2_iso = getattr(self.de.s, 'vanilla_path', None) or self.de.s.modded_path
         t0 = time.time()
+        try:                       # the saved Showdown game modes (Gamemodes' Save only saves them)
+            from . import survival as _sv
+            # as the Xbox's, whatever Game is picked (2026-12-24: the build's modes followed the pick -- see dataeditor)
+            s0 = self.de.s
+            had = '_xbox_side' in vars(s0)
+            keep = vars(s0).get('_xbox_side')
+            s0._xbox_side = lambda: True
+            try:
+                _sv.apply_for_build(s0, self.de, log)
+            finally:
+                if had:
+                    s0._xbox_side = keep
+                else:
+                    del s0._xbox_side
+        except Exception as ex:                                 # noqa: BLE001
+            log('  (the Showdown game modes could not be applied: %s)' % ex)
+        try:                       # moving parts' riding collision back around its part (an older Studio moved it alone)
+            from . import movingpart as _mpart
+            _mpart.repair_bounds(self.de, log)
+            from . import modelmarks as _mmk
+            _mmk.mend_project(self.de, log)
+            _mpart.drop_sky_bounds(self.de, log)
+        except Exception as ex:                                 # noqa: BLE001
+            log('  (the moving parts check could not run: %s)' % ex)
+        self.de._stop_point('after the game modes')
+        try:                       # placed enemies of an earlier Studio, whose rule never called them in
+            from . import enemyspawn as _es
+            for n in _es.mend_all(self.de.s):
+                log('  ' + n)
+        except Exception as ex:                                 # noqa: BLE001
+            log('  (the placed enemies could not be checked: %s)' % ex)
+        try:                       # a level chain's shops: the people their own doors put behind the counters
+            from . import subdoors as _sd
+            for _arc, _lst in _sd.all_doors(self.de.home).items():
+                for n in (_sd.keepers(self.de.s, _arc) if _lst else []):
+                    log('  ' + n)
+        except Exception as ex:                                 # noqa: BLE001
+            log('  the chain\'s shopkeepers could not be checked: %s' % ex)
         # the Studio's edits that did not fit their place on the working disc wait in a queue for a rebuild: they go
         # on the disc first, so the comparison below (the disc's edits are the mod too) has them
         pend = getattr(self.de.s, 'pending', None)
@@ -552,10 +682,19 @@ class Xbox:
         from .sideonly import XboxLayer
         layer = XboxLayer(self.de)
         layer_keys = set()
-        arch_case = {a.lower(): a for a in list(src.archives) + list(fresh_ps2) + list(targeted)}
+        arch_case = {a.lower(): a for a in list(tgt.archives) + list(src.archives) + list(fresh_ps2) + list(targeted)}
         for _k, e in layer.entries().items():
             al, inner = e['archive'].lower(), e['name'].replace(chr(92), '/').lower()
             layer_keys.add((al, inner.rsplit('/', 1)[-1]))
+            if al == 'master':
+                # a Master file of the Xbox's own (an Xbox sound bank edit, a new bank's .xhd / .xbd): by name, as the
+                # mods folder's Master files -- taken as an archive called "Master" it never reached the game
+                # (2026-12-21: a new bank's sounds missing on the Xbox, "Sound bank took longer than 300 frames")
+                if e.get('gone'):
+                    master.pop(inner.rsplit('/', 1)[-1], None)
+                else:
+                    master[inner.rsplit('/', 1)[-1]] = layer.path(_k)
+                continue
             arch = arch_case.get(al, e['archive'])
             items = [(i, pth) for i, pth in targeted.get(arch, []) if i.lower() != inner]
             if not e.get('gone'):
@@ -598,7 +737,17 @@ class Xbox:
                     log('  %s: its .xrsc no longer matches its .rsc chunk for chunk -- the .rsc converted instead'
                         % inner)
                     continue
-                out.setdefault(arch, {})[inner] = open(path, 'rb').read()
+                data = open(path, 'rb').read()
+                if ext == '.xrsc':
+                    try:                # a model that would crash the game as the map loads (modelmarks.py, 2026-12-27)
+                        from . import modeladd as _mla, modelmarks as _mm
+                        data, bad, bnds = _mm.put_right(data, _mla._lib()[4].read_chunks(data))
+                        if bad or bnds:
+                            log('  %s: put right what would crash the game: %d model(s), %d collision piece(s)'
+                                % (inner, bad, bnds))
+                    except Exception as ex:                     # noqa: BLE001
+                        log('  %s: its models could not be checked: %s' % (inner, ex))
+                out.setdefault(arch, {})[inner] = data
                 used.add(sib)
                 kept_x += 1
             for inner, path in items:                           # the PS2 ones
@@ -700,7 +849,10 @@ class Xbox:
                                 _x, data.decode('latin-1')).encode('latin-1')
                             kept_text += 1
                         continue
-                    if MC.is_text(data) and (a, low_n) not in given_x:
+                    # (a string table is binary, the same on both games: left out, the map had the base level's --
+                    # its Pack-a-Punched weapons had no names, the HUD showed "Old_Pistol_Z", 2026-12-27)
+                    if (MC.is_text(data) or low_n == 'swat.strtbl' or low_n == a.rsplit('/', 1)[-1][:-4] + '.strtbl') \
+                            and (a, low_n) not in given_x:
                         out.setdefault(a, {})[inner] = data
                         kept_text += 1
                 log('  %s: the mod\'s own Xbox level -- used as it is, nothing converted (%d text file(s) as they are)'
@@ -783,7 +935,8 @@ class Xbox:
         self._name_alternates(out, log)
         # Level > Load screen's MinLoadTime is the PS2 code mod's key: the recomp gets the seconds from
         # rdrstudio_hooks.cfg, so the Xbox's .xlsh is left as its own game reads it
-        from .loadhold import _KEY_RE, _KEEP_RE, LINE_RE        # (KeepCharacter: "loadorig"; the lines: "loadline")
+        from .loadhold import _KEY_RE, _KEEP_RE, LINE_RE, EXTRA_RE      # (KeepCharacter: "loadorig"; the lines:
+        #                                                                 "loadline"; Extra / Prop: the PS2's only)
         for arch in out:
             for inner in list(out[arch]):
                 if inner.lower().endswith('.xlsh'):
@@ -791,8 +944,9 @@ class Xbox:
                         txt = out[arch][inner].decode('latin-1')
                     except Exception:                           # noqa: BLE001
                         continue
-                    if _KEY_RE.search(txt) or _KEEP_RE.search(txt) or LINE_RE.search(txt):
-                        out[arch][inner] = LINE_RE.sub('', _KEEP_RE.sub('', _KEY_RE.sub('', txt))).encode('latin-1')
+                    if _KEY_RE.search(txt) or _KEEP_RE.search(txt) or LINE_RE.search(txt) or EXTRA_RE.search(txt):
+                        out[arch][inner] = EXTRA_RE.sub('', LINE_RE.sub('', _KEEP_RE.sub('', _KEY_RE.sub('', txt)))
+                                                        ).encode('latin-1')
         # Remove load screens (Xbox): every single player level's load show black (hookmods.seamless; the recomp goes
         # straight on to the next chapter, this leaves its loading a black screen)
         try:
@@ -820,6 +974,12 @@ class Xbox:
                     log('Remove load screens: %d load screen(s) made black' % blacked)
         except Exception as ex:                                 # noqa: BLE001
             log('Remove load screens: the load screens were not made black (%s)' % ex)
+        # new levels' skies (before the files the same as the game's are left out: a sky made right in the game files
+        # already is one of those then)
+        try:
+            self._sky_for_xbox({a: f for a, f in out.items() if a}, tgt, log)
+        except Exception as ex:                                 # noqa: BLE001
+            log('The skies of new levels not checked (%s)' % ex)
         # the Xbox game's own already: left out
         dropped = 0
         for arch in list(out):
@@ -909,7 +1069,16 @@ class Xbox:
                 own_bg += 1
         if own_bg:
             log('Lineup 2 has its own background: put in %s too (where the Xbox lineup mod looks for it)' % dest)
+        try:                       # RDR Online's content packs made from one of the mod's modes
+            from . import onlinepack as _op, survival as _sv2
+            _op.refresh(st['exe'], st['assets'], dest, per, _sv2.zombie_maps(self.de), log)
+        except Exception as ex:                                 # noqa: BLE001
+            log('The online packs were not looked at: %s' % ex)
         self.record_build(every)
+        try:                       # what the mod was as this build ended: Play starts the game without building again
+            self.save_fingerprint()
+        except Exception:                                       # noqa: BLE001
+            pass
         log('Done in %d s: %d archive(s) rebuilt into the Xbox game files (%s), %d unchanged, %d put back as '
             'unedited%s. Play starts the Xbox game with them.'
             % (time.time() - t0, len(built['written']), st['assets'], built['same'], len(built['restored']),
@@ -1005,6 +1174,72 @@ class Xbox:
                     fixed += 1
         if fixed:
             log('  %d bound file(s) given the chunk numbers of the level bundle that goes with them' % fixed)
+
+    @staticmethod
+    def _sky_for_xbox(per, tgt, log):
+        """A new level's sky (2026-12-25, the user: a skydome "Attach Skybox to Player" that "didn't show up in game"):
+        a model named zone_skydome... is drawn by the game as the sky, but one made by the Studio's model conversion
+        never drew on the Xbox (the rig: the user's Mansion sky black; the same level with Hang 'em High's own dome model
+        in that chunk, the user's picture on it, drew) -- and the sky follows the camera only when the level has
+        <level>_skydome_cpv.sky with FollowsCamera 1 (as the shipped train levels; none: it stays where it was put).
+        So in the built copy (the mods folder left as it is): the sky's Xbox chunk becomes the shipped dome from the
+        player's own Xbox game, its picture the model's own (all the game's domes share one shape and mapping), and
+        the .sky file is added (kept if the level has one)."""
+        import struct as _st
+        from rdrformats import rsc as _rsc
+        stock = None
+        for arch, files in per.items():
+            for zname in [n for n in files if n.lower().endswith('.xznes')]:
+                text = files[zname].decode('latin-1')
+                for m in re.finditer(r'(?s)node\s+(zone_skydome\S*)\s*\{(.*?)\n\}', text.replace('\r\n', '\n')):
+                    if 'alpha' in m.group(1).lower():
+                        continue
+                    num = int((re.search(r'resourceIndexXbox\s+(\d+)', m.group(2)) or [0, 0])[1])
+                    lvl = re.match(r'(lvl_[a-z0-9]+)', zname.lower())
+                    if not lvl or num <= 0:
+                        continue
+                    lvl = lvl.group(1)
+                    xr = next((n for n in files if n.lower() == lvl + '.xrsc'), None)
+                    if xr is None:
+                        continue
+                    raw = files[xr]
+                    chunks = _rsc.read_chunks(raw)
+                    if num > len(chunks) or chunks[num - 1].tag != 'MOD0':
+                        continue
+                    mine = chunks[num - 1].data
+                    if stock is None:   # the shipped dome: Hang 'em High's (from the player's own Xbox game)
+                        _a, sx = tgt.find('lvl_hng2_skydome.xznes')
+                        _b, sr = tgt.find('lvl_hng2.xrsc')
+                        if not sx or not sr:
+                            log('  %s: its sky left as it is (the shipped dome was not found in the Xbox game)' % lvl)
+                            return
+                        sn = int(re.search(r'(?s)node\s+zone_skydome_cpv_01\s*\{.*?resourceIndexXbox\s+(\d+)',
+                                           sx.decode('latin-1')).group(1))
+                        stock = _rsc.read_chunks(sr)[sn - 1].data
+                    sky = mine
+                    if len(_rsc.read_mod0(mine).vertices) <= 400 and mine[0x10:0x14] != stock[0x10:0x14]:
+                        sky = bytearray(stock)
+                        sky[0x30:0x34] = mine[0x30:0x34]          # its own picture (the material's texture chunk)
+                        sky = bytes(sky)
+                    if sky != mine:
+                        n, hs = _st.unpack_from('<II', raw, 4)
+                        out = bytearray(raw[:hs])
+                        datas = [c.data for c in chunks]
+                        datas[num - 1] = sky
+                        for i, c in enumerate(datas):
+                            while len(out) % 16:
+                                out.append(0)
+                            if i:
+                                _st.pack_into('<I', out, 16 + (i - 1) * 8, len(out))
+                            out += c
+                        _st.pack_into('<I', out, 16 + (len(datas) - 1) * 8, len(out))
+                        files[xr] = bytes(out)
+                        log('%s: its sky (%s) given the shipped dome model, its own picture on it' % (lvl, m.group(1)))
+                    skyf = lvl + '_skydome_cpv.sky'
+                    if not any(f.lower() == skyf for f in files):
+                        files[skyf] = (b"type: a\r\nsky {\r\n  RotateYSpeed 0.000000 \r\n  RotateYOffset 0.000000 \r\n"
+                                       b"  FollowsCamera 1 \r\n}\r\n")
+                        log('%s: %s added (the sky follows the player)' % (lvl, skyf))
 
     def _complete_new_levels(self, per, tgt, log):
         import ps2build as PB
@@ -1157,6 +1392,11 @@ class Xbox:
                 if name in new_rec:
                     continue
                 k = old.get('file') or where.get(name)
+                if k not in daves and not any(k in u for u in unedited):
+                    # (its archive is no longer in the game -- the Studio's own stream5.dat of real-time cutscenes'
+                    # streams, rt_*.stm, gone with them: nothing of the disc's to put back -- 2026-12-23, twelve
+                    # "could not be found" lines at every build)
+                    continue
                 orig = None
                 for u in unedited:
                     if k in u:

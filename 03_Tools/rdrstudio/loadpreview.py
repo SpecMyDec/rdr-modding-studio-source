@@ -95,7 +95,7 @@ def film(s, archive):
     out = {'name': name, 'presets': preset_file, 'colorizer': {}}
     if not data:
         return out
-    text = data.decode('latin-1')
+    text = LH.as_side(s, archive, name + '.film', data.decode('latin-1'))     # (the Xbox has its own colours)
     m = re.search(r'ColorizerData\s*\{([^}]*)\}', text)
     if m:
         for line in m.group(1).splitlines():
@@ -165,5 +165,6 @@ def preview(s, archive, code=None, clip=None, clip_end=None):
     name, text = LH.read(s, archive)
     if text is None:
         return {'error': 'This level has no load screen file (.lsh).'}
+    text = LH.as_side(s, archive, name, text)
     return {'archive': archive, 'file': name, 'values': values(text), 'film': film(s, archive),
             'font': font(s, archive), 'character': character(s, text, code, clip, clip_end), 'lines': LH.get_lines(text)}

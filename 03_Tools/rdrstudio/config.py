@@ -59,7 +59,8 @@ def _settings_file():
         # path `~\AppData\Local/RDR Modding Studio/settings.json` and would
         # have created a directory named `~\AppData\Local` in whatever the
         # working directory happened to be.
-        base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        from . import system
+        base = system.data_home()                              # ~/.local/share
     return os.path.join(base, "RDR Modding Studio", "settings.json")
 
 
@@ -88,6 +89,9 @@ def emulog():
     # form comes back unchanged and RELATIVE. Identical result on Windows.
     candidates.append(os.path.join(os.path.expanduser("~"), "Documents",
                                    "PCSX2", "logs", "emulog.txt"))
+    if os.name != "nt":
+        from . import system
+        candidates += [os.path.join(d, "logs", "emulog.txt") for d in system.pcsx2_folders()]
     for p in candidates:
         if os.path.exists(p):
             return p
@@ -114,6 +118,9 @@ def sstates():
         candidates.append(os.path.join(PCSX2_DIR, "sstates"))
     candidates.append(os.path.join(os.path.expanduser("~"), "Documents",
                                    "PCSX2", "sstates"))
+    if os.name != "nt":
+        from . import system
+        candidates += [os.path.join(d, "sstates") for d in system.pcsx2_folders()]
     for p in candidates:
         if os.path.isdir(p):
             return p

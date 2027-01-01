@@ -14,6 +14,7 @@ run and on every launch where the stored path has gone stale.
 
 import glob
 import os
+import shutil
 
 # Newest first: pcsx2-qt.exe is the current binary, pcsx2x64*.exe the 1.6-era
 # ones. A portable install is just a folder, which is why the Steam and common
@@ -44,8 +45,33 @@ def _dirs():
     return out
 
 
+def _find_linux():
+    """PCSX2 on Linux: its AppImage where people keep them, the distribution's package, Flathub's."""
+    home = os.path.expanduser("~")
+    for d in ("Applications", "AppImages", "Downloads", "Desktop", "bin", os.path.join(".local", "bin"), "Games",
+              "PCSX2", ""):
+        got = [p for p in glob.glob(os.path.join(home, d, "*")) if os.path.isfile(p)
+               and "pcsx2" in os.path.basename(p).lower() and p.lower().endswith(".appimage")]
+        if got:
+            return max(got, key=os.path.getmtime)
+    for name in ("pcsx2-qt", "pcsx2", "PCSX2"):
+        p = shutil.which(name)
+        if p:
+            return p
+    for p in ("/var/lib/flatpak/exports/bin/net.pcsx2.PCSX2",
+              os.path.join(home, ".local", "share", "flatpak", "exports", "bin", "net.pcsx2.PCSX2")):
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
 def find():
     """The first plausible pcsx2 executable, or "". Never raises."""
+    if os.name == "posix":
+        try:
+            return _find_linux()
+        except OSError:
+            return ""
     for d in _dirs():
         try:
             if not os.path.isdir(d):

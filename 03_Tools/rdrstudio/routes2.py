@@ -20,6 +20,8 @@ added to the table at all, so a call to it returns the same `no such route`
 404 as a typo would. Not a disabled button, not a hidden div -- absent.
 """
 
+import re
+
 from . import api
 from .api import Refusal
 from . import behaviour as beh_mod
@@ -31,12 +33,17 @@ from . import csvfile
 from . import enemyfields as EF
 from . import features
 from . import links as links_mod
+from . import sndbanks as sndbanks_mod
 from . import sheets as sheets_mod
 from . import transfer as transfer_mod
 from . import versions as versions_mod
 from . import share as share_mod
 from . import modpack as modpack_mod
 from . import animbatch as animbatch_mod
+from . import survival as survival_mod
+from . import abilities as abilities_mod
+from . import weaponx as weaponx_mod
+from . import zombievoice as zombievoice_mod
 
 TOKENS = api.TokenStore()
 
@@ -177,8 +184,71 @@ def get_cast(handler, s, q):
     archive = (q.get("archive") or [None])[0]
     if not archive:
         raise Refusal("bad_request", "This needs a level archive.", "")
-    doc = _cast(s, archive)
+    doc = dict(_cast(s, archive))
+    # what a placed enemy can come with (enemyspawn): the level's waves (its rosters' groups, cutscene performers'
+    # left out) and the game-wide flags it can wait for
+    from . import enemyspawn as ES
+    try:
+        lvl = _level(s, None, get=lambda k: archive if k == "archive" else None)
+        texts = [(lvl._read(f) or b"").decode("latin-1") for f in lvl.enm_files()]
+        doc["waves"] = [dict(name=g, count=n) for t in texts for g, n in ES.groups(t).items()
+                        if not re.match(r"(?i)(actors[a-z]?|cutcast[a-z]?)$", g)]
+        doc["flags"] = ES.game_flags(s, archive)
+    except Exception:                                       # noqa: BLE001
+        doc["waves"], doc["flags"] = [], []
+    # every other character of the game: picked, its files come into the level with it (charbring)
+    from . import charbring as CB
+    try:
+        mine = {c["id"].lower() for c in doc.get("characters") or []}
+        doc["others"] = [dict(id=c, label=c) for c in CB.game_characters(s) if c not in mine]
+    except Exception:                                       # noqa: BLE001
+        doc["others"] = []
     return api.ok(**doc)
+
+
+# -------------------------------------------------------------- GET /api/real_spawns, POST /api/spawn_position
+#
+# The 3D editor's "Real spawns" (2026-12-17): where the level's characters really appear -- the .aisp group points
+# and action Position commands their behaviour states send them to (realspawn.py).
+
+def _spawn_source(s, archive):
+    lvl = _level(s, None, get=lambda k: archive if k == "archive" else None)
+    if s._mods_folder_of(archive):
+        from .studio import _LevelFiles
+        return _LevelFiles(lvl, s), lvl
+    return s.disc, lvl
+
+
+def get_real_spawns(handler, s, q):
+    archive = (q.get("archive") or [None])[0]
+    if not archive:
+        raise Refusal("bad_request", "This needs a level archive.", "")
+    from . import realspawn as RS
+    src, _lvl = _spawn_source(s, archive)
+    return api.ok(**RS.real_spawns(src, archive))
+
+
+def post_spawn_position(handler, s, body):
+    """An action's Position command (1032) set: {archive, from (the file's archive: the level's or SWAT.DAT), file,
+    action, cmd, pos}."""
+    from . import realspawn as RS
+    archive = body.get("archive")
+    arc = body.get("from") or archive
+    name = body.get("file")
+    if not archive or not name:
+        raise Refusal("bad_request", "This needs the level and the action file.", "")
+    try:
+        if arc.upper() == str(archive).upper():
+            _src, lvl = _spawn_source(s, archive)
+            data = lvl._read(name)
+        else:
+            data = s.disc.archive(arc).read(name)
+        new = RS.set_position(data, int(body["action"]), int(body["cmd"]), [float(v) for v in body["pos"]][:3])
+    except (KeyError, IndexError, ValueError, TypeError) as ex:
+        raise Refusal("not_editable", "That spawn could not be moved: %s" % ex, "")
+    s.write(arc, name, new, "move a spawn (%s)" % name, s.journal.new_group())
+    s.note("%s: spawn position in %s action %s set to %s" % (archive, name, body.get("action"), body.get("pos")))
+    return api.ok(file=name, archive=arc)
 
 
 # -------------------------------------------------------------- GET /api/enemy
@@ -197,6 +267,40 @@ def get_enemy(handler, s, q):
 
 # ------------------------------------------------------- POST /api/enemy_set
 
+def _other_character(s, archive, doc, want):
+    """A Type from another level (charbring): -> (the cast with it, [(file, bytes)] its files the level lacks), or
+    (doc, None) when it is the level's own or no character at all (validation says so)."""
+    from . import charbring as CB
+    if not want or cast_mod.resolve_type(doc, want) is not None:
+        return doc, None
+    code = str(want).strip().lower()
+    if code not in CB.game_characters(s):
+        return doc, None
+    why = CB.ps2_refusal(s, archive, code)
+    if why:
+        raise Refusal("not_editable", why, "")
+    doc = dict(doc)
+    doc["characters"] = list(doc["characters"]) + [CB.palette_entry(s, code)]
+    return doc, CB.missing(s, archive, code)
+
+
+def _with_character(s, archive, code, todo, run, dry):
+    """run(dry) -> the route's answer; a character from another level: the edit checked first, then its files brought
+    (an added file cannot be taken out of an archive again), then the edit written."""
+    from . import charbring as CB
+    if todo is None:
+        return run(dry)
+    if dry:
+        out = run(True)
+    else:
+        run(True)                                          # refuses (overflow ..) before anything is added
+        CB.bring(s, archive, code, "%s: %s brought in" % (_short(archive), code))
+        out = run(False)
+    out["brings"] = [dict(file=n, bytes=b) for n, b in todo]
+    out["brought_from"] = "SWAT.DAT"
+    return out
+
+
 def post_enemy_set(handler, s, body):
     archive = body.get("archive")
     lvl = _level(s, body)
@@ -205,14 +309,17 @@ def post_enemy_set(handler, s, body):
     if not isinstance(changes, dict) or not changes:
         raise Refusal("bad_request", "Nothing was asked to change.", "")
 
-    doc = _cast(s, archive)
+    doc, todo = _other_character(s, archive, _cast(s, archive), changes.get("Type"))
     _, lines = lvl.enemy_lines(n.uid)
     try:
         clean = EF.validate(changes, doc, lines)
     except EF.Invalid as ex:
         raise Refusal(ex.code, ex.message, ex.fix)
 
-    edits = lvl.set_enemy_fields(n.uid, clean)
+    from . import charbring as CB
+    also = dict(EF.other_look(n, lines, clean))
+    also.update(EF.fit_weapons(lines, clean, CB.weapon_count(s, archive, clean.get("Type") or n.props.get("Type"))))
+    edits = lvl.set_enemy_fields(n.uid, {**clean, **also})
     who = n.props.get("Name") or n.name
     if len(clean) == 1:
         key = next(iter(clean))
@@ -226,7 +333,10 @@ def post_enemy_set(handler, s, body):
     else:
         label = "%s: %s — %d fields" % (_short(archive), who, len(clean))
         summary = "%s: %d fields change" % (who, len(clean))
-    return _commit(s, lvl, archive, edits, summary, label, api.is_dry(body))
+    if todo:
+        summary += ", and %d file(s) of %s brought into the level" % (len(todo), clean.get("Type"))
+    return _with_character(s, archive, clean.get("Type"), todo,
+                           lambda dry: _commit(s, lvl, archive, edits, summary, label, dry), api.is_dry(body))
 
 
 # ----------------------------------------------------- POST /api/enemy_place
@@ -244,7 +354,7 @@ def post_enemy_place(handler, s, body):
                       "They are separate: the character is the model, the "
                       "behaviour is what it does.")
 
-    doc = _cast(s, archive)
+    doc, todo = _other_character(s, archive, _cast(s, archive), body.get("type"))
     enms = lvl.enm_files()
     if not enms:
         # 26 of the 61 level archives. Naming SWAT.DAT is the whole point:
@@ -264,11 +374,32 @@ def post_enemy_place(handler, s, body):
         raise Refusal("not_found", "There is no roster file called %s here."
                       % target, "This level has: %s." % ", ".join(enms))
 
+    from . import enemyspawn as ES
     fields = dict(body.get("fields") or {})
     fields["Type"] = body["type"]
     fields["Table"] = body["table"]
     if body.get("name"):
         fields["Name"] = body["name"]
+    # its wave: one the level calls already, or a group of its own started by a rule (enemyspawn: a group nobody cues
+    # never comes -- the first placements cloned a cutscene performer and went into ActorsA)
+    spawn = dict(body.get("spawn") or {})
+    when = spawn.get("when") or ("wave" if body.get("group") else "start")
+    if when not in ES.WHEN:
+        raise Refusal("bad_request", "When should it come? %r is not one of %s." % (when, ", ".join(ES.WHEN)), "")
+    texts = [(lvl._read(f) or b"").decode("latin-1") for f in enms]
+    known = {g.lower(): g for t in texts for g in ES.groups(t)}
+    if when == "wave":
+        g = str(body.get("group") or "")
+        if g.lower() not in known:
+            raise Refusal("bad_request", "Pick the wave it comes with.",
+                          "The level's waves: %s." % ", ".join(sorted(known.values())))
+        fields["Group"] = known[g.lower()]
+    else:
+        fields["Group"] = ES.own_group(texts)
+        try:
+            ES.rule_cond(fields["Group"], when, spawn.get("seconds"), spawn.get("flag"))
+        except ES.SpawnError as ex:
+            raise Refusal("bad_request", str(ex), "")
     try:
         clean = EF.validate(fields, doc)
     except EF.Invalid as ex:
@@ -278,27 +409,118 @@ def post_enemy_place(handler, s, body):
     if body.get("template_uid") is not None:
         template = _node(lvl, body["template_uid"], "enemy")
     else:
-        template = EF.smallest_block(lvl.enemy_nodes())
+        # never a cutscene's performer (RT.. / RC.., brain Actor); one with the behaviour picked when there is one
+        real = [n for n in lvl.enemy_nodes()
+                if not re.match(r"R[TC][A-Z]", str(n.props.get("Name") or ""))
+                and str(n.props.get("Table") or "").lower() != "actor"
+                and not re.match(r"(?i)(actors[a-z]?|cutcast[a-z]?)$", str(n.props.get("Group") or ""))]
+        same = [n for n in real if str(n.props.get("Table") or "").lower() == str(body["table"]).lower()]
+        template = EF.smallest_block(same or real or lvl.enemy_nodes())
     if template is None:
         raise Refusal("no_enm_here",
                       "%s has no enemy to copy the shape of." % _short(archive),
                       "A new block is cloned from an existing one so its "
                       "layout matches what the game wrote.")
 
+    # a behaviour that does not wait, with a moment of its own (or no body left for one more who stands there): its
+    # waiting copy (enemyspawn)
+    wait_files = {}
+    if ES.stands(s, archive, clean["Table"]):
+        there = ES.standing(s, archive, (lvl._read(target) or b"").decode("latin-1"))
+        if when == "wave" and there >= ES.BODIES - 1:
+            raise Refusal("not_editable", "%d enemies stand in this level from the start already, all the game has room for "
+                          "with Red." % there, "Let this one come at a moment of its own (it then waits till one of them "
+                          "is gone), or pick a behaviour that waits to be called.")
+        if when != "wave" and (when != "start" or there >= ES.BODIES - 2):
+            try:
+                clean["Table"], wait_files = ES.waiting_copy(s, archive, clean["Table"], fields["Group"])
+            except (ES.SpawnError, KeyError, ValueError) as ex:
+                raise Refusal("not_editable", "That behaviour could not be made to wait: %s" % ex, "Pick another one.")
+    from . import charbring as CB
+    clean.update(EF.fit_weapons(EF.parse_block(lvl._read(template.source), template.span), clean,
+                                CB.weapon_count(s, archive, clean["Type"])))
     edits, new_name, block_bytes = lvl.place_enemy(
         target, template, [float(c) for c in pos],
         float(body.get("angle") or 0.0), clean, body.get("name"))
 
     label = "%s: placed %s (%s)" % (_short(archive), new_name, clean["Type"])
-    summary = "Adds %s to %s (%s bytes)" % (new_name, target,
-                                            "{:,}".format(block_bytes))
-    out = _commit(s, lvl, archive, edits, summary, label, api.is_dry(body),
-                  extra=dict(new_name=new_name, file=target, new_uid=None))
+    summary = "Adds %s to %s (%s bytes), %s" % (new_name, target, "{:,}".format(block_bytes), {
+        "wave": "with the wave %s" % fields["Group"], "start": "as the level begins",
+        "after": "%g s into the level" % float(spawn.get("seconds") or 0),
+        "flag": "once %s is set" % spawn.get("flag")}[when])
+    level = ES.level_of(target)
+    if when != "wave" and not ES.player_ais(s, archive, level or ""):
+        raise Refusal("not_editable", "This level has no player AI to start the enemy from.",
+                      "Put it in one of the level's waves instead.")
+    if todo:
+        summary += ", and %d file(s) of %s brought into the level" % (len(todo), clean["Type"])
+    if wait_files and not api.is_dry(body):                # its behaviour there before the enemy that has it
+        from .doorwork import _put
+        group = s.journal.new_group()
+        for f, data in wait_files.items():
+            _put(s, archive, f, data, label, group)
+    out = _with_character(s, archive, clean["Type"], todo, lambda dry: _commit(
+        s, lvl, archive, edits, summary, label, dry,
+        extra=dict(new_name=new_name, file=target, new_uid=None, group_name=fields["Group"], when=when)), api.is_dry(body))
+    if out.get("applied") and when != "wave":
+        try:
+            out["rule_files"] = ES.set_rule(s, archive, level, fields["Group"], when, spawn.get("seconds"),
+                                            spawn.get("flag"), label, out.get("group"))
+        except ES.SpawnError as ex:
+            out["rule_problem"] = str(ex)
     if out.get("applied"):
         match = [n for n in lvl.enemy_nodes(target)
                  if n.props.get("Name") == new_name]
         out["new_uid"] = match[0].uid if match else None
     return out
+
+
+def get_enemy_when(handler, s, q):
+    """When a placed enemy comes: {group, own (a group of the Studio's, so it can be changed), when, seconds, flag_hash}."""
+    from . import enemyspawn as ES
+    one = lambda k, d=None: (q.get(k) or [d])[0]          # noqa: E731
+    lvl = _level(s, None, get=lambda k: one(k))
+    n = _node(lvl, one("uid"), "enemy")
+    group = str(n.props.get("Group") or "")
+    own = bool(re.match(r"(?i)placed\d+$", group))
+    r = ES.rule_of(s, one("archive"), ES.level_of(n.source) or "", group) if own else {"when": "wave", "seconds": 0}
+    if r.get("flag_hash") is not None:
+        from .doorwork import name_hash
+        want = r["flag_hash"] & 0xFFFFFFFF
+        r["flag"] = next((f for f in ES.game_flags(s, one("archive")) if name_hash(f) & 0xFFFFFFFF == want), "")
+    return api.ok(uid=n.uid, group=group, own=own, **r)
+
+
+def post_enemy_when(handler, s, body):
+    """A placed enemy's moment changed: {archive, uid, spawn: {when: start / after / flag, seconds, flag}}."""
+    from . import enemyspawn as ES
+    archive = body.get("archive")
+    lvl = _level(s, body)
+    n = _node(lvl, body.get("uid"), "enemy")
+    group = str(n.props.get("Group") or "")
+    if not re.match(r"(?i)placed\d+$", group):
+        raise Refusal("not_editable", "%s comes with the level's wave %s." % (n.props.get("Name") or n.name, group),
+                      "Only an enemy placed with a moment of its own has one to change.")
+    spawn = dict(body.get("spawn") or {})
+    when = spawn.get("when")
+    if when not in ("start", "after", "flag"):
+        raise Refusal("bad_request", "When should it come?", "")
+    label = "%s: when %s comes" % (_short(archive), n.props.get("Name") or n.name)
+    if api.is_dry(body):
+        return api.ok(dry=True, summary=label)
+    table, undo = str(n.props.get("Table") or ""), s.journal.new_group()
+    try:
+        if when != "start" and ES.stands(s, archive, table):        # it would stand there from the start whatever the rule
+            from .doorwork import _put
+            new, made = ES.waiting_copy(s, archive, table, group)
+            for f, data in made.items():
+                _put(s, archive, f, data, label, undo)
+            _commit(s, lvl, archive, lvl.set_enemy_fields(n.uid, {"Table": new}), label, label, False)
+        files = ES.set_rule(s, archive, ES.level_of(n.source) or "", group, when, spawn.get("seconds"), spawn.get("flag"),
+                            label, undo)
+    except ES.SpawnError as ex:
+        raise Refusal("bad_request", str(ex), "")
+    return api.ok(applied=True, group=group, files=files)
 
 
 # -------------------------------------------------------- GET /api/attrs
@@ -2806,7 +3028,9 @@ _GET = {
     "anims_export_info": (animbatch_mod.get_anims_export_info, None),
     "anims_export_status": (animbatch_mod.get_anims_export_status, None),
     "cast": (get_cast, "swap_character"),
+    "real_spawns": (get_real_spawns, "place_enemy"),
     "enemy": (get_enemy, "enemy_fields"),
+    "enemy_when": (get_enemy_when, "enemy_fields"),
     "attrs": (get_attrs, "attr_edit"),
     # Read side of the Links panel. It carried None -- no feature -- while its
     # write route link_set carries links_edit, so on a release build the panel
@@ -2838,6 +3062,8 @@ _POST = {
     "anims_export": (animbatch_mod.post_anims_export, None),
     "enemy_set": (post_enemy_set, "enemy_fields"),
     "enemy_place": (post_enemy_place, "place_enemy"),
+    "enemy_when": (post_enemy_when, "place_enemy"),
+    "spawn_position": (post_spawn_position, "place_enemy"),
     "attr_set": (post_attr_set, "attr_edit"),
     "model_swap": (post_model_swap, "swap_model"),
     "weapon_clone": (post_weapon_clone, "new_weapon"),
@@ -2868,6 +3094,43 @@ _POST = {
     "char_file_set": (post_char_file_set, "char_files"),
     "msd_set": (post_msd_set, "char_files"),
     "skel_set": (post_skel_set, "char_files"),
+    # Abilities (abilities.py): the special moves' numbers, the timed upgrades, new abilities
+    "weapon_extras": (weaponx_mod.post_weapon_extras, None),
+    "weapon_extras_set": (weaponx_mod.post_weapon_extras_set, None),
+    "ab_list": (abilities_mod.post_ab_list, None),
+    "ab_set": (abilities_mod.post_ab_set, None),
+    "ab_timed_set": (abilities_mod.post_ab_timed_set, None),
+    "ab_own_save": (abilities_mod.post_ab_own_save, None),
+    "ab_rules_set": (abilities_mod.post_ab_rules_set, None),
+    "ab_code_set": (abilities_mod.post_ab_code_set, None),
+    # Showdown > Gamemodes (survival.py)
+    "sd_modes": (survival_mod.post_sd_modes, None),
+    "sd_modes_save": (survival_mod.post_sd_modes_save, None),
+    "sd_perk_model": (survival_mod.post_sd_perk_model, None),
+    "sd_shield_shown": (survival_mod.post_sd_shield_shown, None),
+    "sd_zombie_voice": (zombievoice_mod.post_zombie_voice, None),
+    "zmap_get": (survival_mod.post_zmap_get, None),
+    "sd_perk_spots": (survival_mod.post_sd_perk_spots, None),
+    "sd_perk_spot_set": (survival_mod.post_sd_perk_spot_set, None),
+    "sd_perk_remove": (survival_mod.post_sd_perk_remove, None),
+    "sd_anim_names": (survival_mod.post_sd_anim_names, None),
+    "zmap_set": (survival_mod.post_zmap_set, None),
+    "zm_spread_spawns": (survival_mod.post_zm_spread_spawns, None),
+    "sd_banks": (survival_mod.post_sd_banks, None),
+    "sd_bank_lines": (survival_mod.post_sd_bank_lines, None),
+    "sd_pap_icon": (survival_mod.post_sd_pap_icon, None),
+    "sd_card_picture": (survival_mod.post_sd_card_picture, None),
+    "sd_card_sound": (survival_mod.post_sd_card_sound, None),
+    "sd_perk_icon": (survival_mod.post_sd_perk_icon, None),   # a perk's HUD badge picture (2026-12-24)
+    "sound_bank_new": (sndbanks_mod.post_sound_bank_new, None),
+    "sound_bank_free": (sndbanks_mod.post_sound_bank_free, None),
+    "sound_banks_made": (sndbanks_mod.post_sound_banks_made, None),
+    "sound_bank_add": (sndbanks_mod.post_sound_bank_add, None),      # a WAV as a new sound of a bank (2026-12-24)
+    "sound_bank_names": (sndbanks_mod.post_sound_bank_names, None),
+    "sound_bank_added": (sndbanks_mod.post_sound_bank_added, None),   # the sounds Delete may take out (2026-12-24)
+    "sound_bank_delete": (sndbanks_mod.post_sound_bank_delete, None),
+    "sound_bank_rename": (sndbanks_mod.post_sound_bank_rename, None),  # a bank made in the Studio renamed (2026-12-25)
+    "sd_modes_reset": (survival_mod.post_sd_modes_reset, None),
 }
 
 

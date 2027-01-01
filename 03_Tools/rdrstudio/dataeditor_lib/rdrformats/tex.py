@@ -265,7 +265,28 @@ def _encode_alpha(px):
     return blk
 
 
+# (2026-12-22: a build put the same machine and board pictures into every level, on both consoles -- each picture made
+# again every time, 80 times on one map; the result of a picture already made is kept, by its bytes)
+_MADE = {}
+_MADE_MAX = 256
+
+
+def _kept(kind, img, extra, make):
+    import hashlib
+    key = (kind, img.shape, extra, hashlib.sha1(np.ascontiguousarray(img).tobytes()).digest())
+    hit = _MADE.get(key)
+    if hit is None:
+        if len(_MADE) >= _MADE_MAX:
+            _MADE.clear()
+        hit = _MADE[key] = make()
+    return hit
+
+
 def encode_dxt(img, t):
+    return _kept('dxt', img, t, lambda: _encode_dxt(img, t))
+
+
+def _encode_dxt(img, t):
     px = _image_blocks(img)
     color = _encode_color(px, t == DXT1)
     if t == DXT1:
@@ -279,6 +300,11 @@ def has_alpha(img, threshold=250):
 
 def quantize(img, colors=256):
     """A palette of at most colors entries (median cut over the image's colors) and each pixel's index."""
+    pal, idx = _kept('pal', img, colors, lambda: _quantize(img, colors))
+    return pal.copy(), idx.copy()
+
+
+def _quantize(img, colors=256):
     flat = img.reshape(-1, 4)
     uniq, inverse, counts = np.unique(flat, axis=0, return_inverse=True, return_counts=True)
     inverse = inverse.reshape(-1)

@@ -198,7 +198,65 @@ def transform(raw, fn, radius_scale=1.0):
         struct.pack_into("<6f", out, o,
                          *[float(v) for v in list(nlo) + list(nhi)])
 
+    _deep(raw, out, fn, rebox, set(offs))
     return bytes(out)
+
+
+def _deep(raw, out, fn, rebox, done):
+    """The rest of the index (2026-12-27): the nodes below the first block of eight, every leaf list's own box, and
+    each face's stored normal and area. They stayed at the old place: a moved shell of more than 15 faces was found
+    only where its old and new places overlapped, and a turned one pushed the player along its old walls."""
+    from . import bndtree
+    try:
+        p = bndtree.parse(raw)
+    except (bndtree.TreeError, struct.error):
+        return
+    stack = [p["root"]]
+    while stack:
+        n = stack.pop()
+        if n["o"] not in done:
+            lo, hi = rebox(n["box"][:3], n["box"][3:])
+            struct.pack_into("<6f", out, n["o"], *[float(v) for v in list(lo) + list(hi)])
+        stack += n["kids"]
+    V = [_f3(out, p["voff"] + 12 * i) for i in range(p["nv"])]
+    stack = [p["root"]]
+    while stack:
+        n = stack.pop()
+        stack += n["kids"]
+        if n["faces"]:
+            fp = struct.unpack_from("<I", raw, n["o"] + NODE_FACES)[0]
+            pts = [V[i] for f in n["faces"] for i in p["faces"][f]]
+            was = [p["verts"][i] for f in n["faces"] for i in p["faces"][f]]
+            if pts != was:
+                struct.pack_into("<6f", out, fp, *([min(q[i] for q in pts) for i in range(3)]
+                                                   + [max(q[i] for q in pts) for i in range(3)]))
+    # normals and areas: only when the move turns or stretches (a plain shift keeps the author's own bytes)
+    o0, ox, oy, oz = fn(0.0, 0.0, 0.0), fn(1.0, 0.0, 0.0), fn(0.0, 1.0, 0.0), fn(0.0, 0.0, 1.0)
+    lin = [ox[i] - o0[i] for i in range(3)] + [oy[i] - o0[i] for i in range(3)] + [oz[i] - o0[i] for i in range(3)]
+    if max(abs(a - b) for a, b in zip(lin, (1, 0, 0, 0, 1, 0, 0, 0, 1))) < 1e-9:
+        return
+    for fi, f in enumerate(p["faces"]):
+        n, area = bndtree._normal_area([V[i] for i in f])
+        o = p["foff"] + 32 * fi
+        if n is not None:
+            struct.pack_into("<3f", out, o, *n)
+        struct.pack_into("<f", out, o + 12, area)
+        out[o + 12] = raw[o + 12]           # (the area's low byte is the face's material: kept, 2026-12-27)
+
+
+def moved(raw, fn):
+    """The shell with every point put through fn(x, y, z) and its index built again for where it now stands
+    (bndtree.rebuild; its materials kept). -> new bytes. Raises NotEditable when it cannot be made true."""
+    from . import bndtree
+    try:
+        p = bndtree.parse(raw)
+        nb = bndtree.rebuild(raw, [fn(*v) for v in p["verts"]])
+        a = bndtree.audit(nb)
+    except (bndtree.TreeError, struct.error, ValueError) as ex:
+        raise NotEditable(str(ex))
+    if a["missing"] or a["tight_bad"] or a["faces_listed"] != a["faces"]:
+        raise NotEditable("its index would not be true for the new place")
+    return nb
 
 
 def translate(raw, dx, dy, dz):
@@ -225,6 +283,20 @@ def rotate_y(raw, radians, about=None):
     return transform(raw, lambda x, y, z: (cx + (x - cx) * cs + (z - cz) * sn,
                                            y,
                                            cz - (x - cx) * sn + (z - cz) * cs))
+
+
+def tilt(raw, rx, rz, about=None):
+    """The lean a full turn has before its spin (turn3), its index built again for it."""
+    from . import turn3
+    lo, hi = _f3(raw, BND_MIN), _f3(raw, BND_MAX)
+    fn = turn3.about(turn3.tilt(rx, rz), about or tuple((a + b) / 2.0 for a, b in zip(lo, hi)))
+    try:
+        out = moved(raw, fn)
+        if len(out) == len(raw):        # (a shipped level's shell stays its own size)
+            return out
+    except NotEditable:
+        pass
+    return transform(raw, fn)
 
 
 def audit(raw):

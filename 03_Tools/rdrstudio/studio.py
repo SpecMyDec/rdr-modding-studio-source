@@ -101,6 +101,7 @@ def _swap_chunk(bundle, index, new_chunk):
 def _ops_fn(ops, pivot):
     """One world-space function for a geom_edit/mass_edit op list about `pivot`."""
     import math
+    from . import turn3
     steps = []
     ax, ay, az = pivot
     for st in ops or []:
@@ -114,6 +115,8 @@ def _ops_fn(ops, pivot):
         elif k == "rotate_y":
             rad = math.radians(float(st.get("deg", 0)))
             steps.append(("r", math.cos(rad), math.sin(rad), 0.0))
+        elif k == "tilt":
+            steps.append(("m", turn3.about(turn3.tilt(float(st.get("x", 0)), float(st.get("z", 0))), pivot), 0.0, 0.0))
 
     def fn(x, y, z):
         for k, a, b, c in steps:
@@ -121,6 +124,8 @@ def _ops_fn(ops, pivot):
                 x, y, z = x + a, y + b, z + c
             elif k == "s":
                 x, y, z = ax + (x - ax) * a, ay + (y - ay) * b, az + (z - az) * c
+            elif k == "m":
+                x, y, z = a(x, y, z)
             else:
                 x, z = (ax + (x - ax) * a + (z - az) * b,
                         az - (x - ax) * b + (z - az) * a)
@@ -319,6 +324,8 @@ def _linked_twin_edit(s, lvl, vr, chunk, ops, about):
             elif k == "rotate_y":
                 out = boundmove.rotate_y(out, math.radians(float(step.get("deg", 0))),
                                          about=about)
+            elif k == "tilt":
+                out = boundmove.tilt(out, float(step.get("x", 0)), float(step.get("z", 0)), about=about)
     except boundmove.NotEditable as ex:
         return {}, "Its collision could not be moved safely: %s" % ex
     if out != raw and any(v is False for v in boundmove.audit(out).values()):
@@ -532,6 +539,16 @@ def _bank_csv(s, bd_name):
         except Exception:                                   # noqa: BLE001
             continue
     raise ValueError("the game has no sound definition %s" % csv_name)
+
+
+def _custom_clip(name):
+    """One of the Studio's own clips (the zombies': zombie_swing_blob) by its file name, or None -- they reach SWAT.DAT
+    only with a Zombies mode's Build, and Animations > Custom animations shows them before that."""
+    try:
+        from . import zombie_swing_blob as _ZS
+        return _ZS.clips().get(str(name or "").lower())
+    except Exception:                                       # noqa: BLE001
+        return None
 
 
 def _level_file_any(s, archive, name):
@@ -989,6 +1006,29 @@ def _xbox_mod_bank_paths(s, ps2_name):
     return os.path.join(master, stem + '.xhd'), os.path.join(master, stem + '.xbd')
 
 
+def _xbox_mod_bank_data(s, ps2_name):
+    """The mod's own copy of an Xbox bank as the Xbox side has it -> (xhd, xbd) or None: the Xbox layer's (an edit
+    made with Sync edits off, 2026-12-21: a second edit read the mods folder and dropped the first) before the
+    mods folder's Master copy."""
+    stem = ps2_name.lower().rsplit('.', 1)[0]
+    try:
+        L = s._xbox_layer()
+        hh, xh = L.read("Master", stem + ".xhd")
+        hb, xb = L.read("Master", stem + ".xbd")
+        if hh and hb and xh and xb:
+            return xh, xb
+    except Exception:                                           # noqa: BLE001
+        pass
+    ph, pb = _xbox_mod_bank_paths(s, ps2_name)
+    if os.path.isfile(ph) and os.path.isfile(pb):
+        with open(ph, "rb") as fh:
+            xh = fh.read()
+        with open(pb, "rb") as fh:
+            xb = fh.read()
+        return xh, xb
+    return None
+
+
 def _xbox_bank_files(s, ps2_name):
     """The Xbox game's own (.xhd, .xbd) bytes of a bank."""
     from .dataeditor_more import more as _more
@@ -1021,22 +1061,31 @@ def _xbox_bank(s, ps2_name, mod=False):
     if g is None:
         raise ValueError("The Xbox game files are not set (Data Editor > Settings: the Xbox game)")
     if mod:
-        ph, pb = _xbox_mod_bank_paths(s, ps2_name)
-        if os.path.isfile(ph) and os.path.isfile(pb):
-            mkey = (id(g), stem, 'mod', os.stat(ph).st_mtime_ns, os.stat(pb).st_mtime_ns)
+        have = _xbox_mod_bank_data(s, ps2_name)
+        if have is not None:
+            import zlib
+            xh, xb = have
+            mkey = (id(g), stem, 'mod', len(xh), len(xb), zlib.crc32(xh), zlib.crc32(xb))
             if mkey not in _XBANKS:
-                own = _xbox_bank(s, ps2_name)
-                with open(ph, 'rb') as fh:
-                    xh = fh.read()
-                with open(pb, 'rb') as fh:
-                    xb = fh.read()
+                from . import sndbanks             # a bank made in the Studio: the names of the one it copies
+                num = int(re.sub(r"\D", "", stem) or -1)
+                first = sndbanks.source_of(_data_editor(s), num)
                 b = xsound.Bank(xh, xb)
-                b.names = own.names
+                if first is not None or not sndbanks.is_made(_data_editor(s), num):
+                    own = _xbox_bank(s, ps2_name if first is None else "snd_%02d.bd" % first)
+                    b.names = own.names            # (an empty bank, 2026-12-24: none -- its list names its sounds)
                 _XBANKS[mkey] = b
             return _XBANKS[mkey]
     key = (id(g), stem)
     if key in _XBANKS:
         return _XBANKS[key]
+    if not mod:                                    # a bank made in the Studio has only the mod's copy
+        from . import sndbanks
+        try:
+            if sndbanks.is_made(_data_editor(s), int(re.sub(r"\D", "", stem) or -1)):
+                return _xbox_bank(s, ps2_name, mod=True)
+        except ValueError:
+            pass
     found = {}
     for a in g.archives:
         for n in g.archives[a].get('names', []):
@@ -1054,7 +1103,7 @@ def _xbox_bank(s, ps2_name, mod=False):
     return bank
 
 
-def character_parts(bundle, dave, stem, lod=0):
+def character_parts(bundle, dave, stem, lod=0, head=None):
     """Which MOD0 chunks make up this character, at the requested detail.
 
     A character is NOT four LODs. `mrd_lods.rsc` holds `mrd_lod_01`,
@@ -1064,6 +1113,10 @@ def character_parts(bundle, dave, stem, lod=0):
     head. The `.rnt` manifest names them, so use it.
 
     Returns [(chunk_index, name)]: one body LOD plus every accessory.
+
+    head: for a body of several heads (sev_hd1 .. sev_hd7), which one (1 on; an .enm's WhichHead is 0-based, so
+    WhichHead + 1): a level's own Jessie2 is WhichHead 4, sev_hd5, no hat -- the cutscene viewer drew every one with
+    hd1 and its hat (the user, 2026-12-17). A hat of one head (hat_sev_hd1_lod_01) only goes with that head.
     """
     from .rsc import parse_rnt
     names = {}
@@ -1084,8 +1137,13 @@ def character_parts(bundle, dave, stem, lod=0):
     for i in mods:
         nm = names.get(i) or ""
         low = nm.lower()
-        if "_hd" in low:                                   # a body of several heads (the Governor's men): the first one's
-            if "_hd1_" in low and ("_lod_" not in low or low.endswith("_lod_01")):
+        hd = re.search(r"_hd(\d+)", low)
+        want_hd = "_hd%d_" % (head or 1)
+        if hd and low.startswith("hat"):                   # a hat of one head (hat_sev_hd1): with it alone
+            if want_hd in low:
+                extras.append((i, nm))
+        elif "_hd" in low:                                 # a body of several heads (the Governor's men): the one asked for
+            if want_hd in low and ("_lod_" not in low or low.endswith("_lod_01")):
                 extras.append((i, nm))
         elif "_lod_" in low and not low.startswith("hat"):
             bodies.append((i, nm))
@@ -1434,6 +1492,19 @@ class Studio:
             self._pending = PendingRebuilds(os.path.join(data_editor_home(self.modded_path), "pending"))
         return self._pending
 
+    def _clean_swat(self, name):
+        """A SWAT.DAT file of the clean disc, also while the discs are handed over (PCSX2, a build)."""
+        g = self.vanilla
+        if g is not None:
+            return g.read("SWAT.DAT", name)
+        g = Game(self.vanilla_path, writable=False)
+        try:
+            return g.read("SWAT.DAT", name)
+        finally:
+            close = getattr(g, "close", None)
+            if close:
+                close()
+
     def rebuild_pending(self, progress=None):
         """Rebuild every archive with queued edits, each once with all of them.
         [archive] done."""
@@ -1473,6 +1544,8 @@ class Studio:
                 self.game = None
                 self.note(self._locked_reason())
             self.vanilla = Game(self.vanilla_path, writable=False)
+            from . import zombie_swing_blob as _ZS             # the zombies' clips stand on the disc's own steps
+            _ZS.READ = self._clean_swat
             self._levels = {}
             self._side_store = {}           # its archives belonged to the discs just closed (2026-11-29)
             old = self.journal
@@ -1625,15 +1698,61 @@ class Studio:
         return found
 
     def _mods_folder_of(self, archive):
-        """The mods folder of a level the working disc has not, or None."""
+        """The mods folder of a level the disc the editor reads has not, or None.
+
+        That disc is the game picked's (Studio.disc): the working disc with Game: PS2, the unedited one with Game: Xbox
+        (the PS2 working disc is never read then). A new level a PS2 build has put on the working disc is still shown
+        from its mods folder with Game: Xbox (Studio.level), so its edits go there too -- they went to the Xbox layer,
+        which the editor does not show, and every move of a model on it said KeyError "not on disc" (the unedited
+        disc has no copy to measure from: the user's Mansion, lvls_m2/mantomb2.dat, 2026-12-24)."""
         try:
-            src = self.game or self.vanilla
+            src = self.vanilla if (self.vanilla is not None and self._xbox_side()) else (self.game or self.vanilla)
             if archive.upper() in {a.upper() for a in src.archives()}:
                 return None
         except Exception:                                   # noqa: BLE001
             return None
         from . import collcreate as _cc
         return _cc.mods_folder(_data_editor_for(self), archive)
+
+    def _stockless_folder(self, archive):
+        """The mods folder of a new level the unedited disc has no copy of (made by the Studio / the add-on, or one of
+        the Xbox game's own), when it holds the level's model bundle; else None. A reshape of its models cannot be
+        measured from the unedited disc ("not on disc"), so it is made from the folder's bundles (modeladd.reshape)."""
+        folder = self._mods_folder_of(archive)
+        if folder:
+            return folder
+        try:
+            if archive.upper() in {a.upper() for a in self.vanilla.archives()}:
+                return None
+        except Exception:                                   # noqa: BLE001
+            return None
+        from . import collcreate as _cc
+        st = _cc.folder_store(_data_editor_for(self), archive)
+        return st.folder if st is not None else None
+
+    def _folder_only_file(self, archive, filename):
+        """The mods folder of a new level on the PS2 working disc (a PS2 build put it there) for a file of it that only
+        the folder holds -- its Xbox files (.xrsc, .xznes), which the PS2 disc never gets -- else None. A reshape of
+        one of its models moves both bundles, one Ctrl+Z: the .rsc on the disc, the .xrsc in the folder."""
+        try:
+            if self.game is None or self.vanilla is None:
+                return None
+            arc = archive.upper()
+            if arc in {a.upper() for a in self.vanilla.archives()} or \
+                    arc not in {a.upper() for a in self.game.archives()}:
+                return None
+            from . import collcreate as _cc
+            folder = _cc.mods_folder(_data_editor_for(self), archive)
+            name = filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if not folder or name not in {f.lower() for f in os.listdir(folder)}:
+                return None
+            try:
+                self.game.archive(archive).find(filename)
+                return None                                 # the disc has it: the disc's copy is the one edited
+            except KeyError:
+                return folder
+        except Exception:                                   # noqa: BLE001
+            return None
 
     def _mods_only_view(self, archive, filename):
         """A file of a mods folder level as the editor shows it (the cache's PS2 copy for an Xbox-only one)."""
@@ -1729,7 +1848,7 @@ class Studio:
                         group = group or self.journal.new_group()
                         self.write(other, oname, merged, label, group, grow, _mirror_mp=False)
                         self._drop_level(other)
-        folder = self._mods_folder_of(archive)
+        folder = self._mods_folder_of(archive) or self._folder_only_file(archive, filename)
         if folder:
             with self.lock:
                 key = (archive, filename)
@@ -1739,9 +1858,25 @@ class Studio:
                     before = self._mods_only_view(archive, filename)
                     # a file the edit makes (a model import's new zone file): b"" -- undone, it goes again
                     self.journal.bases[key] = before if before is not None else b""
+                last = next((e for e in reversed(self.journal.entries) if e.key == key), None)
+                outside = None
+                if last is not None:
+                    outside = self._mods_only_view(archive, filename)
+                    if outside == last.data:
+                        outside = None
                 self._mods_only_write(folder, filename, data)
-                self.journal.record(archive, filename, data, label, group)
+                self.journal.record(archive, filename, data, label, group).before = outside
                 self._drop_level(archive)
+                if self._xbox_side():
+                    # an older Xbox-layer copy of the file (from before the level was shown from this folder) would
+                    # be what the Xbox build takes instead of this edit, which was made on the folder's copy
+                    try:
+                        L = self._xbox_layer()
+                        if L is not None and L.get(archive, filename) is not None:
+                            L.drop(archive, filename)
+                            self._side_cache_clear()
+                    except Exception:                       # noqa: BLE001
+                        pass
                 return len(data), len(data)
         if self._xbox_side():
             # Game: Xbox picked: the edit goes to the mod's .dat folder only (the PS2 working disc gets it at the next
@@ -1897,7 +2032,7 @@ class Studio:
         if cur is not None and getattr(cur, "side", None) == "xbox" and not self._mods_folder_of(archive):
             self._xbox_raw(archive, filename, data)
             return
-        folder = self._mods_folder_of(archive)
+        folder = self._mods_folder_of(archive) or self._folder_only_file(archive, filename)
         if folder:
             self._mods_only_write(folder, filename, data)
             self._drop_level(archive)
@@ -2547,6 +2682,14 @@ class Studio:
         drive 52, so srd_load_a.anim sat behind 108 exact-length strangers and
         opened on bdg.skel. The game plays Red's animation on Red.
         """
+        try:                                                # a clip made in the Studio: its template's character
+            from . import animnew as _AN
+            de = _data_editor_for(self)
+            t = _AN.template_of(de.home, archive, clip_name) if de is not None else None
+            if t:
+                clip_name = t
+        except Exception:                                   # noqa: BLE001
+            pass
         idx = self.skeleton_index(archive)
         prefix = self.canonical_prefix(archive, want, clip_name)
         names = self.skeleton_names(archive)
@@ -3401,7 +3544,8 @@ class Studio:
         # so release everything for the duration of the run. The next API
         # call reopens automatically.
         self.close()
-        proc = subprocess.Popen([self.pcsx2, "-fastboot", "-nogui", self.modded_path])
+        from . import system
+        proc = system.start([self.pcsx2, "-fastboot", "-nogui", self.modded_path])
         self.note("launched PCSX2 for boot test (%ds)" % seconds)
         time.sleep(seconds)
         try:
@@ -4004,7 +4148,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as ex:
                 return self._send(404, dict(error=str(ex)))
             stem = name[:-9] if name.endswith("_lods.rsc") else name
-            picks = character_parts(bundle, s.disc.archive(arc), stem, lod)
+            picks = character_parts(bundle, s.disc.archive(arc), stem, lod, int(one("head", "0") or 0) or None)
             if not picks:
                 return self._send(404, dict(error="%s has no models" % name))
             lods = getattr(picks, "body_count", 1)
@@ -4501,6 +4645,7 @@ class Handler(BaseHTTPRequestHandler):
             out["area"] = lvl.area
             out["areas"] = [dict(rsc=a, name=area_stem(a))
                             for a in lvl.areas()]
+            out["own"] = bool(s._stockless_folder(arc))     # a level of the user's own: its moves go another way
             # the level's exits (doorwork): their AI room boxes drawn as "Level exit" (2026-12-09: an exit was an
             # unmarked AI room, often hidden, so it "did not show up")
             try:
@@ -4844,7 +4989,20 @@ class Handler(BaseHTTPRequestHandler):
             if not name:
                 banks = sorted(e.name for e in s.disc.archive(arc)
                                if e.name.lower().endswith(".bd"))
-                return self._send(200, dict(archive=arc, banks=banks))
+                # banks made in the Studio (sndbanks) waiting in the mod's BANKS.DAT folder for the next build
+                from . import sndbanks
+                have = {b.lower() for b in banks}
+                made = sndbanks.made(_data_editor_for(s))
+                for b in made:
+                    n = "snd_%d.bd" % b
+                    if n not in have:
+                        try:
+                            if _bank_read(s, arc, n):
+                                banks.append(n)
+                        except Exception:                       # noqa: BLE001
+                            pass
+                return self._send(200, dict(archive=arc, banks=banks,
+                                            made=[dict(bank=b, **v) for b, v in sorted(made.items())]))
             try:
                 data = _bank_read(s, arc, name)
             except Exception as ex:
@@ -4898,8 +5056,15 @@ class Handler(BaseHTTPRequestHandler):
                 ps2 = {e.name.lower()[:-3] for e in s.vanilla.archive("BANKS.DAT") if e.name.lower().endswith(".bd")}
             except Exception:                                  # noqa: BLE001
                 ps2 = set()
+            from . import sndbanks
+            made = sndbanks.made(_data_editor(s))
+            for b in made:                         # made in the Studio: the mod's own (Master) copy
+                if _xbox_mod_bank_data(s, "snd_%d.bd" % b) is not None:
+                    stems.add("snd_%d" % b)
+                    ps2.add("snd_%d" % b)
             banks = sorted(st + ".bd" for st in stems)
-            return self._send(200, {"ok": True, "banks": banks, "xbox_only": sorted(st + ".bd" for st in stems - ps2)})
+            return self._send(200, {"ok": True, "banks": banks, "xbox_only": sorted(st + ".bd" for st in stems - ps2),
+                                    "made": [dict(bank=b, **v) for b, v in sorted(made.items())]})
 
         if route == "xsound_list":
             # Media > Audio: the Xbox game's own sounds of a bank (rdrstudio/xsound.py), named from its .td, stereo
@@ -5148,6 +5313,22 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as ex:                         # noqa: BLE001
                 return self._send(200, {"error": str(ex), "characters": [], "anims": []})
 
+        if route == "anim_added":
+            # the animations the Studio added (animnew.added): Animations offers to delete those
+            from . import animnew as _AN
+            de = _data_editor_for(s)
+            return self._send(200, {"added": _AN.added(de.home) if de is not None else {}})
+
+        if route == "load_show_sounds":
+            # Level > Load screen > Sounds: its animations' sound keyframes, named (loadhold.sounds_info)
+            from . import loadhold as _lh
+            try:
+                if one("list") is not None:
+                    return self._send(200, {"list": int(one("list")), "sounds": _lh.sound_list(s, int(one("list")))})
+                return self._send(200, _lh.sounds_info(s, one("archive") or ""))
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, {"error": str(ex)})
+
         if route == "load_hold":
             # Level > Load screen: a single player level's load screen time (loadhold.py)
             from . import loadhold as _lh
@@ -5162,6 +5343,39 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return self._send(200, _lp.preview(s, one("archive") or "", one("code") or None, one("clip") or None,
                                                     one("clip_end") or None))
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, {"error": str(ex)})
+
+        if route == "load_show_actor":
+            # Level > Load screen preview: an extra character's files (loadhold.actor_files)
+            from . import loadhold as _lh
+            try:
+                return self._send(200, _lh.actor_files(s, one("code") or "", one("clip") or ""))
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, {"error": str(ex)})
+
+        if route == "track_speeds":
+            # 3D editor > Track...: the speeds the level's scripts set (trackspeed.py)
+            from . import trackspeed as _ts
+            try:
+                return self._send(200, {"speeds": _ts.listing(s, one("archive") or "")})
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, {"error": str(ex), "speeds": []})
+
+        if route == "load_show_room":
+            # Level > Load screen: whether the PS2 level has the memory for these extras (loadhold.ps2_room)
+            from . import loadhold as _lh
+            try:
+                import json as _json
+                return self._send(200, {"room": _lh.ps2_room(s, one("archive") or "", _json.loads(one("extras") or "{}"))})
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(200, {"error": str(ex)})
+
+        if route == "load_show_props":
+            # Level > Load screen: the models a prop can be (loadhold.prop_models)
+            from . import loadhold as _lh
+            try:
+                return self._send(200, {"props": _lh.prop_models(s)})
             except Exception as ex:                         # noqa: BLE001
                 return self._send(200, {"error": str(ex)})
 
@@ -5763,10 +5977,17 @@ class Handler(BaseHTTPRequestHandler):
                 ascii="".join(chr(c) if 32 <= c < 127 else "." for c in window),
                 strings=strings))
 
+        if route == "custom_anims":
+            # Animations > Custom animations (2026-12-22, the user): the Studio's own clips (the zombies')
+            from . import zombie_swing_blob as _ZS
+            return self._send(200, {"clips": sorted(_ZS.clips())})
+
         if route == "file.bin":
             # Raw export of any file on the disc.
             arc, name = one("archive"), one("name")
-            data = s.disc.archive(arc).read(name)
+            data = _custom_clip(name) if _custom_clip(name) is not None and arc.upper() == "SWAT.DAT" else None
+            if data is None:
+                data = s.disc.archive(arc).read(name)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Disposition",
@@ -5999,6 +6220,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+
+        if route == "level_blenders":                      # which Blenders there are to make a .blend with
+            from . import blendlevel as BL
+            return self._send(200, dict(versions=[v for v, _p in BL.blenders()]))
 
         if route == "level_export":
             # A WHOLE level as one OBJ + MTL + textures, zipped.
@@ -6430,7 +6655,8 @@ class Handler(BaseHTTPRequestHandler):
         if route == "pup_prop":
             # a thing a show moves (a rifle, a bag): its model with its pictures, for the viewers
             got = _prop_model(s, one("name", ""))
-            return self._send(200 if got else 404, got or {"error": "no such model"})
+            why = getattr(s, "_prop_model_errors", {}).get(one("name", ""), "")
+            return self._send(200 if got else 404, got or {"error": "no such model", "why": why})
 
         if route == "cutscenes":
             # Level > Cutscenes: the pre-rendered movies that can play as their shows, every show, and what is chosen
@@ -6454,6 +6680,41 @@ class Handler(BaseHTTPRequestHandler):
                         level=e["new"].get("level") or "", people=sum(a["kind"] == "character" for a in e.get("added") or []))
                    for n, e in sorted(st["edits"].items()) if e.get("new")]))
 
+        if route in ("videos", "movie_watch.mp4"):
+            # Media > Videos/Pictures: both games' movies, watched (movieroutes.py, movies.py)
+            from . import movieroutes as MR
+            return MR.get(self, s, route, q)
+
+        if route == "show_fx":
+            # a show's effects for the viewer (showfx.py): each effect track's emitters and particle systems
+            from . import pupshow as PS
+            from . import showfx as FX
+            show = one("show", "")
+            try:
+                cast = PS.parse_cast(s.disc.read(PS.TRACK_ARCHIVE, show + ".csv").decode("latin-1"))
+            except Exception:                              # noqa: BLE001
+                return self._send(200, dict(ok=True, effects=[]))
+            level = PS.place_of(show)[0]
+            arc = (_area_archive(s, level) if level else None) or PS.TRACK_ARCHIVE
+            names = {}
+            for a in (arc, PS.TRACK_ARCHIVE):
+                try:
+                    names[a] = {e.name.lower(): e.name for e in s.disc.archive(a)}
+                except Exception:                          # noqa: BLE001
+                    names[a] = {}
+
+            def read(n):
+                for a in (arc, PS.TRACK_ARCHIVE):
+                    real = names[a].get(n.lower())
+                    if real:
+                        try:
+                            return s.disc.read(a, real)
+                        except Exception:                  # noqa: BLE001
+                            continue
+                return None
+            rows = [(t, who, kind) for t, (who, kind, _sk) in cast.items()]
+            return self._send(200, dict(ok=True, archive=arc, effects=FX.effects(read, rows)))
+
         if route == "cut_choices":
             # what a cutscene can be given: the game's characters, weapons and things, animations, sounds and levels
             return self._send(200, dict(ok=True, **_cut_choices(s)))
@@ -6476,14 +6737,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": str(ex)})
             names = {e.name.lower() for e in s.disc.archive(PS.TRACK_ARCHIVE)}
             known = {n[:-5] for n in names if n.endswith(".skel") and n[:-5] + "_lods.rsc" in names}
+            people = _show_people(s, show)
             rows, off = [], 0
             for n, cnt in tracks:
                 kind = PS.kind_of(n, cnt, cast)
                 who = cast.get(n, ("", "", ""))[0]
                 if kind == "prop" and not who:             # no list with it: its model by the track's own name (rfl02 -> rfl)
                     who = re.sub(r"\d+$", "", n.lower()) + "_lod_01"
-                rows.append(dict(name=n, floats=cnt, offset=off, kind=kind, actor=who,
-                                 code=mine.get(n) or RT.code_of(n, known) if kind == "character" else None))
+                code, head = None, None
+                if kind == "character":
+                    # the character the cast's name is in the level that plays it (its .enm: Type, WhichHead) -- the
+                    # Sev men's tracks are sev_01, sev02 .., no character's code
+                    typ, wh = people.get((who or "").lower(), (None, None))
+                    code = mine.get(n) or (typ if typ in known else None) or RT.code_of(n, known)
+                    head = wh + 1 if wh is not None and code == typ and n not in mine else None
+                rows.append(dict(name=n, floats=cnt, offset=off, kind=kind, actor=who, code=code, head=head))
                 off += cnt
             talking = None
             for r in rows:                                 # whose face a facial track is: by the list's name, else its own
@@ -6618,7 +6886,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data = s.disc.read(arc, name)
             except Exception as ex:
-                return self._send(404, {"error": str(ex)})
+                data = _custom_clip(name) if arc.upper() == "SWAT.DAT" else None   # (the Studio's own clips)
+                if data is None:
+                    return self._send(404, {"error": str(ex)})
             magic = A.magic_of(data)
             # `magic` is bytes, and bytes are not JSON. Serialising it raw
             # made every ok=False reply below a 500, so all 182 uncompressed
@@ -6774,9 +7044,13 @@ class Handler(BaseHTTPRequestHandler):
             # that instead -- files are named lvl_<area>_<thing>.<ext>.
             stem = (lvl.area or lvl.rsc_name or "").rsplit(".", 1)[0].lower()
             groups = []
+            try:
+                on_disc = list(s.disc.archive(lvl.archive))
+            except KeyError:                    # a brand new level, not on the disc before its first build
+                on_disc = []
             for title, exts in ENV_GROUPS:
                 rows = []
-                for e in s.disc.archive(lvl.archive):
+                for e in on_disc:
                     if e.ext not in exts:
                         continue
                     # Prefer this area's own files; a Brimstone archive
@@ -7031,8 +7305,95 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionAbortedError):
             pass
 
+    def _anim_fbx(self, parsed):
+        from . import animbatch as AB, fbxanim as FA
+        q = urllib.parse.parse_qs(parsed.query)
+        one = lambda k: (q.get(k) or [None])[0]                      # noqa: E731
+        s = self.studio
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            data = self.rfile.read(n) if n > 0 else b""
+            if not data:
+                raise FA.FbxError("no FBX was sent")
+            arc, name = one("archive"), one("name")
+            with s.lock:
+                s.ensure_open()
+                if arc == PUP_ARC:                                    # a cutscene's part
+                    from . import pupshow as PS
+                    _t, _s, cnt, frm, _f, flat, _o = _pup_clip(s, name)
+                    arc2, raw_bytes = PS.TRACK_ARCHIVE, PS.raw_anim(cnt, frm, flat)
+                else:
+                    arc2, raw_bytes = arc, s.disc.read(arc, name)
+                a = AB.decode_clip(raw_bytes, name)
+                ref = AB.clip_to_bvh(s, arc2, name, skeleton=one("skeleton"), euler="YZX", a=a)["text"]
+            keys, fps = FA.clip_rate(ref)
+            new = one("new") == "1"
+            if new:
+                keys, fps = 0, 30.0                                   # a new clip: the FBX's own length, 30 a second
+            raw, rep = FA.to_bvh(data, ref, keys, fps, new=new)
+            text, m = FA.remap(raw, ref, new=new)
+            m["missing"], m["extra"] = rep.get("missing") or [], rep.get("extra") or []
+        except FA.FbxError as ex:
+            return self._send(200, dict(ok=False, error_text=str(ex)))
+        except Exception as ex:                                       # noqa: BLE001
+            return self._send(200, dict(ok=False, error_text="%s: %s" % (type(ex).__name__, ex)))
+        if rep.get("retarget"):
+            notes = ["retargeted: the FBX's armature %s is another program's humanoid -- %d of the clip's bones follow "
+                     "its bones (turned from their own rest, its T-pose lined up with the game's), the rest follow "
+                     "their parents" % (rep.get("armature"), len(rep.get("mapped") or []))]
+            m["missing"], m["extra"] = [], []
+        else:
+            notes = ["%d of the clip's %d bones from the FBX's armature %s" % (m["matched"],
+                                                                              m["matched"] + len(m["missing"]),
+                                                                              rep.get("armature"))]
+        ch = rep.get("changed")
+        if ch is not None and not new:
+            notes.append(("moved differently from the clip: %s" % ", ".join(ch[:14]) + (" ..." if len(ch) > 14 else ""))
+                         if ch else "no bone moves differently from the clip")
+            notes.append("the other bones keep the clip's exact values (an FBX's curves wobble a little)")
+        if m["missing"]:
+            notes.append("kept as the clip has them (not in the FBX): " + ", ".join(m["missing"][:12])
+                         + (" ..." if len(m["missing"]) > 12 else ""))
+        if m["extra"]:
+            notes.append("FBX bones the clip has not, left out: " + ", ".join(m["extra"][:12])
+                         + (" ..." if len(m["extra"]) > 12 else ""))
+        if rep.get("rest"):
+            notes.append("its rest pose is %s%s" % (rep["rest"] if "game" in rep["rest"] else
+                                                     "a pose of the clip (%s): its bones taken as the clip's own"
+                                                     % rep["rest"], (" -- but %.0f cm off on average: this FBX is not on the "
+                         "game's skeleton, the motion may be off" % (100 * rep["rest_miss"])) if rep.get("rest_miss", 0) > 0.05
+                         else ""))
+        src_s = rep.get("source_frames", 0) / (rep.get("source_fps") or 30.0)
+        notes.append("sampled at %g a second for %s %d keys (the FBX: %d frames at %g a second, %.2f s)%s"
+                     % (fps, "the new clip's" if new else "the clip's", rep.get("keys") or keys,
+                        rep.get("source_frames", 0), rep.get("source_fps", 0), src_s,
+                        "; its last pose held for %d key(s)" % rep["held"] if rep.get("held") else ""))
+        return self._send(200, dict(ok=True, bvh=text, notes=notes, zup=True))
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/anim_fbx":
+            # an .fbx's animation as a BVH of this clip (fbxanim.py): Blender reads the FBX in the background; the BVH
+            # then goes through anim_import like any other (2026-12-17)
+            return self._anim_fbx(parsed)
+        if parsed.path == "/api/level_blend":
+            # the 3D editor's level with all its objects (.glb) -> a Blender project in collections (blendlevel.py, 2026-12-29)
+            from . import blendlevel as BL
+            q = urllib.parse.parse_qs(parsed.query)
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                out, fname, said = BL.make(self.rfile.read(n) if n > 0 else b"", (q.get("name") or ["level"])[0],
+                                           (q.get("blender") or [""])[0])
+            except Exception as ex:                        # noqa: BLE001
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+            return self._send_body(out, "application/octet-stream", {"X-RDR-File": fname, "X-RDR-Said": said})
+        if parsed.path in ("/api/movie_replace", "/api/movie_restore"):
+            # the body is a video's bytes, not JSON (movieroutes.py)
+            from . import movieroutes as MR
+            try:
+                return MR.post(self, self.studio, parsed)
+            except Exception as ex:                        # noqa: BLE001
+                return self._send(200, dict(ok=False, error_text=str(ex)))
         try:
             # `play` hands the disc over itself; opening it first only to
             # close it again is pointless and widens the race.
@@ -7062,7 +7423,13 @@ class Handler(BaseHTTPRequestHandler):
                 # (Game: Xbox picked: edits go to the mod, not the PS2 disc -- taking it from PCSX2 on every request
                 # re-opened both discs each time and the next request read from closed files: 2026-11-29)
                 self.studio.ensure_open(force=True)
-            return self._api_post(parsed.path[5:], self._body())
+            body = self._body()
+            from . import journal as _jr
+            _jr._JOIN.token = str(body.get("join") or "") if isinstance(body, dict) else ""
+            try:
+                return self._api_post(parsed.path[5:], body)
+            finally:
+                _jr._JOIN.token = ""
         except Exception as ex:
             import traceback
             traceback.print_exc()
@@ -7076,6 +7443,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if route.startswith("de_"):
             return self._de_post(route, body)
+
+        if route in ("geom_moves", "geom_set_query", "object_groups_query", "object_groups"):
+            from . import geommoves
+            return geommoves.post(self, s, route, body)
 
         if route.startswith("ai_logic_"):
             from . import ailogic as _ai
@@ -7501,6 +7872,9 @@ class Handler(BaseHTTPRequestHandler):
             grow = bool(body.get("grow"))
             lvl = s.level(body["archive"], manifest=body.get("manifest"),
                           area=body.get("area"))
+            for c in body["changes"]:       # (numbers shift when a build puts the zombie pieces in again: by name then)
+                if c.get("name"):
+                    c["uid"] = lvl.uid_named(int(c["uid"]), c.pop("name"), c.pop("kind", None))
             # Model + collision are ONE thing: a moved model's linked
             # collision shell moves by the same delta, server-side, in this
             # same undo step (no client opt-in).
@@ -7945,7 +8319,7 @@ class Handler(BaseHTTPRequestHandler):
             # transform below now moves the spheres through the same maths.
             lvl = s.level(body["archive"], area=body.get("area"))
             chunk = int(body["chunk"])
-            if s._mods_folder_of(body["archive"]):
+            if s._stockless_folder(body["archive"]):
                 # a level only the mods folder has: no unedited copy -- the total since this session first
                 # reshaped it (modeladd.reshape keeps that), 2026-11-18
                 from . import modeladd as MA
@@ -8020,7 +8394,7 @@ class Handler(BaseHTTPRequestHandler):
             # transform below now moves the spheres through the same maths.
             lvl = s.level(body["archive"], area=body.get("area"))
             chunk = int(body["chunk"])
-            if s._mods_folder_of(body["archive"]):
+            if s._stockless_folder(body["archive"]):
                 # A level only the mods folder has (a new level, a model placed from another level): the unedited
                 # disc has none of it ("not on disc"). Rebuilt from its own bundles, PS2 and Xbox, with its
                 # collision shell taking the same move/turn/scale -- one Ctrl+Z (modeladd.reshape, 2026-11-18).
@@ -8098,6 +8472,8 @@ class Handler(BaseHTTPRequestHandler):
                             out = boundmove.rotate_y(
                                 out, math.radians(float(step.get("deg", 0))),
                                 about=about)
+                        elif k == "tilt":
+                            out = boundmove.tilt(out, float(step.get("x", 0)), float(step.get("z", 0)), about=about)
                         else:
                             return self._send(400,
                                               {"error": "unknown op %r" % k})
@@ -8175,6 +8551,11 @@ class Handler(BaseHTTPRequestHandler):
                         lambda x, y, z: (ax + (x - ax) * ca + (z - az) * sa,
                                          y,
                                          az - (x - ax) * sa + (z - az) * ca))
+                elif kind == "tilt":
+                    from . import turn3
+                    rx, rz = float(step.get("x", 0)), float(step.get("z", 0))
+                    out = geomedit.tilt(out, mm, rx, rz, about=about)
+                    out = geomedit.move_spheres(out, parts, turn3.about(turn3.tilt(rx, rz), about))
                 else:
                     return self._send(400, {"error": "unknown op %r" % kind})
                 # Each step reads the positions the previous one wrote.
@@ -8242,7 +8623,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {
                     "error": "mass_edit is for a selection of 2 or more; use "
                              "geom_edit for a single chunk"})
-            if s._mods_folder_of(body["archive"]):
+            if s._stockless_folder(body["archive"]):
                 # a level only the mods folder has: every model (and its collision) about one pivot, on every
                 # bundle, one Ctrl+Z (modeladd.reshape; the values are a change from now) -- 2026-11-18
                 from . import modeladd as MA, collcreate as CC
@@ -8846,10 +9227,14 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     nat = body.get("native") or {}
                     tris, mats, texs = MA.from_native(nat.get("filename") or "", _b64.b64decode(nat.get("data") or ""))
-                tris = MA.place(tris, [float(v) for v in body.get("pos") or (0, 0, 0)], float(body.get("turn") or 0),
-                                float(body.get("scale") or 1), bool(body.get("keep_place")))
                 from . import movingpart as MP
                 motion = MP.clean_motion(body.get("motion"))
+                at = ([float(v) for v in body.get("pos") or (0, 0, 0)], float(body.get("turn") or 0),
+                      float(body.get("scale") or 1), bool(body.get("keep_place")))
+                if motion and motion["kind"] == "clip" and motion.get("matrices"):
+                    # the file's own animation moves with the model into the level (2026-12-17)
+                    motion["world"] = MP.clip_to_world(motion.pop("matrices"), MA.place_matrix(tris, *at))
+                tris = MA.place(tris, *at)
                 r = MA.add_to_level(s, arc, tris, mats, texs, body.get("name") or "custom",
                                     bool(body.get("collision", True)), body.get("manifest"), body.get("area"),
                                     motion=motion)
@@ -8861,6 +9246,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, dict(ok=False, error_text=str(ex)))
             s.note("%s: model %s added (%d triangles)%s" % (arc, r["name"], r["triangles"],
                                                             (", " + r["motion"]) if r.get("motion") else ""))
+            return self._send(200, dict(ok=True, **r))
+
+        if route == "model_skybox":
+            # a model made the level's sky (it follows the player) or back: its zone renamed (modeladd.set_skybox)
+            from . import collcreate as CC, modeladd as MA
+            arc = body["archive"]
+            try:
+                lvl = s.level(arc, manifest=body.get("manifest"), area=body.get("area"))
+                r = MA.set_skybox(s, arc, lvl, str(body.get("zone") or ""), bool(body.get("on")))
+            except (MA.ModelError, CC.CollError, KeyError, ValueError, TypeError) as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
             return self._send(200, dict(ok=True, **r))
 
         if route == "model_motion":
@@ -8904,6 +9300,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, dict(ok=False, error_text=(
                     "Every model here has collision already (%d skipped): nothing to generate" % skipped) if skipped
                     else "This level has no models to make collision from"))
+            simple_note = ""
+            if body.get("simple", True):   # props as boxes, flat pieces as slabs (2026-12-25)
+                try:
+                    box_max = max(0.0, min(50.0, float(body.get("box_max") if body.get("box_max") is not None else 6.0)))
+                except (TypeError, ValueError):
+                    box_max = 6.0
+                smooth = bool(body.get("smooth", True))   # (smooth outlines, stairs as ramps: 2026-12-25)
+                st_ = (CA.smooth_triangles(lvl, box_max=box_max, ramps=bool(body.get("ramps", True))) if smooth
+                       else CA.simple_triangles(lvl, box_max=box_max))
+                if st_:
+                    tris = st_
+                    b_, sl_, k_ = getattr(lvl, "_autogen_simple", (0, 0, 0))
+                    simple_note = "%d model(s) as boxes, %d as slabs, %d with their own faces" % (b_, sl_, k_)
+                    if smooth:
+                        n_, m_, r_ = getattr(lvl, "_autogen_smooth", (0, 0, 0))
+                        simple_note += "; %d small model(s) merged into %d smooth outline(s), %d stair(s) as ramps" % (n_, m_, r_)
+                        cell = min(cell, 0.05)   # (welding only: the rounded corners kept)
             verts, faces = CA.simplify(tris, cell)
             parts = CA.shells(verts, faces, tile)
             store = CC.folder_store(_data_editor_for(s), arc)
@@ -8932,6 +9345,7 @@ class Handler(BaseHTTPRequestHandler):
             s.note("%s: auto collision, %d shells (%d faces from %d model triangles)" % (arc, len(names), len(faces),
                                                                                         len(tris)))
             return self._send(200, dict(ok=True, shells=len(names), faces=len(faces), source=len(tris), removed=removed,
+                                        simple=simple_note,
                                         where="journal" if (store.kind == "disc" or store.writer) else "folder"))
 
         if route == "navpath_generate":
@@ -8944,6 +9358,8 @@ class Handler(BaseHTTPRequestHandler):
             g = lvl.geometry()
             tris = []
             for m in g.get("meshes", []):
+                if re.match(r"(?i)^bound_sky", str(m.get("name") or "")):
+                    continue                    # (a sky dome's collision is no ground: a whole network went on it)
                 P, I = m["positions"], m["indices"]
                 vs = [tuple(P[k:k + 3]) for k in range(0, len(P), 3)]
                 tris += [(vs[I[k]], vs[I[k + 1]], vs[I[k + 2]]) for k in range(0, len(I), 3)]
@@ -9216,7 +9632,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, SD.set_options(s, body["archive"], o.get("index"), o.get("after_done"),
                                                           o.get("set_var"), o.get("if_var"), o.get("character"),
                                                           o.get("weapons"), o.get("keep_bank"), o.get("conds"),
-                                                          o.get("ck_restart"), o.get("ck_retry")))
+                                                          o.get("ck_restart"), o.get("ck_retry"),
+                                                          o.get("stack_ammo"), o.get("say"), o.get("say_shut")))
                 if body.get("choices"):                         # what a door there can wait for (who, AI states, flags)
                     return self._send(200, SD.cond_choices(s, body["archive"], body["choices"]))
                 if body.get("remove") is not None:
@@ -9260,6 +9677,164 @@ class Handler(BaseHTTPRequestHandler):
             except (DW.DoorError, KeyError, ValueError) as ex:
                 return self._send(200, dict(ok=False, error_text=str(ex)))
 
+        if route == "car_link":
+            # A zone linked to its train car, or unlinked (2026-12-18, the user: "start on the train car .veh
+            # editor"): the car's own .veh lists NumDamageZones / NumWindows / NumZoneGuns. The game's train manager
+            # looks each name up as zone_<name>_<NN> (NN = which copy of the car) and HANGS if one is missing, so
+            # only a zone from the car's own files whose every copy exists is accepted. body: archive, zone,
+            # list ("" = in none). One undo step.
+            from . import levelmeta
+            from . import doorwork as _DW
+            arc, zone, lst = body.get("archive"), (body.get("zone") or "").strip(), (body.get("list") or "").strip()
+            if not arc or not zone:
+                return self._send(200, dict(ok=False, error_text="archive and zone are needed"))
+            if lst and lst not in levelmeta.CAR_LISTS:
+                return self._send(200, dict(ok=False, error_text="unknown list " + lst))
+            lvl = s.level(arc, area=body.get("area") or None)
+            src = _LevelFiles(lvl, s) if s._mods_folder_of(arc) else s.disc
+            node = next((n for n in lvl.nodes if n.kind == "zone" and n.name.lower() == zone.lower()), None)
+            if node is None:
+                return self._send(200, dict(ok=False, error_text="%s is not a zone of %s" % (zone, arc)))
+            cars = levelmeta.train_cars(src, arc)
+            mod = re.sub(r"\.[a-z0-9]+$", "", (node.source or "").lower())
+            car = cars.get(mod)
+            if car is None:
+                return self._send(200, dict(ok=False, error_text="%s is not in a train car's own files" % zone))
+            m = re.match(r"(?i)zone_(.+)_(\d\d)$", zone)
+            if not m:
+                return self._send(200, dict(ok=False, error_text="the game finds a car's zones as zone_<name>_01; %s is not named like that" % zone))
+            short = m.group(1)
+            if lst:
+                have = {n.name.lower() for n in lvl.nodes if n.kind == "zone"}
+                missing = ["zone_%s_%02d" % (short, k) for k in range(1, max(1, car["count"]) + 1)
+                           if ("zone_%s_%02d" % (short, k)).lower() not in have]
+                if missing:
+                    return self._send(200, dict(ok=False, error_text=(
+                        "the train has %d of this car, so the game looks for %s too; without it the level would "
+                        "hang at the start" % (car["count"], ", ".join(missing)))))
+            lists = {k: [x for x in v if x.lower() != short.lower()] for k, v in car["lists"].items()}
+            if lst:
+                lists[lst].append(short)
+            if lists == car["lists"]:
+                return self._send(200, dict(ok=True, zone=zone, list=lst, car=mod, written=[]))
+            raw = levelmeta._raw(src, arc, car["file"])
+            group = s.journal.new_group()
+            _DW._put(s, arc, car["file"], levelmeta.car_text(raw, lists),
+                     ("link %s to %s as %s" % (short, mod, lst)) if lst else "unlink %s from %s" % (short, mod), group)
+            try:
+                s._drop_level(arc)
+            except Exception:                                   # noqa: BLE001
+                pass
+            s.note("%s: %s %s" % (arc, zone, ("in %s's %s" % (mod, lst)) if lst else "linked to no car"))
+            return self._send(200, dict(ok=True, zone=zone, list=lst, car=mod, written=[car["file"]]))
+        if route in ("track_set", "track_copy"):
+            # 3D editor > View settings > Track... (2026-12-19): the order a track level lays its pieces in, its sets,
+            # how fast it moves (track_set: sets, speeds), and a piece copied under a new name (track_copy: piece, name)
+            # to be given scenery of its own.
+            from . import levelmeta
+            from . import doorwork as _DW
+            arc = body.get("archive") or ""
+            try:
+                lvl = s.level(arc, area=body.get("area") or None)
+                src = _LevelFiles(lvl, s) if s._mods_folder_of(arc) else s.disc
+                tr = levelmeta.track(src, arc)
+                if not tr:
+                    raise ValueError("this level has no track (.til)")
+                group = s.journal.new_group()
+                written = []
+                if route == "track_set":
+                    sets = [dict(random=int(x.get("random") or 0), pieces=[str(p) for p in x.get("pieces") or []])
+                            for x in body.get("sets") or []]
+                    wrong = levelmeta.check_track(sets, tr["tiles"])
+                    if wrong:
+                        raise ValueError(wrong)
+                    raw = levelmeta._raw(src, arc, tr["file"])
+                    new = levelmeta.track_text(raw, sets)
+                    if new != raw:
+                        _DW._put(s, arc, tr["file"], new, "track: %d set(s)" % len(sets), group)
+                        written.append(tr["file"])
+                    sp = {k: float(v) for k, v in (body.get("speeds") or {}).items() if abs(float(v) - tr["speeds"].get(k, float(v))) > 1e-6}
+                    if sp:
+                        if any(v < 0 or v > 60 for v in sp.values()):
+                            raise ValueError("a speed is 0 to 60 metres a second")
+                        _DW._put(s, arc, tr["speed_file"], levelmeta.speeds_text(levelmeta._raw(src, arc, tr["speed_file"]), sp),
+                                 "track speed", group)
+                        written.append(tr["speed_file"])
+                    if body.get("script_speeds"):
+                        from . import trackspeed as _ts
+                        written += _ts.change(s, arc, body["script_speeds"], group)
+                else:
+                    piece = next((t for t in tr["tiles"] if t.lower() == str(body.get("piece") or "").lower()), None)
+                    short = str(body.get("name") or "").strip()
+                    if not piece:
+                        raise ValueError("pick one of this level's pieces")
+                    if not re.match(r"^[a-z][a-z0-9]{2,7}$", short, re.I):
+                        raise ValueError("a short name of 3-8 letters and digits, a letter first (mine01)")
+                    new = piece[:piece.lower().index("_tile_") + 6] + short
+                    if new.lower() in {t.lower() for t in tr["tiles"]}:
+                        raise ValueError("there is a piece called %s already" % short)
+                    names = [n for n in _DW._names(s, arc) if n.lower().startswith(piece.lower())]
+                    files = {n: _DW._read(s, arc, n) for n in names}        # (its _nav.rsc is not text)
+                    made = levelmeta.piece_copy({n: d for n, d in files.items() if d}, piece, new)
+                    if not any(n.endswith(".znes") for n in made):
+                        raise ValueError("%s has no files of its own to copy" % piece)
+                    for n, d in sorted(made.items()):
+                        _DW._put(s, arc, n, d, "track piece %s from %s" % (short, piece), group)
+                        written.append(n)
+                    raw = levelmeta._raw(src, arc, tr["file"]).decode("latin-1")
+                    nl = "\r\n" if "\r\n" in raw else "\n"
+                    m = re.search(r"(?m)^([ \t]*)%s([ \t]*)\r?\n" % re.escape(tr["tiles"][-1]), raw)
+                    raw = raw[:m.end()] + m.group(1) + new + m.group(2) + nl + raw[m.end():]
+                    _DW._put(s, arc, tr["file"], raw.encode("latin-1"), "track piece %s in the list" % short, group)
+                    written.append(tr["file"])
+                s._drop_level(arc)
+                s.note("%s: track %s" % (arc, "saved" if route == "track_set" else "piece copied"))
+                return self._send(200, dict(ok=True, written=written))
+            except Exception as ex:                             # noqa: BLE001
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+        if route == "tile_attach":
+            # A zone made to ride a track piece, or taken off it (2026-12-18, the user: "allow to attach objects to
+            # other objects for when they move in game"): the piece's own <tile>.til, NumAttachedZones { names } --
+            # read by the game's track manager (0x193388) after the piece's own files. body: archive, zone,
+            # tile (the piece's module, e.g. lvl_traingood_tile_tgh10; "" = on no piece). A zone rides one piece:
+            # it is taken off any other first. One undo step.
+            from . import levelmeta
+            from . import doorwork as _DW
+            arc, zone, tile = body.get("archive"), (body.get("zone") or "").strip(), (body.get("tile") or "").strip()
+            if not arc or not zone:
+                return self._send(200, dict(ok=False, error_text="archive and zone are needed"))
+            lvl = s.level(arc, area=body.get("area") or None)
+            src = _LevelFiles(lvl, s) if s._mods_folder_of(arc) else s.disc
+            have = levelmeta.tile_attachments(src, arc)
+            palette = {n.lower(): n for t in levelmeta.tiles(src, arc) for n in t["palette"] + t["sequence"]}
+            if tile and tile.lower() not in palette:
+                return self._send(200, dict(ok=False, error_text="%s is not a track piece of %s" % (tile, arc)))
+            group = s.journal.new_group()
+            changed, created = [], []
+            for mod, rec in have.items():                     # off every other piece
+                if mod == tile.lower():
+                    continue
+                keep = [z for z in rec["zones"] if z.lower() != zone.lower()]
+                if len(keep) != len(rec["zones"]):
+                    _DW._put(s, arc, rec["file"], levelmeta.attachments_text(keep), "detach %s" % zone, group)
+                    changed.append(rec["file"])
+            if tile:
+                rec = have.get(tile.lower())
+                names = list(rec["zones"]) if rec else []
+                if not any(z.lower() == zone.lower() for z in names):
+                    names.append(zone)
+                    fname = rec["file"] if rec else tile.lower() + ".til"
+                    if not rec:
+                        created.append(fname)                 # a piece's first .til: a new file (no undo step)
+                    _DW._put(s, arc, fname, levelmeta.attachments_text(names), "attach %s to %s" % (zone, palette[tile.lower()]), group)
+                    changed.append(fname)
+            try:
+                s._drop_level(arc)
+            except Exception:                                   # noqa: BLE001
+                pass
+            s.note("%s: %s %s" % (arc, zone, ("rides " + palette[tile.lower()]) if tile else "rides no track piece"))
+            return self._send(200, dict(ok=True, zone=zone, tile=palette.get(tile.lower(), "") if tile else "",
+                                        written=changed, created=created))
         if route == "event_edit":
             # A light glow, camera shot, AI spawn point or door added or removed (eventedit.py): a text edit of
             # its own file, through Studio.write (Ctrl+Z; a mods folder level's own folder).
@@ -9306,9 +9881,12 @@ class Handler(BaseHTTPRequestHandler):
                 src = have[0]
             try:
                 text = lvl._read(src).decode("latin-1")
+                hd = body.get("heading")
                 new, name = EE.edit(text, kind, op, index=body.get("index"), pos=body.get("pos"),
-                                    group=body.get("group"), heading=float(body.get("heading") or 0.0))
-                s.write(arc, src, new.encode("latin-1"), "%s %s" % ("add" if op == "add" else "delete", kind),
+                                    group=body.get("group"),
+                                    heading=float(hd) if hd is not None else (None if op == "move" else 0.0))
+                s.write(arc, src, new.encode("latin-1"),
+                        "%s %s" % ({"add": "add", "move": "move"}.get(op, "delete"), kind),
                         s.journal.new_group())
             except (EE.EventError, KeyError, ValueError, TypeError) as ex:
                 return self._send(200, dict(ok=False, error_text=str(ex)))
@@ -9364,6 +9942,26 @@ class Handler(BaseHTTPRequestHandler):
             result["new_name"] = new_name
             if result.get("applied"):
                 s.note("%s: added %s" % (arc, new_name))
+            return self._send(200, result)
+
+        if route == "verts_set":
+            # A spline's whole point list, kept in the editor until Save Level (points moved, points taken out, 2026-12-27)
+            lvl = s.level(body["archive"], manifest=body.get("manifest"), area=body.get("area"))
+            try:
+                n = lvl.by_uid(int(body["uid"]))
+                if body.get("name") and n.name != body["name"]:
+                    raise KeyError("%s is not where it was: open the level again" % body["name"])
+                edits = lvl.set_verts(n.uid, body["points"])
+            except (KeyError, IndexError, TypeError, ValueError) as ex:
+                return self._send(200, dict(ok=False, applied=False, error_text=str(ex.args[0] if ex.args else ex)))
+            result = lvl.apply(edits, writer=s.writer_for(body["archive"], "points of %s" % n.name, grow=bool(body.get("grow"))),
+                               allow_grow=bool(body.get("grow")))
+            result["ok"] = bool(result.get("applied"))
+            if result["ok"]:
+                s.note("%s: %s now has %d point(s)" % (body["archive"], n.name, len(body["points"])))
+            else:
+                result.setdefault("error_text", result.get("error") or "it does not fit the file's place on the disc "
+                                  "(tick \"allow files to grow\")")
             return self._send(200, result)
 
         if route == "vertex_move":
@@ -9556,6 +10154,62 @@ class Handler(BaseHTTPRequestHandler):
                 fh.write(raw)
             return self._send(200, dict(ok=True, folder=out_dir, path=os.path.join(out_dir, fname), bytes=len(raw)))
 
+        if route == "anim_new":
+            # A brand new animation from a BVH (an FBX is made one first: anim_fbx &new=1) on the skeleton of the clip
+            # picked, added to the archive under its own name (animnew.py; 2026-12-18). dry: checked, nothing written.
+            from . import animnew as AN
+            from . import doorwork as _DW
+            arc, tmpl, text = body.get("archive"), body.get("template"), body.get("bvh")
+            try:
+                if not arc or arc == PUP_ARC:
+                    raise AN.NewAnimError("pick a clip of a character first (in an archive, not a cutscene's part): "
+                                          "the new animation takes its skeleton")
+                name = AN.check_name(body.get("name"))
+                if name in _DW._names(s, arc):              # the disc's and the mod's (one waiting for a build too)
+                    raise AN.NewAnimError("%s has a %s already: pick another name (or Import into that clip)"
+                                          % (arc, name))
+                from . import animbatch as _AB
+                traw = s.disc.read(arc, tmpl)
+                tbvh = _AB.clip_to_bvh(s, arc, tmpl, a=_AB.decode_clip(traw, tmpl))["text"]
+                zup = body.get("zup")                       # an FBX's BVH: Blender wrote it Z-up (anim_fbx says so)
+                data, rep = AN.make(traw, tmpl, text or "", tbvh, None if zup is None else bool(zup))
+                tdeg = float(body.get("turn") or 0)
+                if tdeg:                                    # Facing: turned round (the preview's choice)
+                    data = AN.turn(data, tdeg)
+                    rep["turned"] = tdeg
+                if body.get("loop"):                        # Loop smoothly (the preview's tick): no jump each loop
+                    data, lrep = AN.smooth_loop(data, in_place=body.get("in_place", True) is not False)
+                    rep.update(lrep)
+                    rep["keys"] = int.from_bytes(data[4:8], "little")
+            except AN.NewAnimError as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+            except Exception as ex:                             # noqa: BLE001
+                return self._send(200, dict(ok=False, error_text="%s: %s" % (type(ex).__name__, ex)))
+            if body.get("dry"):
+                import base64 as _b64                       # the page plays it before it is added (2026-12-18)
+                return self._send(200, dict(ok=True, dry=True, name=name, data_b64=_b64.b64encode(data).decode("ascii"),
+                                            **rep))
+            _DW._put(s, arc, name, data, "new animation %s" % name, s.journal.new_group())
+            de = _data_editor_for(s)
+            if de is not None:
+                AN.remember(de.home, arc, name, tmpl)
+            if hasattr(s, "_cut_lists"):                    # Level > Cutscenes' Add offers it at once
+                del s._cut_lists
+            try:
+                listed = bool(s.game.archive(arc).find(name))
+            except Exception:                               # noqa: BLE001
+                listed = False
+            if not listed and de is not None:
+                # the archive's table had no room: it waits in the mod for the build -- the disc view shows it
+                # meanwhile (it only showed after a restart, 2026-12-18)
+                de.ps2_waiting_set(arc, name)
+            try:
+                s._side_cache_clear()
+            except Exception:                               # noqa: BLE001
+                pass
+            s.note("%s: new animation %s (%d keys, from %s's skeleton)" % (arc, name, rep["keys"], tmpl))
+            return self._send(200, dict(ok=True, name=name, on_disc=listed, **rep))
+
         if route == "anim_import":
             # An edited BVH back into a .anim. Same contract as geom_import --
             # dry-run first, report the numbers, then one write through
@@ -9602,7 +10256,10 @@ class Handler(BaseHTTPRequestHandler):
                     tolerance=BVH.DCC_TOLERANCE if tol is None else float(tol),
                     rounding=body.get("rounding") or "nearest",
                     allow_reshape=bool(body.get("allow_reshape")),
-                    reshape_threshold=0 if thr is None else int(thr))
+                    reshape_threshold=0 if thr is None else int(thr),
+                    # an FBX's curves come baked and simplified by its exporter: a held channel wobbles a little more
+                    # (Blender's FBX export: 0.16 degrees on a clip it did not change; 2026-12-17)
+                    noise_floor=max(0.0, min(100.0, float(body.get("noise_floor") or 1.0))))
             except (BVH.ImportRefused, ValueError) as ex:
                 return self._send(400, {"error": str(ex)})
             except A.AnimError as ex:
@@ -10248,6 +10905,68 @@ class Handler(BaseHTTPRequestHandler):
             s.note("load screen time of %s: %g s" % (arc, out.get("seconds") or 0))
             return self._send(200, dict(out, ok=True, notes=notes))
 
+        if route == "anim_smooth_loop":
+            # An animation you added, made to loop without a jump (animnew.smooth_loop; 2026-12-18, the user's load
+            # screen dance "resets to its start point each loop"). Your own added ones only: the game's clips are
+            # compressed and loop already.
+            from . import animnew as AN
+            from . import doorwork as _DW
+            arc, name = body.get("archive"), (body.get("name") or "").lower()
+            de = _data_editor_for(s)
+            mine = {n.lower() for n in (AN.added(de.home).get(str(arc).upper()) or [])} if de is not None else set()
+            try:
+                if name not in mine:
+                    raise AN.NewAnimError("%s is not an animation you added: only those can be smoothed here" % name)
+                raw = _DW._read(s, arc, name)
+                if raw is None:
+                    raise AN.NewAnimError("%s is not in %s" % (name, arc))
+                if len(raw) < 17 or raw[16] != 0:
+                    raise AN.NewAnimError("%s is stored compressed: only a Studio-made animation can be smoothed" % name)
+                data, rep = AN.smooth_loop(raw, in_place=body.get("in_place", True) is not False)
+            except AN.NewAnimError as ex:
+                return self._send(200, dict(ok=False, error_text=str(ex)))
+            if body.get("dry"):
+                import base64 as _b64
+                return self._send(200, dict(ok=True, dry=True, data_b64=_b64.b64encode(data).decode("ascii"), **rep))
+            _DW._put(s, arc, name, data, "smooth loop %s" % name, s.journal.new_group())
+            try:
+                s._side_cache_clear()
+            except Exception:                               # noqa: BLE001
+                pass
+            s.note("%s: %s %s" % (arc, name, rep.get("loop_note", "")))
+            return self._send(200, dict(ok=True, name=name, **rep))
+        if route == "anim_delete":
+            # an animation the Studio added taken out of the mod (animnew.delete); first asked: where it is still used
+            from . import animnew as _AN
+            arc, name = body.get("archive") or "", body.get("name") or ""
+            try:
+                if not body.get("force"):
+                    used = _AN.uses(s, arc, name)
+                    if used:
+                        return self._send(200, {"ok": False, "uses": used})
+                    return self._send(200, {"ok": False, "uses": []})
+                where = _AN.delete(s, arc, name)
+                def _has(g):
+                    try:
+                        return bool(g.archive(arc).find(name))
+                    except Exception:                       # noqa: BLE001
+                        return False
+                on_disc = _has(s.game) and not _has(s.vanilla) if getattr(s, "game", None) is not None else False
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(400, {"error": str(ex)})
+            s.note("%s: added animation %s deleted" % (arc, name))
+            return self._send(200, {"ok": True, "where": where, "on_disc": on_disc})
+
+        if route == "load_show_sounds_set":
+            # Level > Load screen > Sounds: one animation's sounds (a level copy of the clip with them, loadhold.set_sounds)
+            from . import loadhold as _lh
+            try:
+                out = _lh.set_sounds(s, body.get("archive") or "", body.get("key") or "", body.get("events") or [])
+            except Exception as ex:                         # noqa: BLE001
+                return self._send(400, {"error": str(ex)})
+            s.note("load screen sounds of %s: %s" % (body.get("archive"), body.get("key")))
+            return self._send(200, out)
+
         if route == "load_show_set":
             # Level > Load screen: character (any; own_pose for the game's seven), loop / end animation, name
             from . import loadhold as _lh
@@ -10260,7 +10979,8 @@ class Handler(BaseHTTPRequestHandler):
                                 pose_weapon=body.get("pose_weapon", True) is not False,
                                 scene=body.get("scene") or None,
                                 lines=body.get("lines"), line_gap=float(body.get("line_gap") or 0),
-                                line_scale=float(body.get("line_scale") or 0))
+                                line_scale=float(body.get("line_scale") or 0),
+                                extras=body.get("extras"))
             except Exception as ex:                         # noqa: BLE001
                 return self._send(400, {"error": str(ex)})
             de = _data_editor_for(s)
@@ -10708,14 +11428,7 @@ class Handler(BaseHTTPRequestHandler):
                 wav = base64.b64decode(body.get("wav_b64") or "")
                 pcm, rate = vag.from_wav(wav)
                 bank = _xbox_bank(s, name, mod=True)
-                ph, pb = _xbox_mod_bank_paths(s, name)
-                if os.path.isfile(ph) and os.path.isfile(pb):
-                    with open(ph, "rb") as fh:
-                        xh = fh.read()
-                    with open(pb, "rb") as fh:
-                        xb = fh.read()
-                else:
-                    xh, xb = _xbox_bank_files(s, name)
+                xh, xb = _xbox_mod_bank_data(s, name) or _xbox_bank_files(s, name)
             except Exception as ex:                            # noqa: BLE001
                 return self._send(200, {"ok": False, "error": str(ex)})
             if not keys or any(k not in {sp["lo"] for sp in bank.splits} for k in keys):
@@ -10745,14 +11458,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": False, "error": "pick the Xbox sound it goes in place of"})
             try:
                 bank = _xbox_bank(s, name, mod=True)
-                ph, pb = _xbox_mod_bank_paths(s, name)
-                if os.path.isfile(ph) and os.path.isfile(pb):
-                    with open(ph, "rb") as fh:
-                        xh = fh.read()
-                    with open(pb, "rb") as fh:
-                        xb = fh.read()
-                else:
-                    xh, xb = _xbox_bank_files(s, name)
+                xh, xb = _xbox_mod_bank_data(s, name) or _xbox_bank_files(s, name)
                 data = s.vanilla.read("BANKS.DAT", name)
                 hd = s.vanilla.read("BANKS.DAT", name[:-3] + ".hd")
                 sd = vag.sounds_with_rates(data, hd)[idx]
@@ -11098,7 +11804,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(500, dict(error="could not rebuild the queued .dat files: %s" % ex))
             s.hand_over()
             try:
-                subprocess.Popen([s.pcsx2, "-fastboot", s.modded_path])
+                from . import system
+                system.start([s.pcsx2, "-fastboot", s.modded_path])
             except Exception as ex:
                 return self._send(500, dict(error="could not launch: %s" % ex))
             s.note("released the disc and launched PCSX2")
@@ -11309,6 +12016,11 @@ class _SideGame:
         out = _OverlayDave(d, files) if files else d
         self._cache[key] = (_t.time(), out)
         return out
+
+    def read(self, archive, name):
+        # through the overlay: a file waiting in the mod (a new animation whose archive had no room) read by name --
+        # it was listed but "no such file" (2026-12-18)
+        return self.archive(archive).read(name)
 
     def __getattr__(self, attr):
         return getattr(self._base, attr)
@@ -11606,6 +12318,52 @@ def _show_files(s, show, edit):
     return s._show_made[1]
 
 
+def _show_people(s, show):
+    """{name (lower): (Type, WhichHead or None)} of the characters of the level that plays a show: the .enm files of
+    the archive whose script plays it (Battle Royale's opening: ROYDUSK6's lvl_royale_var_6), else of its level's."""
+    from . import pupshow as PS
+    if not hasattr(s, "_show_people"):
+        s._show_people = {}
+    if show in s._show_people:
+        return s._show_people[show]
+    if not hasattr(s, "_show_archives"):                  # every level script read once: show -> archives that play it
+        where = {}
+        try:
+            for a in s.disc.archives():
+                if a.upper() == "SWAT.DAT":
+                    continue
+                d = s.disc.archive(a)
+                for e in d:
+                    if e.name.lower().endswith(".actb"):
+                        for m in set(re.findall(rb"lvl_\w+?_pupshow_\d+", d.read(e).lower())):
+                            where.setdefault(m.decode(), []).append(a)
+        except Exception:                                   # noqa: BLE001
+            pass
+        s._show_archives = {k: sorted(set(v)) for k, v in where.items()}
+    arcs = list(s._show_archives.get(show.lower(), []))
+    if not arcs:
+        level = PS.place_of(show)[0]
+        a = _area_archive(s, level) if level else None
+        arcs = [a] if a else []
+    out = {}
+    for a in arcs:
+        try:
+            d = s.disc.archive(a)
+            for e in d:
+                if not e.name.lower().endswith(".enm"):
+                    continue
+                text = d.read(e).decode("latin-1")
+                for m in re.finditer(r"(?s)Enemy\s*\{(.*?)\n\s*\}", text.replace("\r", "")):
+                    g = dict(re.findall(r"(?m)^\s*(Type|Name|WhichHead)\s+(\S+)", m.group(1)))
+                    if g.get("Name") and g.get("Type"):
+                        wh = int(g["WhichHead"]) if re.fullmatch(r"\d+", g.get("WhichHead", "")) else None
+                        out.setdefault(g["Name"].lower(), (g["Type"].lower(), wh))
+        except Exception:                                   # noqa: BLE001
+            continue
+    s._show_people[show] = out
+    return out
+
+
 def _cut_choices(s):
     from . import cutcast as _CC
     if not hasattr(s, "_cut_lists"):
@@ -11705,7 +12463,10 @@ def _prop_model(s, name):
                 groups.append(dict(start=start, count=len(idx) - start, texture=tname if pics.get(tname) else None))
         out = dict(ok=True, name=name, positions=pos, uvs=uv, indices=idx, groups=groups,
                    textures={k: v for k, v in pics.items() if v})
-    except Exception:                                      # noqa: BLE001
+    except Exception as ex:                                # noqa: BLE001
+        # (the reason kept: 2026-12-21 the installed app gave every weapon a placeholder cube, the source did not)
+        s._prop_model_errors = getattr(s, "_prop_model_errors", {})
+        s._prop_model_errors[name] = "%s: %s" % (type(ex).__name__, ex)
         out = None
     s._prop_models[name] = out
     return out

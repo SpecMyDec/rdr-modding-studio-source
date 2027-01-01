@@ -297,6 +297,19 @@ def write_xbox(de, folder=None):
                 f.write('control %s %s\n' % (a, ctl[a]))
         if seamless(de):
             f.write('seamless\n')
+        try:                                                    # Abilities: what the game's code decides
+            from .abilities import xbox_lines as _ab_lines
+            for line in _ab_lines(de):
+                f.write(line + '\n')
+        except Exception:                                       # noqa: BLE001
+            pass
+        try:                                                    # Weapons tab extras: fire rate, dismember, pierce
+            from .weaponx import xbox_lines as _wx_lines
+            from .survival import _xbox_game as _xg
+            for line in _wx_lines(de, _xg(de)):
+                f.write(line + '\n')
+        except Exception:                                       # noqa: BLE001
+            pass
         try:                                                    # Sub Area Links: a door's character proportions
             from .loadout import skel_all
             for _arc, rooms in sorted(skel_all(de.home).items()):
@@ -311,6 +324,11 @@ def write_xbox(de, folder=None):
                     spot = _room_spot(de, _arc, room)
                     if spot:
                         f.write('doorspot %s %.3f %.3f %.3f %.2f\n' % ((room,) + spot))
+        except Exception:                                       # noqa: BLE001
+            pass
+        try:                                                    # Showdown > Gamemodes: the modes' files (survival.py)
+            from .survival import write_xbox as _sv_write
+            _sv_write(de, folder)
         except Exception:                                       # noqa: BLE001
             pass
         try:                                                    # Sub Area Links: doors between sub areas (subdoors.py)
@@ -338,6 +356,14 @@ def write_xbox(de, folder=None):
                     f.write('loadlinegap %s %g\n' % (arc, ll['gap']))
                 if ll['scale']:
                     f.write('loadlinescale %s %g\n' % (arc, ll['scale']))
+            from . import codemods_loadextras as _lx       # more characters and props (game/load_extras.cpp)
+            for arc, ex in sorted(_lh.extras_by_archive(de.s).items()):
+                for c in ex['chars']:
+                    f.write('loadextra %s %s\n' % (arc, _lx.extra_text(c['code'], c['anim'], c['pos'], c['turn'],
+                                                                      c['phase'], c['scale'] or 1.0)))
+                for p in ex['props']:
+                    f.write('loadprop %s %s\n' % (arc, _lx.prop_text(p['model'], p['pos'], p['rot'], p['scale'] or 1.0,
+                                                                    p['owner'], p['bone'])))
             # "loadorig <archive> <code>" (the level's own character's model loaded as well) is not written: it did not
             # give the Xbox's player its face morphs (2026-12-02)
         except Exception:                                       # noqa: BLE001

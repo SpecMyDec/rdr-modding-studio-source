@@ -18,6 +18,11 @@ SETS = {
     # Railroaded's station: the room; its yard and roof are Tombstone's, in the very same place there (gameset.SETS)
     "station": ("station", r"^(ground|stationoutside|stationdoor|.*_2p(_|$))"),
 }
+# the PS2 too (2026-12-18, the user: "bear mountain cutscenes for PS2"): the PS2 has no room for a whole second level
+# (the camp is ~14,900 triangles, a stock PS2 level ~10,600), so only what the show's camera sees goes in (~3,800), its
+# textures at most PS2_TEX a side, nothing that swims (the PS2 build writes no clips into a level)
+PS2_SETS = {"tng01"}
+PS2_TEX = 128
 # water: drawn as the final game's rivers are (no .xalpha of its own: with ours all of it was cut away), its texture sliding
 SLIDE = {"riversurf": 0.2}
 # what swims, and the water wheel: the prototype's clip of the piece (its root's way; the bend of the tail is put in the whole fish's turn)
@@ -240,3 +245,84 @@ def into_xbox(bundle, zones, stem, pieces, textures, name="set"):
         if clear and not more.get("slide"):
             extra["%s_%s.xalpha" % (stem, z.lower())] = XALPHA
     return rscwrite.write_bundle(chunks, rscwrite.ALIGN), zones, extra
+
+
+def camera_poses(pup, iani):
+    """Every place and turn the show's camera takes: [(x, y, z, rx, ry, rz, fov)], the show's own coordinates."""
+    from . import pupshow as P
+    tracks = P.parse_pup(pup)
+    name = next((t for t, _c in tracks if t.lower() == "camera"), None)
+    if name is None:
+        return []
+    count, frames, _fps, flat = P.values_of(tracks, iani, name)
+    return sorted({tuple(round(flat[k * count + i], 2) for i in range(min(count, 7))) for k in range(frames)})
+
+
+def seen_only(pieces, cams, offset, half=60.0, far=90.0, near=6.0):
+    """The pieces cut down to the triangles a camera of the show can see: a corner within `far` metres across the
+    ground and `half` degrees of where it looks (it looks down -z turned by its ry), or within `near` of it."""
+    import math
+    looks = [(c[0], c[2], math.degrees(c[4]) + 180.0) for c in cams if len(c) >= 5]
+
+    def seen(p):
+        x, z = p[0] - offset[0], p[2] - offset[2]
+        for cx, cz, yaw in looks:
+            dx, dz = x - cx, z - cz
+            d = math.hypot(dx, dz)
+            if d > far:
+                continue
+            if d < near:
+                return True
+            a = (math.degrees(math.atan2(dx, dz)) - yaw + 180.0) % 360.0 - 180.0
+            if abs(a) <= half:
+                return True
+        return False
+    out = []
+    for pname, tris, mats, clear, more in pieces:
+        # the sky and its clouds whole: far off, round the camera (cut by distance they were gone, the sky black)
+        # a piece the show moves whole too: it is seen where it goes
+        keep = tris if re.match(r"^(sky|tngclds)", pname) or more.get("clip") else [t for t in tris if any(seen(c.position) for c in t.corners)]
+        if keep:
+            out.append((pname, keep, mats, clear, {k: v for k, v in more.items() if k != "swim"}))
+    return out
+
+
+def _smaller(rgba, side):
+    while rgba.shape[0] > side or rgba.shape[1] > side:
+        rgba = rgba[::2, ::2] if rgba.shape[0] > 1 and rgba.shape[1] > 1 else rgba[:side, :side]
+    return rgba
+
+
+def into_ps2(bundle, zones, stem, pieces, textures, name="set", side=None):
+    """(the PS2 .rsc, the .znes text) with the pieces in them: the level's vertex-colour light (the prototype's baked
+    light) and its textures at most PS2_TEX a side, as the Data Editor's model import writes a PS2 model."""
+    from .collcreate import _bump
+    from .modeladd import _lib, _pow2, _zone_block
+    from . import rsc as SR
+    builder, _mod, _rw, ps2rsc, R = _lib()
+    used = {t.lower() for pc in pieces for m in pc[2] for t in (m.textures or [])[:1]}
+    out, refs = bundle, {}
+    for t, rgba in sorted(textures.items()):
+        if t not in used:
+            continue
+        n = len(R.read_chunks(out))
+        mip, pal, tex0 = ps2rsc.texture_chunks(("%s_%s" % (name, t))[:30], _pow2(_smaller(rgba, side or PS2_TEX)),
+                                               pal_num=n + 2, mip_num=n + 1, level=True)
+        for tag, payload in (mip, pal, tex0):
+            out, _i = SR.append_chunk(out, tag, payload, "cutscene set")
+        refs[t] = n + 3
+    nl = "\r\n" if "\r\n" in zones else "\n"
+    seen = {}
+    for pname, tris, mats, clear, more in pieces:
+        mats_in, bones = ps2rsc.model_input(builder.build(tris, mats), refs, level=True)
+        out, idx = SR.append_chunk(out, "MOD0", ps2rsc.mod0(mats_in, bones, level=True), "cutscene set")
+        seen[pname] = seen.get(pname, 0) + 1
+        z = more.get("zone") or "zone_%s%s%s_%02d" % ("alpha_01_" if clear else "", name, pname, seen[pname])
+        if more.get("clip"):                                # moved by name: its motion and bones right after its model
+            for tag, payload in zip(("SAN0", "SKE0"), more["clip"]):
+                out, _i = SR.append_chunk(out, tag, payload, "cutscene set")
+        block = _zone_block(z, idx + 1, idx + 1, nl, moving=bool(more.get("clip")))
+        if more.get("slide"):
+            block = block.replace("attributes 0 {", "attributes 1 {%s\t\tFLOAT\tTextureSlideRateX\t%f " % (nl, more["slide"]))
+        zones = _bump(zones.rstrip("\r\n \t") + nl + block + nl, +1)
+    return out, zones

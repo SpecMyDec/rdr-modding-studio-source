@@ -385,7 +385,7 @@ def fnum(v):
     for p in range(1, 10):
         s = '%.*g' % (p, v)
         if struct.pack('<f', float(s)) == want:
-            return s
+            return '%d' % v if 'e+' in s and abs(v) < 1e7 else s      # 60, not 6e+01
     return repr(v)
 
 

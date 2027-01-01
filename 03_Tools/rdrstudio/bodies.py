@@ -9,6 +9,10 @@ they look down -z, a hip bends forward with +x, a knee back with -x."""
 import math
 import re
 
+# the PS2 too (2026-12-17, the user: "do the Saloon dead bodies"): its 15 places hold the show's 4 and these 5;
+# their files are in BARFIGHT.DAT (models) and SWAT.DAT (pictures)
+PS2 = True       # seen in the game 2026-12-18 (all five); needs ps2_files to write their held poses into the PS2 .iani too
+
 # movie: [(track, the theater's name for them, (x, y, z), turn added (degrees),
 #          a pose: {bone: degrees} or (show, its track, the skeleton it is for, frame), the shots they are seen in: None all)]
 CAST = {"saloon06": [

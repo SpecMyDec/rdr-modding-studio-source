@@ -501,6 +501,69 @@ def downscale_level_textures(data, factor=2):
     return rscwrite.write_bundle(chunks, ps2rsc.PS2_ALIGN), done, before, after
 
 
+def thin_level_collision(data, budget):
+    """A PS2 level bundle (.rsc) with its collision (BND0) cut to its `budget` biggest faces, floors first, every bound
+    kept at its number (decimate.thin_bounds) -- the last step of fitting a level into the PS2 game's memory
+    (2026-12-24: the user's mansion in Zombies). -> (bytes, faces before, faces after)."""
+    from rdrformats import rsc, ps2rsc, rscwrite
+    import decimate
+    X = rsc.read_chunks(data)
+    chunks = [(c.tag, c.data) for c in X]
+    at = [i for i, c in enumerate(X) if c.tag == 'BND0']
+    if not at:
+        return data, 0, 0
+    thin, before, after = decimate.thin_bounds([chunks[i][1] for i in at], budget)
+    if after >= before:
+        return data, before, after
+    for i, d in zip(at, thin):
+        chunks[i] = ('BND0', d)
+    return rscwrite.write_bundle(chunks, ps2rsc.PS2_ALIGN), before, after
+
+
+def drop_far_models(data, centre, limit):
+    """A PS2 level bundle (.rsc) with the models farthest from `centre` (x, y, z: where the players are) left out --
+    each made a single invisible point, its chunk kept at its number (the zones place models by number) -- until the
+    bundle is at most `limit` bytes. For a level too big for the PS2 game's memory whose models cannot be simplified
+    (2026-12-24: a mansion made of imported models: as many corners as triangles). Collision (BND0) is apart: walls
+    and floors stay solid. -> (bytes, models left out, models)."""
+    from rdrformats import rsc, ps2rsc, rscwrite
+    X = rsc.read_chunks(data)
+    chunks = [(c.tag, c.data) for c in X]
+    texs = level_textures(X, False)
+    names = {i: n for i, (n, _r) in texs.items()}
+    numbers = {n.lower(): i for i, n in names.items()}
+    found = []
+    for i, c in enumerate(X, 1):
+        if c.tag != 'MOD0' or (len(c.data) > 1 and c.data[1]):   # (a skinned, animated one kept)
+            continue
+        try:
+            mats = ps2rsc.model_input(level_model(X, i, False, names), numbers, level=True)[0]
+        except Exception:                                       # noqa: BLE001
+            continue
+        pts = [v[0] for _t, vs, _tr in mats for v in vs]
+        if not pts or not mats[0][1]:
+            continue
+        lo = [min(p[k] for p in pts) for k in range(3)]
+        hi = [max(p[k] for p in pts) for k in range(3)]
+        mid = [(a + b) / 2 for a, b in zip(lo, hi)]
+        rad = sum((b - a) ** 2 for a, b in zip(lo, hi)) ** 0.5 / 2
+        near = max(0.0, sum((m - c) ** 2 for m, c in zip(mid, centre)) ** 0.5 - rad)   # its nearest edge
+        found.append((near, i, mats[0]))
+    found.sort(reverse=True)
+    size = len(data)
+    gone = 0
+    for near, i, (tex, vs, _tris) in found:
+        if size <= limit:
+            break
+        tiny = ps2rsc.mod0([(tex, [vs[0]] * 3, [(0, 1, 2)])], 0, level=True)
+        size -= max(0, len(chunks[i - 1][1]) - len(tiny))
+        chunks[i - 1] = ('MOD0', tiny)
+        gone += 1
+    if not gone:
+        return data, 0, len(found)
+    return rscwrite.write_bundle(chunks, ps2rsc.PS2_ALIGN), gone, len(found)
+
+
 def level_model(chunks, num, xbox, tex_names):
     from rdrformats import rsc, ps2rsc
     if xbox:
@@ -1349,7 +1412,10 @@ def convert(src_dir, dst_dir, src, tgt, to_xbox, log=print, only_changed=False, 
                     # over the target game's own (its lines the source game lacks kept)
                     _ta, tclean = tgt.find(tname, prefer)
                     if tclean is not None and tclean != clean:
-                        merged, ok = merge_text(clean, data, tclean)
+                        # the formats tuned per console (.lsh, .film, .hud ...): by setting name -- by line, a value the
+                        # two games' originals differ in (30 levels' load screen colours) was dropped (2026-12-19)
+                        keyed = (EXT.get(ext) or '') in TEXT_FORMATS
+                        merged, ok = (merge_keys if keyed else merge_text)(clean, data, tclean)
                         if not ok:
                             notes.append(f'{key}: the two games\' originals differ and some changes did not fit: '
                                          'check it against the target game\'s file')

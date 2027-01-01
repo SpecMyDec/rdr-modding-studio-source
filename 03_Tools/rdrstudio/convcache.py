@@ -23,7 +23,7 @@ def sha1(data):
     return hashlib.sha1(data).hexdigest()
 
 
-CONVERTER = 3  # 2: PS2 meshes made into Xbox strips (triangle lists were read as one strip: spikes), 2026-11-17;
+CONVERTER = 4  # 2: PS2 meshes made into Xbox strips (triangle lists were read as one strip: spikes), 2026-11-17;
 #               3: character bundles keep their face morphs (MPH0, from the target game's own), 2026-12-02
 
 

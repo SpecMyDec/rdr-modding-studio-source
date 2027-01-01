@@ -195,7 +195,15 @@ def _read(s, archive, name):
 
 def _put(s, archive, name, data, label, group):
     """Write a file of the level, new or not (a new one: the mod's .dat folder / the archive's next rebuild)."""
-    if name.lower() in _names(s, archive) or s._mods_folder_of(archive) or s._xbox_side():
+    there = name.lower() in _names(s, archive)
+    if there and not s._xbox_side():
+        # in the mod's folder only (an Xbox build made it, or the working disc was made anew): the disc has none to
+        # write over -- "no such file in SWAT.DAT" left every game mode out of a PS2 build (2026-12-27)
+        try:
+            there = name.lower() in {e.name.lower() for e in s.game.archive(archive)}
+        except Exception:                                       # noqa: BLE001
+            pass
+    if there or s._mods_folder_of(archive) or s._xbox_side():
         s.write(archive, name, data, label, group)
         return
     # a NEW file on the PS2 side: into the working disc's archive at once when its table has room (as AI Logic's New

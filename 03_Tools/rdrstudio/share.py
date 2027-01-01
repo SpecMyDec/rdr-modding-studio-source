@@ -132,7 +132,7 @@ def get_share_info(handler, s, q):
                   stock=dict(path=sp, size=stock),
                   working=dict(path=wp, size=work),
                   mods_folder=cfg.MODS, stamp=_stamp(),
-                  can_open_folder=sys.platform == "win32")
+                  can_open_folder=sys.platform == "win32" or sys.platform.startswith("linux"))
 
 
 def post_export_patch(handler, s, body):
@@ -234,11 +234,12 @@ def post_export_iso(handler, s, body):
 def post_export_open(handler, s, body):
     which = body.get("which") or "exports"
     folder = cfg.MODS if which == "mods" else exports_dir()
-    if sys.platform != "win32":
-        raise Refusal("not_editable", "Opening a folder only works on the "
-                      "Windows machine running the Studio.", folder)
     os.makedirs(folder, exist_ok=True)
-    os.startfile(folder)                                   # noqa: S606
+    from . import system
+    try:
+        system.open_folder(folder)
+    except OSError as ex:
+        raise Refusal("not_editable", "The folder could not be opened: %s" % ex, folder)
     return api.ok(folder=folder)
 
 

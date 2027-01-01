@@ -28,7 +28,7 @@ PKG = os.path.dirname(HERE)
 if PKG not in sys.path:
     sys.path.insert(0, PKG)
 
-from rdrshell import paths, pcsx2, verify, webview2        # noqa: E402
+from rdrshell import linux, paths, pcsx2, verify, webview2  # noqa: E402
 from rdrshell.server import StudioServer, add_toolkit_to_path  # noqa: E402
 from rdrshell.dpi import make_dpi_aware                    # noqa: E402
 
@@ -38,6 +38,7 @@ from rdrshell.dpi import make_dpi_aware                    # noqa: E402
 # nothing -- measured: the window still came back 1125 physical pixels wide for
 # a 900-pixel request, i.e. still being stretched 1.25x by the compositor.
 DPI_MODE = make_dpi_aware()
+LINUX = os.name == "posix"
 
 
 def _clear_mark_of_the_web():
@@ -157,7 +158,7 @@ class FirstRunApi:
     def pick_iso(self):
         res = self.window[0].create_file_dialog(
             webview.OPEN_DIALOG, allow_multiple=False,
-            file_types=("Disc image (*.iso)", "All files (*.*)"))
+            file_types=linux.types("Disc image", ("iso",)))
         if not res:
             return None
         return res[0] if isinstance(res, (list, tuple)) else res
@@ -306,6 +307,9 @@ class FirstRunApi:
     def _copy_error(ex, iso, work_dir):
         """Say what went wrong in words the reader can act on."""
         if isinstance(ex, PermissionError):
+            if LINUX:
+                return ("The tool may not write into that folder.\n"
+                        "Pick one under your own home folder.")
             return ("Windows would not let the tool write into that folder.\n"
                     "Pick somewhere under your own user folder -- Documents "
                     "or Desktop -- rather than Program Files or a drive root.")
@@ -334,7 +338,7 @@ class FirstRunApi:
     def pick_pcsx2(self):
         res = self.window[0].create_file_dialog(
             webview.OPEN_DIALOG, allow_multiple=False,
-            file_types=("PCSX2 (*.exe)", "All files (*.*)"))
+            file_types=linux.types("PCSX2", ("AppImage",) if LINUX else ("exe",)))
         if not res:
             return None
         p = res[0] if isinstance(res, (list, tuple)) else res
@@ -491,7 +495,7 @@ class AppApi:
             return {"ok": False, "error": "not set"}
         try:
             os.makedirs(v, exist_ok=True)
-            os.startfile(v)                                # noqa: S606 - the user's own folder
+            linux.system().open_folder(v)
         except OSError as ex:
             return {"ok": False, "error": str(ex)}
         return {"ok": True, "path": v}
@@ -506,7 +510,7 @@ class AppApi:
     def pick_pcsx2(self):
         res = self.window[0].create_file_dialog(
             webview.OPEN_DIALOG, allow_multiple=False,
-            file_types=("PCSX2 (*.exe)", "All files (*.*)"))
+            file_types=linux.types("PCSX2", ("AppImage",) if LINUX else ("exe",)))
         if not res:
             return None
         p = res[0] if isinstance(res, (list, tuple)) else res
@@ -518,7 +522,7 @@ class AppApi:
     def pick_open_file(self):
         res = self.window[0].create_file_dialog(
             webview.OPEN_DIALOG, allow_multiple=False,
-            file_types=("Archives (*.dat;*.zip)", "All files (*.*)"))
+            file_types=linux.types("Archives", ("dat", "zip")))
         if not res:
             return None
         return res[0] if isinstance(res, (list, tuple)) else res
@@ -561,7 +565,7 @@ class AppApi:
         """
         res = self.window[0].create_file_dialog(
             webview.OPEN_DIALOG, allow_multiple=False,
-            file_types=("PS2 disc image (*.iso)", "All files (*.*)"))
+            file_types=linux.types("PS2 disc image", ("iso",)))
         if not res:
             return None
         p = res[0] if isinstance(res, (list, tuple)) else res
@@ -605,7 +609,9 @@ class AppApi:
         """Relaunch this exe and close this window. The saved settings are
         read fresh on the way up, which is the entire point."""
         import subprocess
-        if getattr(sys, "frozen", False):
+        if LINUX:
+            linux.restart_when_closed()
+        elif getattr(sys, "frozen", False):
             subprocess.Popen([sys.executable])
         else:
             subprocess.Popen([sys.executable] + sys.argv)
@@ -650,7 +656,8 @@ class AppApi:
             return {"ok": False, "error": "GitHub could not be reached: %s" % ex, "current": cur}
         latest = (rel.get("tag_name") or "").lstrip("vV")
         assets = rel.get("assets") or []
-        zipa = next((a for a in assets if a.get("name", "").endswith("-full.zip")), None)
+        ending = "-x86_64.AppImage" if LINUX else "-full.zip"
+        zipa = next((a for a in assets if a.get("name", "").endswith(ending)), None)
         sha = next((a for a in assets if zipa and a.get("name") == zipa["name"] + ".sha256"), None)
         newer = self._version_tuple(latest) > self._version_tuple(cur)
         AppApi._update = {"version": latest, "zip": zipa, "sha": sha} if (newer and zipa) else None
@@ -674,6 +681,8 @@ class AppApi:
             return {"ok": False, "error": "Check for updates first."}
         if not getattr(sys, "frozen", False):
             return {"ok": False, "error": "Updating works in the packaged app only (this is running from source)."}
+        if LINUX:
+            return linux.apply_update(AppApi, up, self.window[0])
         install = os.path.dirname(os.path.abspath(sys.executable))
         try:                                               # can this folder be written? (Program Files cannot)
             probe = os.path.join(install, ".update_probe")
@@ -853,7 +862,7 @@ def _existing_parent(d):
         if parent == d:
             break
         d = parent
-    return d or "C:\\"
+    return d or ("/" if LINUX else "C:\\")
 
 
 def _firstrun_html():
@@ -916,8 +925,12 @@ def main(argv=None):
     # the likeliest failure on the older Windows 10 machines that still have a
     # PS2 emulator on them.
     TIMINGS["webview2"] = webview2.version() or ""
-    if webview2.preflight() is None:
+    if not LINUX and webview2.preflight() is None:
         return 3
+
+    gui = linux.gui()                                      # {} on Windows; Qt on Linux
+    if "--smoke" in argv or os.environ.get("RDR_SMOKE"):
+        return linux.smoke(s, res, paths, _firstrun_html, AppApi, _SPLASH, gui)
 
     server = StudioServer()
     window_ref = []
@@ -978,7 +991,7 @@ def main(argv=None):
             elif "--timings" in argv or _arg_value(argv, "--timings-file"):
                 _report(window_ref[0], argv)
 
-        webview.start(boot, win, debug="--debug" in argv, **_persist())
+        webview.start(boot, win, debug="--debug" in argv, **_persist(), **gui)
     else:
         with open(_firstrun_html(), encoding="utf-8") as fh:
             html = fh.read()
@@ -991,9 +1004,9 @@ def main(argv=None):
         window_ref.append(win)
         if "--verify-firstrun" in argv:
             webview.start(lambda _w: _verify_firstrun(win, argv), win,
-                          debug="--debug" in argv)
+                          debug="--debug" in argv, **gui)
         else:
-            webview.start(debug="--debug" in argv)
+            webview.start(debug="--debug" in argv, **gui)
 
     server.stop()
     if TIMINGS:

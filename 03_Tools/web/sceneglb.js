@@ -7,7 +7,7 @@ import * as THREE from 'three';
 
 const FLOAT = 5126, USHORT = 5123, UINT = 5125;
 
-class Glb {
+export class Glb {
   constructor() {
     this.parts = [];
     this.size = 0;

@@ -51,3 +51,12 @@ settings.json
 
 # the recomp build files the Studio carries (staged by packaging/stage_recomp_patch.py)
 03_Tools/recomp_patch/
+
+# zombie clips of the maintainer's own: not part of the Studio, never committed or released
+03_Tools/rdrstudio/zombie_bo3_blob.py
+03_Tools/research/zombie_swing/bo3/
+03_Tools/research/zombie_swing/
+
+# back-up copies left by hand
+*.bak
+03_Tools/ps2code/*/_build/

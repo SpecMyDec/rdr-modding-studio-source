@@ -1,12 +1,17 @@
-# RDR Modding Studio 2.1 (source)
+# RDR Modding Studio 2.6 (source)
 
 A modding tool and 3D level editor for **Red Dead Revolver** (PlayStation 2, USA, SLUS-20500):
 levels, models, collision, textures, animations (BVH and glTF), game data tables, save files, audio
-and streams, Flash menus, cutscenes, mod packs and executable "code mods". Windows desktop app
-(Python + pywebview).
+and streams, Flash menus, cutscenes, mod packs and executable "code mods". Desktop app for
+Windows and Linux (Python + pywebview).
 
-**Download:** the ready-made app is on this repository's [Releases](../../releases) page
-(`RDR-Modding-Studio-2.5.0-full.zip`: unzip anywhere and run `RDR Modding Studio.exe`).
+**Download:** the ready-made app is on this repository's [Releases](../../releases) page:
+
+- **Windows:** `RDR-Modding-Studio-2.6.0-full.zip` -- unzip anywhere and run `RDR Modding Studio.exe`.
+- **Linux** (x86-64): `RDR-Modding-Studio-2.6.0-x86_64.AppImage` -- mark it executable
+  (`chmod +x RDR-Modding-Studio-*.AppImage`, or the file's properties) and run it. If its window stays away because of a
+  graphics driver, start it with `RDR_SOFTWARE=1`. The PS2 side plays in PCSX2. The Xbox side edits and builds the same;
+  the recomp itself (`RDR.exe`) is a Windows program and needs Wine or Steam's Proton to play.
 
 This is a fork of [RDR Modding Studio 1.4.0](https://github.com/pop123321pop/rdr-modding-studio) by
 pop123321pop. It adds, among other things, the RDR Data Editor built in (a mods folder built into the
@@ -16,6 +21,8 @@ editor, a fixed Blender animation round trip, glTF export of a clip on its model
 2.1 adds the Xbox version alongside the PS2: one mod builds into either game (the Xbox side through the
 RDR XBE recomp's game files), the Script Hooks tab (the trainer with controller mapping, unlocks), Replace All
 Characters, weapon model .mod / .xmod import and export, and each level's enemy roster in Logic > Missions.
+2.6 adds Showdown game modes of your own, with Survival and Zombies (rounds, perks, Pack-a-Punch, buyable doors, bots),
+mods that install from one `.rdrmod` file (Import mod, top bar), and a Linux version.
 Everything it changed, and the research behind it: [05_Docs/RESEARCH/FORK-CHANGES.md](05_Docs/RESEARCH/FORK-CHANGES.md).
 
 ## You need your own disc
@@ -49,6 +56,9 @@ py -3 build_app.py             # creates its own venv, freezes with PyInstaller,
 `py -3 build_app.py --internal` builds the **Full** edition this fork ships
 (`03_Tools/packaging/dist/internal/`, zipped as `RDR-Modding-Studio-<version>-full.zip`); without `--internal`
 it builds the original's public edition, which hides 14 tools. Details: `03_Tools/packaging/BUILDING.md`.
+
+The Linux AppImage is built and started on Ubuntu and Arch Linux by `.github/workflows/appimage.yml` when a release is
+published; by hand, on Linux: `python packaging/appimage.py`.
 
 ## Tests
 

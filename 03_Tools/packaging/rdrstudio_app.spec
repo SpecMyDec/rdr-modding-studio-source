@@ -78,9 +78,15 @@ if EDITION != "release":
         # lands one level up from the toolkit inside the bundle.
         datas.append((p, "."))
 
-hiddenimports = [
+LINUX = os.name == "posix"                # packaging/appimage.py: the window is Qt WebEngine, bundled
+
+hiddenimports = ([
+    "webview.platforms.qt", "qtpy", "PyQt6.QtWebEngineWidgets", "PyQt6.QtWebEngineCore", "PyQt6.QtWebChannel",
+    "PyQt6.QtNetwork",
+] if LINUX else [
     "webview.platforms.edgechromium",
     "clr_loader",
+]) + [
     "PIL.Image",
     # DISC > Data Editor: the RDR Data Editor's build scripts, imported from
     # rdrstudio/dataeditor_lib through sys.path (so the analysis cannot see them)
@@ -88,7 +94,16 @@ hiddenimports = [
     "rdrformats.ps2rsc", "rdrformats.mod", "rdrformats.builder", "rdrformats.skel", "rdrformats.tex",
     "rdrformats.bnd", "rdrformats.bnd_write", "rdrformats.disc", "rdrformats.zoneanim", "strtbl_tool",
     "rdrstudio.dataeditor", "rdrstudio.dataeditor_more", "rdrstudio.xsound", "rdrstudio.xboxdisc", "rdrstudio.pendingrebuild",
-    "rdrstudio.movingpart",
+    "rdrstudio.movingpart", "rdrstudio.blendlevel", "rdrstudio.train_sound",
+    # Media > Videos/Pictures: ffmpeg (imageio-ffmpeg brings its own, collected by its hook) for watching the movies
+    # and making a PS2 one from any video; and the modules imported inside functions only
+    "imageio_ffmpeg", "rdrstudio.movies", "rdrstudio.movieroutes", "rdrstudio.showfx", "rdrstudio.enemyspawn",
+    "rdrstudio.charbring", "rdrstudio.realspawn", "rdrstudio.fbxanim", "rdrstudio.rdr_retarget_src", "rdrstudio.animnew",
+    # Showdown > Gamemodes: Survival's PS2 code (its built C) for the Data Editor's build
+    "rdrstudio.survival", "rdrstudio.codemods_survival", "rdrstudio.codemods_survival_blob", "rdrstudio.zombie_swing_blob", "rdrstudio.zombieclips",
+    # perk machine models read from a path (objpath): the pictures of a Call of Duty export are TIFF / TGA / DDS
+    "rdrstudio.objpath", "rdrstudio.zombievoice", "PIL.TiffImagePlugin", "PIL.TgaImagePlugin", "PIL.DdsImagePlugin", "PIL.PngImagePlugin",
+    "PIL.JpegImagePlugin", "PIL.BmpImagePlugin",
 ]
 
 excludes = [
@@ -100,8 +115,16 @@ excludes = [
     # format nobody is going to import a saloon wall as.
     "PIL.AvifImagePlugin", "PIL.ImageQt", "PIL.ImageTk", "PIL.ImageShow",
 ]
+if LINUX:
+    excludes += ["webview.platforms.gtk", "webview.platforms.winforms", "webview.platforms.edgechromium", "gi"]
 if not NUMPY:
     excludes.append("numpy")
+# zombie clips of the maintainer's own (rdrstudio/zombie_bo3_blob.py, never in git): only in a personal build
+# (build_app.py --personal); a release must not carry them even when the file is on the build machine
+if os.environ.get("RDR_PERSONAL") == "1" and os.path.isfile(os.path.join(TOOLS, "rdrstudio", "zombie_bo3_blob.py")):
+    hiddenimports.append("rdrstudio.zombie_bo3_blob")
+else:
+    excludes.append("rdrstudio.zombie_bo3_blob")
 
 # Dropping the AVIF codec has to be done at the binary level too: excluding the
 # plugin module leaves the .pyd behind because nothing else references it.

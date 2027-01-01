@@ -249,6 +249,27 @@ def run(server, url, out=sys.stdout):
     check("third-party licences are in the build", n_lic > 3,
           "%d files in licenses\\" % n_lic)
 
+    # --- a small level through the .blend export: Blender started from inside this program (2026-12-29). Without a
+    # Blender on the PC the same route answers with a .zip.
+    try:
+        import struct
+        js = json.dumps({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+                         "nodes": [{"name": "check", "extras": {"rdr_collection": "Level/Check", "rdr_shown": 1}}]}).encode()
+        js += b" " * (-len(js) % 4)
+        glb = b"glTF" + struct.pack("<II", 2, 20 + len(js)) + struct.pack("<I", len(js)) + b"JSON" + js
+        t0 = time.perf_counter()
+        with urllib.request.urlopen(urllib.request.Request(url + "api/level_blend?name=check", data=glb, method="POST"), timeout=120) as r:
+            body, fname, said = r.read(), r.headers.get("X-RDR-File") or "", r.headers.get("X-RDR-Said") or ""
+        good = fname.endswith("_blender.zip") or (fname.endswith(".blend") and said.startswith("1 objects in 2 collections"))
+        check("export: a level as a Blender project", good, "%s, %s, %.1f s" % (fname or body[:200], said, time.perf_counter() - t0))
+    except Exception as ex:                                # noqa: BLE001
+        check("export: a level as a Blender project", False, str(ex)[:200])
+    try:
+        import importlib
+        check("sound: the train's own", hasattr(importlib.import_module("rdrstudio.train_sound"), "mix"))
+    except Exception as ex:                                # noqa: BLE001
+        check("sound: the train's own", False, str(ex)[:200])
+
     passed = sum(1 for r in results if r["ok"])
     out.write("\n%d/%d checks passed\n" % (passed, len(results)))
     return results, passed == len(results)

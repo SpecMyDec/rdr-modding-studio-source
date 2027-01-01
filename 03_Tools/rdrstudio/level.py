@@ -370,15 +370,34 @@ class Level:
             if ci is not None:
                 by_res.setdefault(ci, n)
 
+        # a moving part's riding collision is kept around its pivot (the bone carries it): drawn there, on the part --
+        # drawn at its own numbers it stood by the world's middle, where the user moved it away from its part and
+        # the platform had no collision (2026-12-23)
+        from . import movingpart as _MP
+        zone_chunk = {n.name: scene.chunk_of(n) for n in self.nodes if n.kind == "zone"}
+
+        def _mover_pivot(name):
+            if not name or not name.startswith("bound_"):
+                return None
+            zn = "zone_" + name[len("bound_"):]
+            ci = zone_chunk.get(zn)
+            if not _MP.is_moving_zone(zn) or ci is None or ci + 2 >= len(r.chunks) or r.chunks[ci + 2].tag != "SKE0":
+                return None
+            try:
+                return list(_MP._za().read_ske0(r.raw(ci + 2))["pivot"])
+            except Exception:                               # noqa: BLE001
+                return None
+
         meshes = []
         tv = tt = 0
         for index, m in sorted(r.bounds().items()):
             if not m.tris:
                 continue
             node = by_res.get(index)
+            piv = _mover_pivot(getattr(node, "name", None))
             pos = []
             for v in m.verts:
-                pos.extend(round(c, precision) for c in v)
+                pos.extend(round(c + (piv[k] if piv else 0.0), precision) for k, c in enumerate(v))
             idx = []
             for t in m.tris:
                 idx.extend(t)
@@ -386,9 +405,9 @@ class Level:
                 resourceIndex=index,
                 uid=getattr(node, "uid", None),
                 name=node.name if node else "bound_%d" % index,
-                positions=pos, indices=idx,
-                min=[round(c, precision) for c in m.aabb_min],
-                max=[round(c, precision) for c in m.aabb_max]))
+                positions=pos, indices=idx, moving_part=piv is not None,
+                min=[round(c + (piv[k] if piv else 0.0), precision) for k, c in enumerate(m.aabb_min)],
+                max=[round(c + (piv[k] if piv else 0.0), precision) for k, c in enumerate(m.aabb_max)]))
             tv += len(m.verts)
             tt += len(m.tris)
 
@@ -439,11 +458,12 @@ class Level:
             idx = []
             for t in m["tris"]:
                 idx.extend(t)
-            cols = []
+            cols, alphas = [], []
             for c4 in m["colors"][:len(m["verts"])]:
                 # PS2 stores alpha with 0x80 as fully opaque; colour channels
                 # are 0..255 but authored against a 2x overbright convention.
                 cols.extend(min(1.0, c / 128.0) for c in c4[:3])
+                alphas.append(round(min(1.0, c4[3] / 128.0), 3) if len(c4) > 3 else 1.0)
             uvs = []
             for uv in m["uvs"][:len(m["verts"])]:
                 uvs.extend(round(x, 5) for x in uv)
@@ -496,6 +516,9 @@ class Level:
                                name=name, second_pass=second, lit=lit,
                                positions=pos, indices=idx,
                                colors=cols if len(cols) == len(pos) else [],
+                               # vertex alpha, only where it is not all opaque: the Mansion's shadow "gels" (black,
+                               # untextured, see-through by their alpha) were drawn as solid tan floors (2026-12-18)
+                               alphas=alphas if alphas and len(alphas) * 3 == len(pos) and min(alphas) < 1.0 else None,
                                uvs=uvs if len(uvs) * 3 == len(pos) * 2 else [],
                                texture=tex, groups=groups,
                                texture_name=(textable[tex][1]["name"]
@@ -531,6 +554,18 @@ class Level:
             if getattr(n, "uid", None) == uid:
                 return n
         raise KeyError("no node with uid %d" % uid)
+
+    def uid_named(self, uid, name, kind=None):
+        """The object the page means: `uid` when that is still `name`, else the one object of that name now (a build in
+        between gave the objects other numbers, 2026-12-27)."""
+        n = next((n for n in self.nodes if getattr(n, "uid", None) == uid), None)
+        if n is not None and n.name == name:
+            return uid
+        same = [n for n in self.nodes if n.name == name and (kind is None or n.kind == kind)]
+        if len(same) != 1:
+            raise ValueError("%s is %s: open the level again" % (name, "not in this level any more" if not same else
+                                                                 "in this level %d times" % len(same)))
+        return same[0].uid
 
     # A `line_room_*` spline states a room's nominal extent; it is metadata, not
     # content. One of them, `line_room_newgrnd`, ships in EVERY level as a
@@ -860,6 +895,19 @@ class Level:
 
     def move(self, uid, xyz, keep_width=False, allow_grow=False):
         n = self.by_uid(uid)
+        if n.kind == "line" and n.verts and self._plain_line(n):
+            # a spline's points are the level's own places already: they move, its matrix stays as it is (2026-12-27,
+            # the train wreck's fires)
+            d = [float(a) - b for a, b in zip(xyz, n.xyz())]
+            wide = [e for i, v in enumerate(n.verts)
+                    for e in scene.edit_vertex(n, i, [c.value + d[k] for k, c in enumerate(v)], keep_width)]
+            if allow_grow:
+                return {n.source: wide}
+            got = self._fitting(n, wide, keep_width)
+            if got is not None:
+                return got
+            return {n.source: [e for i, v in enumerate(n.verts)
+                               for e in scene.edit_vertex(n, i, [c.value + d[k] for k, c in enumerate(v)], True)]}
         wide = scene.edit_node_position(n, xyz, keep_width)
         # With growth allowed the slot is not a constraint, so the precision
         # narrowing that exists only to squeeze into it is skipped -- growing
@@ -920,6 +968,19 @@ class Level:
             raise IndexError("%s has %d point(s); there is no point %d"
                              % (n.name, len(n.verts), index + 1))
         return {n.source: scene.edit_vertex(n, index, xyz, keep_width)}
+
+    @staticmethod
+    def _plain_line(n):
+        """A spline whose matrix turns and stretches nothing (so a shift of its points is a shift of the spline)."""
+        r = [v.value for v in (n.rot or [])]
+        return len(r) != 9 or all(abs(v - (1.0 if i % 4 == 0 else 0.0)) < 1e-4 for i, v in enumerate(r))
+
+    def set_verts(self, uid, points):
+        """All the points of a spline at once, fewer (or more) than it had (2026-12-27: points taken out)."""
+        n = self.by_uid(uid)
+        if n.kind != "line" or not n.verts:
+            raise KeyError("%s has no points" % n.name)
+        return {n.source: scene.edit_verts(self._read(n.source), n, points)}
 
     def set_attributes(self, uid, changes):
         """Rewrite typed per-instance attributes in place. Values are strings.

@@ -69,6 +69,25 @@ def _lib():
     return ml()
 
 
+def _move(p, by, near=None, place=(0.0, 0.0, 0.0), turn=None, flat=None, ground=False):
+    """One point of a set where it goes (the Xbox's models and the PS2's decoded triangles alike)."""
+    p = [p[k] + place[k] for k in range(3)]
+    if turn:
+        hx, hz, c, s = turn[0], turn[1], math.cos(math.radians(turn[2])), math.sin(math.radians(turn[2]))
+        p = [hx + (p[0] - hx) * c - (p[2] - hz) * s, p[1], hz + (p[0] - hx) * s + (p[2] - hz) * c]
+    if flat and p[1] > 0.0:
+        b = (math.hypot(p[0] - flat[0], p[2] - flat[1]) - flat[2]) / (flat[3] - flat[2])
+        b = max(0.0, min(1.0, b))
+        p[1] = p[1] * b if ground else p[1] - (1.0 - b) * 0.5      # what grows there goes down about as much
+    if near:
+        eye, start, part = near
+        far = sum((p[k] - eye[k]) ** 2 for k in range(3)) ** 0.5
+        if far > start:
+            f = (start + (far - start) * part) / far
+            p = [eye[k] + (p[k] - eye[k]) * f for k in range(3)]
+    return tuple(p[k] + by[k] for k in range(3))
+
+
 def _shift_mod(data, by, near=None, place=(0.0, 0.0, 0.0), turn=None, flat=None, ground=False):
     """A level model moved: its vertices (position first, whatever the format) and its bounding sphere's centre."""
     _b, _m, _w, _p, R = _lib()
@@ -78,21 +97,7 @@ def _shift_mod(data, by, near=None, place=(0.0, 0.0, 0.0), turn=None, flat=None,
     at = struct.unpack_from("<I", data, vb + 4)[0]
     for v in range(len(mesh.vertices)):
         p = struct.unpack_from("<3f", data, at + v * stride)
-        p = [p[k] + place[k] for k in range(3)]
-        if turn:
-            hx, hz, c, s = turn[0], turn[1], math.cos(math.radians(turn[2])), math.sin(math.radians(turn[2]))
-            p = [hx + (p[0] - hx) * c - (p[2] - hz) * s, p[1], hz + (p[0] - hx) * s + (p[2] - hz) * c]
-        if flat and p[1] > 0.0:
-            b = (math.hypot(p[0] - flat[0], p[2] - flat[1]) - flat[2]) / (flat[3] - flat[2])
-            b = max(0.0, min(1.0, b))
-            p[1] = p[1] * b if ground else p[1] - (1.0 - b) * 0.5      # what grows there goes down about as much
-        if near:
-            eye, start, part = near
-            far = sum((p[k] - eye[k]) ** 2 for k in range(3)) ** 0.5
-            if far > start:
-                f = (start + (far - start) * part) / far
-                p = [eye[k] + (p[k] - eye[k]) * f for k in range(3)]
-        struct.pack_into("<3f", out, at + v * stride, *(p[k] + by[k] for k in range(3)))
+        struct.pack_into("<3f", out, at + v * stride, *_move(p, by, near, place, turn, flat, ground))
     if near or turn:                                      # its ball: round the new points
         pts = [struct.unpack_from("<3f", out, at + v * stride) for v in range(len(mesh.vertices))]
         c = [(min(p[k] for p in pts) + max(p[k] for p in pts)) / 2 for k in range(3)]
@@ -272,6 +277,104 @@ def into_xbox(read, names, bundle, zones, movie, stem, spec=None):
         n += 1
     return rscwrite.write_bundle(chunks, rscwrite.ALIGN), zones, extra, n
 
+
+
+# the PS2 too (2026-12-18): a set is copied by decoding each PS2 model of its level, moving its points as into_xbox does and
+# writing it again (a PS2 model is packed for the vector unit: its places cannot be moved where they lie, as the Xbox's are), cut
+# to what the show's camera sees: the sheriff's office, and Hell Pass's two (the track tiles, the Governor's office and its
+# porch). Pieces the show moves by name (the cell door) go along with their motion and rest place, as on the
+# Xbox (2026-12-19: without the door a black strip stood between the bars), where the set is only moved, not bent or turned.
+
+
+# Hell Pass slides its world along with the coach (and its last stretch zeroes the slide without moving what slid, which a
+# set put in the level keeps): codemods_rtshow puts it all back before a show is made -- seen 2026-12-18, the Governor's
+# office shot for shot as on the Xbox, in the mansion's own light (PS2_LIGHT)
+PS2_SETS = {"tosher05", "tosher06", "stgmid01", "stgend01"}
+# its textures at most this a side: at 128 the office over the Bridge's own filled the PS2's video memory (the top of the
+# picture came out as coloured noise, 2026-12-18)
+PS2_TEX = 64
+
+
+# its light on the PS2: (archive, the level whose lights, the level whose fog) -- the office's own level (lvl_mansintb) has
+# no lights of its own, the mansion's first floor (lvl_mansinta, in the same archive) is lit as the house is. Written as
+# <show>_lvl/_cre/_shb.lgt and <show>.fog into the playing level's archive; codemods_rtshow puts them in while it plays.
+PS2_LIGHT = {"stgend01": ("lvls_sng/mansintb.dat", "lvl_mansinta", "lvl_mansintb")}
+
+
+def ps2_light_files(read, names, movie, show):
+    """{file: bytes}: the light a PS2 show takes along (PS2_LIGHT), under the show's name."""
+    if movie not in PS2_LIGHT:
+        return {}
+    arch, lights, fog = PS2_LIGHT[movie]
+    out = {}
+    for kind in ("lvl", "cre", "shb"):
+        f = "%s_%s_01.lgt" % (lights, kind)
+        if f in names:
+            out["%s_%s.lgt" % (show, kind)] = read(arch, f)
+    if fog + ".fog" in names:
+        out[show + ".fog"] = read(arch, fog + ".fog")
+    return out
+
+
+def into_ps2(read, names, bundle, zones, movie, stem, cams=None, spec=None, name="gs"):
+    """read(archive, file) over the PS2 game; names: the source archive's files. -> (.rsc, .znes text, models, triangles).
+    Each point goes where into_xbox puts it (TILES, TURN, FLAT, NEAR, CUT, DROP; a STILL moving part as a plain piece,
+    its light its own); spec: another level of the same place (MORE), name: its pieces' names, apart from the first's."""
+    from .modeladd import from_bundle_chunk
+    from . import protoset as PT
+    arch, level, leave, by = spec or SETS[movie]
+    rsc = read(arch, level + ".rsc")
+    builder, _m, _rw, _p2, R = _lib()
+    src = [(c.tag, c.data) for c in R.read_chunks(rsc)]
+    moves = movie not in NEAR and movie not in TILES and movie not in TURN and movie not in FLAT
+    pieces, textures = [], {}
+    for f in sorted(x for x in names if re.fullmatch(re.escape(level) + r"_\w+\.znes", x)):
+        place = (0.0, 0.0, 0.0)
+        if movie in ONLY and not f.endswith(tuple("_%s.znes" % k for k in ONLY[movie])):
+            continue
+        if movie in TILES:
+            place = next((v for k, v in TILES[movie].items() if f.endswith("_%s.znes" % k)), None)
+            if place is None:
+                continue
+        text = read(arch, f).decode("latin-1").replace("\r", "")
+        for node, body in re.findall(r"(?s)node (\S+) \{(.*?)\n\}", text):
+            anim = "anim" in node.lower() and node not in STILL
+            if re.search("(?i)" + leave, node) or (anim and not moves):
+                continue
+            m = re.search(r"resourceIndex\s+(\d+)", body)
+            if not m:
+                continue
+            more, num = {}, int(m.group(1))
+            if anim:
+                if [t for t, _d in src[num:num + 2]] != ["SAN0", "SKE0"]:
+                    continue
+                # a part of several bones (the jail's chair) would be written on one: it stands where it is, a plain piece
+                if src[num - 1][1][1] < 2:
+                    more = {"zone": node, "clip": (_shift_san(src[num][1], by), _shift_ske(src[num + 1][1], by))}
+            try:
+                tris, mats, tex = from_bundle_chunk(rsc, int(m.group(1)), xbox=False)
+            except Exception:                              # noqa: BLE001
+                continue
+            for box in (CUT.get(movie, {}).get(node), CUT2.get(movie, {}).get(node)):
+                if box:
+                    tris = [t for t in tris if not in_box(t.corners, box)]
+            down = DROP.get(movie, {}).get(node, 0.0)
+            at = (by[0], by[1] - down, by[2])
+            args = (NEAR.get(movie), place, TURN.get(movie, {}).get(node), FLAT.get(movie), "grnd" in node.lower())
+            light = STILL.get(node)
+            for t in tris:
+                t.corners = tuple(builder.Corner(position=_move(c.position, at, *args), normal=c.normal, uv1=c.uv1,
+                                                 color=light or c.color) for c in t.corners)
+            alpha = re.match(r"(?i)zone_alpha_\d+_*", node)
+            # named as into_xbox names them: "skydome" left out -- a piece called so is drawn as the playing level's sky
+            pname = re.sub(r"[^a-z0-9]", "", re.sub(r"_\d\d$", "", re.sub(r"(?i)^zone_(alpha_\d+_*)?(skydome)?_?", "", node.replace("_anim", ""))).lower())[:20]
+            if tris:
+                pieces.append((pname or "piece", tris, mats, bool(alpha), more))
+                textures.update({k.lower(): v for k, v in tex.items()})
+    if cams:
+        pieces = PT.seen_only(pieces, cams, by)
+    out, zones = PT.into_ps2(bundle, zones, stem, pieces, textures, name=name, side=PS2_TEX)
+    return out, zones, len(pieces), sum(len(pc[1]) for pc in pieces)
 
 # a place whose level has another light than the one it was filmed in, read off the movie: the train's is the open air's, the
 # car is dim, its far end lost in a grey haze

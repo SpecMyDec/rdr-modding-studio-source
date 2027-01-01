@@ -69,6 +69,7 @@ const WHERE = {
   editor: 'LEVEL', env: 'LEVEL', textures: 'LEVEL', music: 'LEVEL', loadshow: 'LEVEL', cutscenes: 'LEVEL',
   cast: 'LOGIC', states: 'LOGIC', campaign: 'LOGIC', rules: 'LOGIC', unlocks: 'LOGIC',
   behaviour: 'LOGIC', links: 'LEVEL', scripting: 'LOGIC', ailogic: 'LOGIC', aiaction: 'LOGIC', ailtables: 'LOGIC', aiacttbl: 'LOGIC',
+  abilities: 'ABILITIES',
   weapons: 'BALANCE', creatures: 'BALANCE', fields: 'BALANCE', strings: 'TEXT',
   csv: 'TEXT', hudtext: 'TEXT', pck: 'TEXT', rig: 'BALANCE',
   anim: 'ANIMATION', audio: 'MEDIA', movies: 'MEDIA', menus: 'TEXT',

@@ -28,6 +28,15 @@ VOICES = 98
 # sent CUE, spawns at the .aisp's spawn point "actors", and goes again at END
 OP_COMMAND = 1061
 OP_BLACK = 1432
+OP_SCREEN = 1442         # ("JetBlack", 1): a screen effect, at once
+OP_HUSH = 1344           # (sound ID, seconds): every stream playing with that ID off -- the ID column of the sound lists
+                         # (a sound's byte +0x37, 0x27D450), not its list: 124 every level's music, 125 its voices
+MUSIC = 99
+MUSIC_ID = 124           # op1344(99, ..) stops nothing: the mansion's music played on over its ending (2026-12-17)
+OP_END_LEVEL = 1428
+# three the game does not have, and passes over; the PS2's added code (codemods_rtshow) and the recomp do them: the screen
+# black but for a show; that and the level standing still, as it did while a movie played; both over
+OP_COVER, OP_HOLD, OP_FREE = 1443, 1445, 1447
 OP_EFFECT = 1526         # ("kFX_Sequence<name>", x, y, z): starts <name>.fx
 ACTORS, CUE, END = 0xFD676097, 0xF60D52E4, 0x9186AA84
 
@@ -115,7 +124,24 @@ def add_sound(csv_text, movie, volume=100, code=None, stream=None):
     return csv_text.rstrip("\r\n") + eol + eol.join(rows) + eol, code
 
 
-def convert_script(data, shows, sounds=None, actors=(), effects=None, ready=1, groups=None, own=None):
+def ps2_holds(de):
+    """Is there a scene in the PS2 build with people of its own."""
+    st = state(de)
+    return any(on_ps2(m) for m in st["on"]) or any(e.get(k) for e in st["edits"].values() for k in ("cast", "added", "new"))
+
+
+def _blacks(act):
+    """Does an action leave the screen black (True), show it again (False), neither (None)."""
+    out = None
+    for c in act.get("cmds", []):
+        if c["op"] == OP_BLACK or c["op"] == OP_SCREEN and "black" in str(c["args"][0][1]).lower():
+            out = True
+        elif c["op"] == OP_FADE_IN:
+            out = False
+    return out
+
+
+def convert_script(data, shows, sounds=None, actors=(), effects=None, ready=1, groups=None, own=None, hold=False):
     """The script with each movie of `shows` ({movie: show}) played as its show -> (bytes, [movies swapped]).
 
     sounds {movie: code}: the show's sound, started with it and stopped after it (a skipped show leaves it playing), the
@@ -123,7 +149,8 @@ def convert_script(data, shows, sounds=None, actors=(), effects=None, ready=1, g
     `ready` seconds before, under a black screen, and sent off after (the PS2 reads them off the disc: a show begun with
     one of them not there yet crashes it). groups {show: its performers' group}: the one group "Actors" without it.
     effects {show: name}: an effect started with the cast. own {show: its sound's code, or None}: shows the script plays
-    already, changed by the user: their performers are called the same way, the sound started before them is that one."""
+    already, changed by the user (hold: the level stands still meanwhile and the screen is black around the show, as
+    around a movie: OP_HOLD .. OP_FREE; left black when the level ends next): their performers are called the same way, the sound started before them is that one."""
     doc, done, acts, own = A.parse(data), [], [], own or {}
 
     def shown(c):
@@ -158,13 +185,20 @@ def convert_script(data, shows, sounds=None, actors=(), effects=None, ready=1, g
 
     def on_stage(act):
         return any(show in actors for show in plays[id(act)])
+    ends = [any(c["op"] == OP_END_LEVEL for a_ in doc["actions"][n + 1:] for c in a_.get("cmds", [])) for n in range(len(doc["actions"]))]
+    was_black, dark = [], None
+    for act in doc["actions"]:                             # the screen as the script has it when an action comes
+        was_black.append(dark)
+        b = _blacks(act)
+        dark = dark if b is None else b
     for n, act in enumerate(doc["actions"]):
         # movies in a row: off after the last, or the level is seen between them; people of groups of their own (the PS2,
         # which has no room for two casts) go after each
         staged = on_stage(act)
         last = staged and not (n + 1 < len(doc["actions"]) and on_stage(doc["actions"][n + 1]))
         if staged:
-            acts.append(_command("acttime < %g" % ready, [(OP_BLACK, [])] + call([act] if groups else _run(doc["actions"], n, on_stage), CUE)))
+            stop = [(OP_COVER if own else OP_HOLD, [])] + ([] if own else [(OP_HUSH, [MUSIC_ID, 0.0])]) if hold else [(OP_BLACK, [])]
+            acts.append(_command("acttime < %g" % ready, stop + call([act] if groups else _run(doc["actions"], n, on_stage), CUE)))
             for m in (_bare(c["args"][1][1]) for c in act["cmds"] if c["op"] == OP_MOVIE):
                 if (effects or {}).get(shows.get(m)):
                     acts.append(_command("acttime < 0.01", [(OP_EFFECT, ['"kFX_Sequence%s"' % effects[shows[m]], (0.0, 0.0, 0.0)])]))
@@ -194,9 +228,13 @@ def convert_script(data, shows, sounds=None, actors=(), effects=None, ready=1, g
         if "cmds" in act:
             act["cmds"] = cmds
         if staged and not last:                         # the level would be seen until the next one's first picture
-            acts.append(_command("acttime < 0.2", [(OP_BLACK, [])] + (call([act], END) if groups else [])))
+            acts.append(_command("acttime < 0.2", ([] if hold else [(OP_BLACK, [])]) + (call([act], END) if groups else [])))
         if last:
-            acts.append(_command("acttime < 0.5", call([act] if groups else _run(doc["actions"], n, on_stage, -1), END)))
+            again = [(OP_SCREEN, ['"JetBlack"', 1])] if hold and was_black[n] else []      # black before it: black after
+            acts.append(_command("acttime < %g" % (0.2 if hold else 0.5),
+                                 again + call([act] if groups else _run(doc["actions"], n, on_stage, -1), END)))
+            if hold and not ends[n]:
+                acts.append(_command("acttime < 0.05", [(OP_FREE, [])]))
     for act in acts:
         act.pop("sound", None)
     doc["actions"] = acts
@@ -221,7 +259,7 @@ def _command(when, cmds):
     """An action: its condition's text and [(op, [values])]."""
     act = {"head": [], "when": S.parse_cond(when), "cmds": []}
     for op, vals in cmds:
-        act["cmds"].append({"op": op, "args": list(zip(A.layout(op) or [], vals))})
+        act["cmds"].append({"op": op, "args": list(zip(A.layout(op) or {OP_SCREEN: ["str", "int"]}.get(op, []), vals))})
     return act
 
 
@@ -240,11 +278,15 @@ def add_spawn_point(aisp_text):
             + "\t\tWorld\t0.000000\t0.000000\t0.000000 \t0.000000 " + eol + "\t}" + aisp_text[at:])
 
 
+# NeedsSound 0, as the game's own performers have it (Battle Royale's Jackswift, Saloon's Brim_JCK): the level does not
+# look for the character's own sounds. Without it, on the PS2 a character whose sounds the level does not have (Jack Swift
+# in Sheriff 1870) stopped the game while the level loaded: a null sound user at 0x27F010 (2026-12-18)
 ACTOR = """
 Enemy
 {
 	Table	Actor
 	Type	%s
+	NeedsSound	0
 	Name	%s
 	Comment	---
 	Alignment	1
@@ -270,6 +312,20 @@ Enemy
 
 # read by a class of their own: an entry with a person's weapon lines stops the reading there, no spawn point, a crash
 ANIMALS = {"doa", "shr", "bfl", "bul", "hr2", "hrs", "wlf"}     # the seven whose .cr moves like a horse
+
+# an animal brings its own sound bank into the level ("Voice and unique sounds for DOG": snd_139), people do not. On the PS2 a
+# level that never had it is left with too little sound memory for the main menu afterwards: Sheriff 1870 with the opening's
+# dog (2026-12-17) -- Quit from the reward page loads for ever, snd_50 never fits (the menu waits at 0x2832D8). Measured on
+# the levels that have them: dog 139 (Hanging), horses 137, bull 138, buffalo 130 (Ranch); the wolf is in no level, taken
+# for a dog. On the PS2 an animal goes only into a level that has its bank already.
+ANIMAL_BANKS = {"doa": 139, "wlf": 139, "shr": 137, "hrs": 137, "hr2": 137, "bul": 138, "bfl": 130}
+
+
+def unheard(names):
+    """The animals whose sound bank a level does not load: names, the files of its own .dat (not SWAT.DAT's, which has
+    every bank's list)."""
+    have = {n.lower() for n in names}
+    return {c for c, b in ANIMAL_BANKS.items() if "snd_%d.csv" % b not in have}
 
 
 # the guns the movies show on their backs and hips, by swat.guns name (the rest have theirs in hand, props of the show). The
@@ -343,7 +399,7 @@ def whole_cast(csv_text, tracks):
     return csv_text.rstrip("\r\n") + "\r\n" + "\r\n".join(more + [""]) if more else csv_text
 
 
-def cast(csv_text, known, codes=None, only=None):
+def cast(csv_text, known, codes=None, only=None, banned=()):
     """The show's .csv for a level -> (text, [tracks left out], [(code, name) to place: add_actors]).
 
     Everyone gets a performer of their own, named RT<name>, the player too: a character the level places may not be awake
@@ -353,7 +409,8 @@ def cast(csv_text, known, codes=None, only=None):
     player as "red", unseen, beside Red's own track under a stand-in's name: that row goes.
 
     codes {track: character}: who plays it, where the user changed that. only: the tracks to have a performer (a show the
-    level plays with its own people: the ones put in); the others stay as they are."""
+    level plays with its own people: the ones put in); the others stay as they are. banned: characters not to be put in
+    (unheard: the PS2's animals of another level) -- their rows go, as for a track nobody plays."""
     rows = [line.split(",") for line in csv_text.replace("\r", "").split("\n") if line.strip()]
     head, rows = rows[0], [[c.strip() for c in r] + [""] * (4 - len(r)) for r in rows[1:]]
     people = [r for r in rows if r[2].lower() == "character"]
@@ -368,7 +425,7 @@ def cast(csv_text, known, codes=None, only=None):
             names[name] = r[1]
             continue
         code = (codes or {}).get(r[0]) or code_of(r[0], known)
-        if code:
+        if code and code.lower() not in banned:
             names[name] = "RT" + re.sub(r"[^A-Za-z0-9]", "", r[1])   # an underscore is read as a space
             add[name] = (code, names[name])
     for r in rows:
@@ -455,7 +512,7 @@ def playing(st):
     return [m for m, v in MOVIES.items() if m in st["on"] or v[2] in mine]
 
 
-def made_shows(st, tgt, known, log):
+def made_shows(st, tgt, known, log, read=None):
     """The shows whose cast the user changed, and new ones where they are played: {show: (pup, csv, {track: character},
     is it new)}. Their motion goes to the edit ("motion", "tracks_of"); a new one's edit to the show it stands in for."""
     from . import cutcast as CC
@@ -477,7 +534,9 @@ def made_shows(st, tgt, known, log):
             csv = tgt.get("swat.dat", name + ".csv")
             return pup, csv.decode("latin-1") if csv else P.default_cast(P.parse_pup(pup)), tgt.get("pupshow.dat", name + ".iani")
         try:
-            pup, csv, iani, codes, left = CC.make(lambda n: tgt.get("swat.dat", n), name, e, base, lambda t: code_of(t, known))
+            # read: the mod's files first -- a new animation waiting in the mod ("no animation named ...", 2026-12-18)
+            pup, csv, iani, codes, left = CC.make(read or (lambda n: tgt.get("swat.dat", n)), name, e, base,
+                                                  lambda t: code_of(t, known))
         except Exception as ex:                            # noqa: BLE001
             log("  %s: its new cast was left out (%s)" % (title, ex))
             continue
@@ -538,8 +597,8 @@ def shift_moves(tracks, csv_text, offset):
     return [dict(track=n, move=list(offset)) for n, c in tracks if c >= 6 and P.kind_of(n, c, cast_) != "facial"]
 
 
-def put_set(per, tgt, get, put, holders, movie, area, path, log):
-    """The prototype's set for a movie into its level's Xbox files. -> True when it is in."""
+def put_set(per, tgt, get, put, holders, movie, area, path, log, xbox=True):
+    """The prototype's set for a movie into its level's Xbox files (the PS2's: xbox=False). -> True when it is in."""
     from . import protoset as PT
     try:
         pieces, textures = PT.load(path, movie)
@@ -547,7 +606,7 @@ def put_set(per, tgt, get, put, holders, movie, area, path, log):
         log("  %s: its place could not be taken from the prototype (%s)" % (movie, ex))
         return False
     done = False
-    for a in holders(area + ".xrsc"):
+    for a in holders(area + ".xrsc") if xbox else []:
         zfs = sorted(n for n in sorted(set(tgt.archives.get(a, {}).get("names", [])) | set(per.get(a, {})))
                      if re.fullmatch(re.escape(area) + r"_\w+\.xznes", n))
         if not zfs:
@@ -558,6 +617,29 @@ def put_set(per, tgt, get, put, holders, movie, area, path, log):
         for n, b in list(extra.items()) + list(PT.light_files(movie, MOVIES[movie][2]).items()):
             put(a, n, b)
         done = True
+    if not xbox and movie in PT.PS2_SETS:                 # the PS2: what the show's camera sees of it
+        show = MOVIES[movie][2]
+        try:
+            cams = PT.camera_poses(get("swat.dat", show + ".pup") or tgt.get("swat.dat", show + ".pup"),
+                                   tgt.get("pupshow.dat", show + ".iani"))
+        except Exception as ex:                            # noqa: BLE001
+            cams = []
+            log("  %s: its camera could not be read (%s)" % (movie, ex))
+        if cams:
+            seen = PT.seen_only(pieces, cams, PT.OFFSETS.get(movie, PT.OFFSET))
+            for a in holders(area + ".rsc"):
+                zfs = sorted(n for n in sorted(set(tgt.archives.get(a, {}).get("names", [])) | set(per.get(a, {})))
+                             if re.fullmatch(re.escape(area) + r"_\w+\.znes", n))
+                if not zfs:
+                    continue
+                bundle, zones = PT.into_ps2(get(a, area + ".rsc"), get(a, zfs[0]).decode("latin-1"), area, seen, textures)
+                put(a, area + ".rsc", bundle)
+                put(a, zfs[0], zones.encode("latin-1"))
+                done = True
+            if done:
+                log("  %s: its place put in from the prototype, what the camera sees of it (%d of %d triangles)"
+                    % (movie, sum(len(pc[1]) for pc in seen), sum(len(pc[1]) for pc in pieces)))
+                return done
     if done:
         log("  %s: its place put in from the prototype (%d models, %d textures)" % (movie, len(pieces), len(textures)))
     return done
@@ -591,6 +673,49 @@ def put_game_set(per, tgt, get, put, holders, movie, area, log):
     if done:
         log("  %s: its place put in from %s (%d models)" % (movie, GS.SETS[movie][1], done))
     return bool(done)
+
+
+def put_game_set_ps2(per, tgt, get, put, holders, movie, area, log):
+    """gameset.into_ps2: the set into the level's PS2 files, cut to what the show's camera sees. -> True when it is in."""
+    from . import gameset as GS
+    from . import protoset as PT
+    src = GS.SETS[movie][0]
+    if src not in tgt.archives:
+        log("  %s: its place (%s) is not in this game" % (movie, src))
+        return False
+    show = MOVIES[movie][2]
+    try:
+        cams = PT.camera_poses(get("swat.dat", show + ".pup") or tgt.get("swat.dat", show + ".pup"),
+                               tgt.get("pupshow.dat", show + ".iani"))
+    except Exception:                                      # noqa: BLE001
+        cams = []
+    names = set(tgt.archives[src]["names"])
+    done = False
+    for a in holders(area + ".rsc"):
+        zfs = sorted(n for n in sorted(set(tgt.archives.get(a, {}).get("names", [])) | set(per.get(a, {})))
+                     if re.fullmatch(re.escape(area) + r"_\w+\.znes", n))
+        if not zfs:
+            continue
+        try:
+            bundle, zones, n, tris = GS.into_ps2(tgt.get, names, get(a, area + ".rsc"), get(a, zfs[0]).decode("latin-1"),
+                                                 movie, area, cams)
+            if movie in GS.MORE and GS.MORE[movie][0] in tgt.archives:     # the same place from another level (the porch)
+                bundle, zones, n2, t2 = GS.into_ps2(tgt.get, set(tgt.archives[GS.MORE[movie][0]]["names"]), bundle, zones,
+                                                    movie, area, cams, GS.MORE[movie], name="gm")
+                n, tris = n + n2, tris + t2
+        except Exception as ex:                            # noqa: BLE001
+            log("  %s: its place could not be put in (%s)" % (movie, ex))
+            return False
+        put(a, area + ".rsc", bundle)
+        put(a, zfs[0], zones.encode("latin-1"))
+        lit = GS.ps2_light_files(tgt.get, names, movie, show)
+        for f, b in lit.items():
+            put(a, f, b)
+        done = True
+    if done:
+        log("  %s: its place put in from %s, what the camera sees of it (%d models, %d triangles)%s" % (
+            movie, GS.SETS[movie][1], n, tris, ", lit as %s" % GS.PS2_LIGHT[movie][1] if lit else ""))
+    return done
 
 
 def put_train(per, tgt, get, put, holders, offset, log):
@@ -776,6 +901,10 @@ def on_ps2(movie):
     from . import protoset as PT
     if movie == "mans07":                                  # its garden can be had there too (put_garden)
         return True
+    if movie in PT.PS2_SETS:                               # its place from the prototype, cut to what is seen (put_set)
+        return True
+    if movie in GS.PS2_SETS:                               # another level's place, cut to what is seen (put_game_set_ps2)
+        return True
     return not (movie in PT.SETS or movie in GS.SETS or movie in SPLICE or movie in PS2_MOVIES)
 
 
@@ -795,7 +924,8 @@ def ps2_files(de, todo, log):
     import sys
     st = state(de)
     mine = placed(st)
-    on = [m for m in st["on"] if on_ps2(m) or MOVIES[m][2] in mine]
+    from . import protoset as PT
+    on = [m for m in st["on"] if (on_ps2(m) and (m not in PT.PS2_SETS or st.get("proto"))) or MOVIES[m][2] in mine]
     if not on and not st["edits"]:
         return {}
     lib = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataeditor_lib")
@@ -817,7 +947,13 @@ def ps2_files(de, todo, log):
     for show, e in st["edits"].items():                    # moved people, parts from Blender, cameras
         try:
             raw = src.get("pupshow.dat", show + ".iani")
-            _t, new = motion_of(show, e, lambda: src.get("swat.dat", show + ".pup"), lambda: raw)
+            tracks, new = motion_of(show, e, lambda: src.get("swat.dat", show + ".pup"), lambda: raw)
+            c = e.get("splice")                            # as write_motion does on the Xbox: without it the show's pup has
+            if c:                                          # more tracks than its motion and the camera reads others' numbers
+                new = P.splice_iani(tracks, new, P.parse_pup(src.get("swat.dat", c["show"] + ".pup")),
+                                    src.get("pupshow.dat", c["show"] + ".iani"), c["at"], c["clips"], c["offset"], c.get("skip", 0))
+            elif e.get("held"):
+                new = P.hold_iani(tracks, new, e["held"])
         except Exception as ex:                            # noqa: BLE001
             log("  %s: its changes were left out (%s)" % (show, ex))
             continue
@@ -859,7 +995,7 @@ def put_in(per, tgt, st, stms, log):
     from . import protoset as PT
     edits, staged, codes, done, groups = st["edits"], set(), {}, [], {}
     on = playing(st)
-    made, news = made_shows(st, tgt, known, log), set()
+    made, news = made_shows(st, tgt, known, log, read=lambda n: get("swat.dat", n)), set()
     for movie in on:
         area, script, show, _set = MOVIES[movie]
         pup0, csv0, who, fresh = made.get(show) or (None, None, {}, False)     # its cast as changed, or a cutscene of the user's own
@@ -872,6 +1008,9 @@ def put_in(per, tgt, st, stms, log):
             continue
         if not xbox and not on_ps2(movie) and not fresh:
             log("  %s: stays a movie on the PS2 (%s)" % (movie, PS2_MOVIES.get(movie, "its place is not in the level's files")))
+            continue
+        if not xbox and movie in PT.PS2_SETS and not fresh and not st.get("proto"):
+            log("  %s: stays a movie on the PS2 (its place comes from the prototype: pick its SWAT.ZIP in Level > Cutscenes)" % movie)
             continue
         pup = get(src, show + ".pup")
         csv = get(src, show + ".csv")
@@ -895,7 +1034,7 @@ def put_in(per, tgt, st, stms, log):
                     for a in where:
                         put(a, "%s.d%d" % (show, f), b"1")
                 edits.setdefault(show, {})["splice"] = dict(cut, offset=list(GS.SETS[movie][3]))
-        if xbox and movie in BD.CAST and not fresh:                              # the dead of the movie, posed for its recording
+        if movie in BD.CAST and not fresh and (xbox or BD.PS2):                    # the dead of the movie, posed for its recording
             try:
                 held = BD.cast(movie, lambda n: get("swat.dat", n) or next((get(a, n) for a in holders(n)), None),
                                lambda s: tgt.get("pupshow.dat", s + ".iani"))
@@ -907,9 +1046,11 @@ def put_in(per, tgt, st, stms, log):
                 pup = P.hold_pup(pup, [(t, len(r), s) for t, _n, r, s in held])
                 edits.setdefault(show, {})["held"] = [r for _t, _n, r, _s in held]
         moved = None                                      # its place, from the prototype, the game, or both; the show goes along
-        if movie in PT.SETS and not fresh and st.get("proto") and put_set(per, tgt, get, put, holders, movie, area, st["proto"], log):
+        if movie in PT.SETS and not fresh and st.get("proto") and put_set(per, tgt, get, put, holders, movie, area, st["proto"], log, xbox):
             moved = PT.OFFSETS.get(movie, PT.OFFSET)
         if xbox and movie in GS.SETS and not fresh and movie not in SPLICE and put_game_set(per, tgt, get, put, holders, movie, area, log):
+            moved = GS.SETS[movie][3]
+        if not xbox and movie in GS.PS2_SETS and not fresh and put_game_set_ps2(per, tgt, get, put, holders, movie, area, log):
             moved = GS.SETS[movie][3]
         if moved and movie == "station":
             csv = csv.replace("zone_tombTrain_anim_01", GS.TRAIN_ZONE)
@@ -921,7 +1062,9 @@ def put_in(per, tgt, st, stms, log):
             from . import bridgebreak as BB
             e = edits.setdefault(show, {})
             e["moves"] = [{"track": "camera", "from": a, "to": b, "set": list(k)} for a, b, k in BB.CAMERA] + [BB.EFFECT] + (e.get("moves") or [])
-        csv, left, actors = cast(whole_cast(csv, P.parse_pup(pup)), known, who)
+        banned = set() if xbox else unheard(n for a in where if a.lower().startswith("lvls")
+                                                for n in list(per.get(a, {})) + list(tgt.archives.get(a, {}).get("names", [])))
+        csv, left, actors = cast(whole_cast(csv, P.parse_pup(pup)), known, who, banned=banned)
         named = armed(show, (get("swat.dat", "swat.guns") or b"").decode("latin-1")) if xbox and not fresh else {}
         swapped = {m.group(2) for m in re.finditer(r"(?m)^([^,\r\n]*),(\w+)(?=,)", csv) if m.group(1) in ((edits.get(show) or {}).get("cast") or {})}
         named = {n: v for n, v in named.items() if n not in swapped}       # Red's guns are not another's
@@ -961,6 +1104,10 @@ def put_in(per, tgt, st, stms, log):
             log("  %s: no sound (the PS2 disc has no such movie)" % movie)
         if left:
             log("  %s: not in the scene: %s" % (movie, ", ".join(left)))
+        quiet = sorted({c for c in (who.get(t) or code_of(t, known) for t in left) if c and c.lower() in banned})
+        if quiet:
+            log("  %s: on the PS2 without %s -- its sounds are not this level's, and with them the main menu could not "
+                "load after the level" % (movie, ", ".join(quiet)))
         for f in (edits.get(show) or {}).get("dissolves") or [] if xbox else []:
             for a in where:
                 put(a, "%s.d%d" % (show, f), b"1")
@@ -984,7 +1131,8 @@ def put_in(per, tgt, st, stms, log):
             data = get(a, script)
             if not xbox and script in PS2_UNCALLED:
                 data = uncalled(data, PS2_UNCALLED[script])
-            data, swapped = convert_script(data, shows, codes, staged, effects, 1 if xbox else 3, {s: g for (s, _a), g in groups.items()})
+            data, swapped = convert_script(data, shows, codes, staged, effects,
+                                           1 if xbox else 3, {s: g for (s, _a), g in groups.items()}, hold=not xbox)
             for m in swapped[:-1]:                        # another follows: the recomp keeps the screen black in between
                 put(a, shows[m] + ".rtn", b"next")
             if swapped:
@@ -1022,7 +1170,13 @@ def own_shows(per, tgt, get, put, holders, st, made, known, groups, xbox, log):
             tracks = P.parse_pup(pup)
             csv = whole_cast(csv, tracks)
             only = {t for t, c in who.items() if fresh or t in (e.get("cast") or {}) or t in {x["track"] for x in e.get("added") or []}}
-            csv, left, actors = cast(csv, known, who, only)
+            banned = set() if xbox else unheard(n for a in where if a.lower().startswith("lvls")
+                                                for n in list(per.get(a, {})) + list(tgt.archives.get(a, {}).get("names", [])))
+            csv, left, actors = cast(csv, known, who, only, banned)
+            quiet = sorted({c for c in (who.get(t) or code_of(t, known) for t in left) if c and c.lower() in banned})
+            if quiet:
+                log("  %s: on the PS2 without %s -- its sounds are not this level's, and with them the main menu could not "
+                    "load after the level" % (show, ", ".join(quiet)))
             if actors and not where:
                 log("  %s: no level's script plays it, its new people cannot be called" % show)
         if not xbox and len(actors) > 4:
@@ -1032,7 +1186,8 @@ def own_shows(per, tgt, get, put, holders, st, made, known, groups, xbox, log):
             group = "CutCast" + letter
             names = {n: n + "C" + letter for _c, n in actors}   # its own, also beside a movie's in the same level
             csv = re.sub(r"(?m)^([^,\r\n]*),(\w+)(?=,)", lambda m: m.group(1) + "," + names.get(m.group(2), m.group(2)), csv)
-            actors = [(c, names[n]) for c, n in actors]
+            csv = re.sub(r"(?m)^([^,\r\n]*),RT(\w+C%s)(?=,)" % letter, r"\1,RC\2", csv)     # (RT: the level is held for them)
+            actors = [(c, "RC" + names[n][2:]) for c, n in actors]
             heads = {m.group(1) for n in tgt.holders for m in [re.match(r"(\w{3})_hd\d_lod_01\.", n)] if m}
             for a in where:
                 files = [n for n in set(per.get(a, {})) | set(tgt.archives.get(a, {}).get("names", []))
@@ -1063,7 +1218,7 @@ def own_shows(per, tgt, get, put, holders, st, made, known, groups, xbox, log):
                 continue
             for n in scripts:
                 data, _d = convert_script(get(a, n), {}, actors={show} if actors else (), ready=1 if xbox else 3,
-                                          groups={show: groups.get((show, stem), "Actors")}, own={show: code})
+                                          groups={show: groups.get((show, stem), "Actors")}, own={show: code}, hold=not xbox)
                 put(a, n, data)
         log("  %s: changed%s" % (show, " (%d new in it)" % len(actors) if actors else ""))
 

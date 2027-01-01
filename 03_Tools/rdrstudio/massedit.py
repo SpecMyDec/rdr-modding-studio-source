@@ -140,7 +140,7 @@ def plan(vr, chunks, ops, about=None):
 
     `ops` is the same list the single-model route takes:
     `[{"op": "translate", "x":, "y":, "z":}, {"op": "scale", "x":, ...},
-      {"op": "rotate_y", "deg":}]`.
+      {"op": "tilt", "x":, "z":}, {"op": "rotate_y", "deg":}]`.
 
     Nothing is written. The caller gets `chunks` as `{index: new_bytes}` and
     writes them in one transaction, which is what keeps a mass edit atomic.
@@ -188,6 +188,9 @@ def plan(vr, chunks, ops, about=None):
                       (ax + (x - ax) * ca + (z - az) * sa,
                        y,
                        az - (x - ax) * sa + (z - az) * ca))
+            elif kind == "tilt":
+                from . import turn3
+                fn = turn3.about(turn3.tilt(float(step.get("x", 0)), float(step.get("z", 0))), pivot)
             else:
                 raise Refused("unknown op %r" % (kind,))
             out = geomedit.transform(out, work, fn)

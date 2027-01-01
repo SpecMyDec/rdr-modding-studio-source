@@ -138,6 +138,12 @@ def rotate_y(raw, mesh, radians, about=None):
         cz - (x - cx) * sn + (z - cz) * cs))
 
 
+def tilt(raw, mesh, rx, rz, about=None):
+    """The lean a full turn has before its spin (turn3)."""
+    from . import turn3
+    return transform(raw, mesh, turn3.about(turn3.tilt(rx, rz), about if about else centre(mesh)))
+
+
 def centre(mesh):
     vs = mesh["verts"]
     if not vs:
@@ -224,8 +230,23 @@ def recover(stock, current):
                 abs(f[2] + t[2] - q[2]))
         resid = max(resid, d)
 
+    rot, rx, rz = -math.degrees(theta), 0.0, 0.0
+    if resid > 1e-3:
+        # not a turn about Y alone: the whole turn that fits best (2026-12-27: models turn in all directions)
+        from . import turn3
+        m = turn3.fit(a0, b0)
+        full = turn3.about(m, (0.0, 0.0, 0.0))
+        fma = [s * v for v in full(*ma)]
+        t2 = [mb[i] - fma[i] for i in range(3)]
+        r2 = 0.0
+        for p, q in zip(a, b):
+            f = full(*p)
+            r2 = max(r2, max(abs(s * f[i] + t2[i] - q[i]) for i in range(3)))
+        if r2 < resid * 0.5:
+            t, resid = t2, r2
+            rot, rx, rz = turn3.parts(m)
     return ({"tx": t[0], "ty": t[1], "tz": t[2], "s": s,
-             "rot": -math.degrees(theta)}, resid)
+             "rot": rot, "rx": rx, "rz": rz}, resid)
 
 
 def editable(mesh):

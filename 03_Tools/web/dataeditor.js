@@ -199,7 +199,10 @@ async function poll() {
       : j.state === 'cancelled' ? (j.label + ': cancelled, nothing written to the disc') : '');
   }
   if (j.state === 'cancelled') toast(j.label + ' cancelled: the working disc is as it was', 'good');
-  if (j.state === 'done' && /Build|Restore/.test(j.label || '')) toast(j.label + ' finished', 'good');
+  if (j.state === 'done' && /Build|Restore/.test(j.label || '')) {
+    toast(j.label + ' finished', 'good');
+    window.__lastBuildAt = Date.now();   // (the 3D editor's moved machines: their built models stand where they go now)
+  }
   // after every job: a New .dat (a new level in the mods folder) has to show in the level editor's list at once --
   // it waited for the next Build before
   if (j.state === 'done' && A && A.refreshLists) A.refreshLists();
@@ -323,6 +326,56 @@ async function matchOther(where, key) {
   } catch (e) { toast(e.message, 'bad'); }
 }
 function dePlatName(p) { return p === 'xbox' ? 'Xbox' : 'PS2'; }
+
+async function findFiles() {
+  const q = $('#deFindFile').value.trim(), box = $('#deFindResults');
+  if (!q) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  let r;
+  try { r = await get('de_x_search_names?q=' + encodeURIComponent(q) + '&platform=' + dePlat()); }
+  catch (e) { box.innerHTML = ''; box.style.display = ''; box.append(el('div', 'pad muted', e.message)); return; }
+  if ($('#deFindFile').value.trim() !== q) return;          // typed on meanwhile
+  box.innerHTML = '';
+  box.style.display = '';
+  const head = el('div', 'pad muted', `${r.total} file${r.total === 1 ? '' : 's'} in the ${dePlatName(dePlat())} game's .dat files`
+    + (r.total > r.results.length ? ` (the first ${r.results.length})` : ''));
+  head.style.cssText = 'font-size:11px;padding:4px 6px';
+  box.append(head);
+  for (const it of r.results) {
+    const row = el('div');
+    row.style.cssText = 'display:flex;gap:4px;align-items:center;padding:2px 6px;font-size:12px;cursor:pointer';
+    const nm = el('span', null, it.name.split('/').pop());
+    nm.style.cssText = 'flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+    const where = el('span', 'muted', it.archive.split('/').pop());
+    where.style.cssText = 'font-size:11px;flex:none';
+    row.title = it.archive + ' : ' + it.name + '\nClick: open its .dat here (all files shown)';
+    const copy = (to) => async (e) => {
+      e.stopPropagation();
+      try {
+        await post('de_x_from_game', { archive: it.archive, names: [it.name], to, platform: dePlat() });
+        toast(it.name.split('/').pop() + (to === 'workbench' ? ' copied to the Workbench' : ' copied into your mods (' + it.archive + ')'), 'good');
+        await refresh();
+      } catch (err) { toast(err.message, 'bad'); }
+    };
+    const toMods = el('button', 'ghost', 'To mods');
+    toMods.title = 'Copy it into your mods (its .dat folder), to change it';
+    toMods.dataset.write = '1';
+    toMods.onclick = copy(null);
+    const toBench = el('button', 'ghost', 'Workbench');
+    toBench.title = 'Copy it to the Workbench';
+    toBench.onclick = copy('workbench');
+    row.append(nm, where, toMods, toBench);
+    row.onclick = () => {
+      const f = (data.folders || []).find((x) => String(x.key).toLowerCase() === it.archive.toLowerCase());
+      if (!f) return toast(it.archive + ' has no folder in your mods yet: "To mods" makes it, with this file in it', 'bad');
+      folder = f.key;
+      selected.clear();
+      if (!showAll && $('#deShowAll')) { $('#deShowAll').checked = true; $('#deShowAll').onchange?.(); }
+      renderFolders();
+      renderFiles();
+    };
+    box.append(row);
+  }
+}
 
 function folderKind(k) { const f = (data.folders || []).find((x) => x.key === k); return f ? f.kind : null; }
 
@@ -2312,16 +2365,59 @@ async function exportMod() {
   else location.href = '/api/de_x_export_mod';
 }
 
+// A whole Mod (.rdrmod), from here and from Import mod at the top: the files in the project kept first as a Saved Mod, the
+// mod's read in, the level list read again, and the game built with it (2026-12-31, the user: "none of the maps or any
+// changes showed").
 async function importMod(file) {
   if (!file) return;
-  try {
-    status('Importing ' + file.name + '…');
-    const r = await post('de_x_mod_import', { name: file.name, data: await readAsB64(file) });
-    toast(r.note, 'good');
-  } catch (e) { toast(e.message, 'bad'); }
-  status('');
-  refresh(); loadWorkbench();
+  if (window.rdrSaveBeforeBuild && !(await window.rdrSaveBeforeBuild())) return;     // (the open level's unsaved edits)
+  let have = 0;
+  try { have = ((await get('de_overview')).files || []).length; } catch { have = -1; }
+  const game = window.rdrPlatform && window.rdrPlatform() === 'xbox' ? 'Xbox' : 'PS2';
+  const d = new Date(), p2 = (x) => String(x).padStart(2, '0');
+  let keep, name, build;
+  dialog('Import ' + file.name.replace(/\.(rdrmod|zip)$/i, ''), (b) => {
+    const tick = (text, on) => {
+      const l = el('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;margin:4px 0;cursor:pointer';
+      const c = el('input'); c.type = 'checkbox'; c.checked = on;
+      l.append(c, el('span', null, text)); b.append(l);
+      return c;
+    };
+    b.append(el('p', 'muted', 'The mod\'s levels, game modes, sounds and settings go into your project'
+      + (have ? ', beside what is there. A file both have becomes the mod\'s.' : '.')));
+    if (have) {
+      keep = tick('Save my current files first, as the Saved Mod:', true);
+      name = el('input'); name.style.width = '100%'; name.maxLength = 80;
+      name.value = `Before import ${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}${p2(d.getMinutes())}`;
+      b.append(name);
+    }
+    build = tick('Build it into the ' + game + ' game straight away (a big mod takes a few minutes)', true);
+  }, [{ label: 'Cancel' }, { label: 'Import', cls: 'primary de-import-ok', run: async (_b, btn) => {
+    btn.disabled = true;
+    const then = build.checked;
+    try {
+      if (keep && keep.checked) {
+        if (!name.value.trim()) { toast('Give the save of your current files a name', 'bad'); btn.disabled = false; return true; }
+        status('Saving your current files…');
+        await post('de_x_mod_save', { name: name.value.trim() });
+      }
+      status('Importing ' + file.name + '…');
+      btn.textContent = 'Importing…';
+      const r = await post('de_x_mod_import', { name: file.name, data: await readAsB64(file) });
+      try { localStorage.setItem('rdr.importNote', r.note); } catch { /* not said */ }
+    } catch (e) { toast(e.message, 'bad'); status(''); btn.textContent = 'Import'; btn.disabled = false; return true; }
+    status('');
+    afterImport(then);
+  } }]);
 }
+
+// The page starts again, as after a reset: every list and page of it (levels, game modes, sounds ...) is then the mod's, and a
+// Save on one of them cannot put the old project's back. The build runs once it is back (xboxmode.js afterImport).
+function afterImport(build) {
+  try { localStorage.setItem('rdr.afterImport', build ? 'build' : 'no'); } catch { /* no storage: no build */ }
+  location.reload();
+}
+window.rdrImportWholeMod = importMod;
 
 // ------------------------------------------------------------------ the manual page
 
@@ -2503,6 +2599,7 @@ function wire() {
   $('#dePgSettings').onclick = () => setPage('settings');
   // the PS2 / Xbox switch (xboxmode.js) picks where Build puts the mod
   $('#deBuild').onclick = async () => {
+    if (window.rdrSaveBeforeBuild && !(await window.rdrSaveBeforeBuild())) return;
     if (window.rdrPlatform && window.rdrPlatform() === 'xbox') return startJob('de_x_xbox_build', {}, 'Build into the Xbox game');
     if (window.rdrAskPs2Build && !(await window.rdrAskPs2Build())) { status('Build: not started'); return; }   // sounds, sizes
     return startJob('de_build', {}, 'Build into the working disc');
@@ -2531,6 +2628,10 @@ function wire() {
   $('#deImportZipInput').onchange = (e) => { importZips([...e.target.files]); e.target.value = ''; };
   $('#deExportZip').onclick = exportZip;
   $('#deFolderFilter').oninput = renderFolders;
+  // Find a file: its name in every archive of the game (de_x_search_names), the console the page shows
+  let findTimer = null;
+  $('#deFindFile').oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(findFiles, 250); };
+  $('#deFindFile').onkeydown = (e) => { if (e.key === 'Escape') { $('#deFindFile').value = ''; findFiles(); } };
   $('#deLogBtn').onclick = logDialog;
   // saved Mods
   $('#deModSave').onclick = () => saveMod(false);
@@ -3229,6 +3330,102 @@ async function replaceAllCharactersDialog() {
   }, []);
 }
 
+// Showdown editor > Change to another character (2026-12-23, the user: "the option to change an existing character to
+// any other character"): Replace All Characters for this one character (de_x_replace_one) -- it plays the other's
+// model, face and skeleton, wears its skins (and its Showdown pictures, ticked), and takes its other files ticked.
+// Written to the mods folder; Build puts it in the game. Its place on the select screen stays.
+async function changeCharacterDialog(code, done) {
+  let hum;
+  try { hum = await post('de_x_humanoids', {}); } catch (e) { return toast(e.message, 'bad'); }
+  const codes = (hum.characters || []).slice().sort();
+  const me = ('m' + code).toLowerCase();
+  dialog(`Change ${code.toUpperCase()} to another character`, (b, close) => {
+    const p = el('p', 'muted', `${code.toUpperCase()} (m${code}) becomes a copy of the character you pick: its model, face and skeleton, `
+      + 'its skins -- and its settings too if you pick that. Its place, lineup and '
+      + 'name on the select screen stay. It goes in the mods folder (what an earlier change of this character wrote comes out '
+      + 'first): Build puts it in the game.');
+    const row = el('div'); row.style.cssText = 'display:flex;gap:8px;align-items:center;margin:8px 0';
+    const find = el('input'); find.placeholder = 'find…'; find.style.width = '90px';
+    const pick = el('select');
+    const fill = () => {
+      const q = find.value.trim().toLowerCase(), keep = pick.value;
+      pick.innerHTML = '';
+      for (const c of codes) if (c !== me && (!q || c.includes(q))) pick.append(new Option(c, c));
+      if ([...pick.options].some((o) => o.value === keep)) pick.value = keep;
+    };
+    find.oninput = () => { fill(); check(); };
+    fill();
+    row.append(el('span', null, 'Make it a copy of'), pick, find);
+    const kindsBox = el('div');
+    kindsBox.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 14px;font-size:12px;margin:4px 0 8px';
+    const boxes = [];
+    for (const k of hum.kinds || []) {
+      const lab = el('label'); lab.style.cssText = 'display:flex;gap:6px;align-items:center;cursor:pointer';
+      const cb = el('input'); cb.type = 'checkbox'; cb.checked = true; cb.dataset.key = k.key;
+      cb.onchange = () => check();
+      lab.append(cb, el('span', null, k.label));
+      kindsBox.append(lab);
+      boxes.push(cb);
+    }
+    // two plain choices (2026-12-23, the user: "make the Change character button user friendly ... easily copy over only
+    // the model, and the characters settings without messing up the showdown functionality"); the files one by one
+    // under Advanced
+    const LOOK = ['model', 'face', 'skel', 'lods', 'textures', 'dam', 'hot', 'sphs', 'tail', 'acc'];
+    const choice = el('div'); choice.style.cssText = 'display:flex;flex-direction:column;gap:4px;font-size:13px;margin:4px 0 6px';
+    const radio = (val, label, blurb, on) => {
+      const l = el('label'); l.style.cssText = 'display:flex;gap:6px;align-items:baseline;cursor:pointer';
+      const r = el('input'); r.type = 'radio'; r.name = 'chg_what'; r.value = val; r.checked = !!on;
+      r.onchange = () => { for (const cb of boxes) cb.checked = val === 'all' || LOOK.includes(cb.dataset.key); check(); };
+      l.append(r, el('b', null, label), el('span', 'muted', blurb));
+      choice.append(l);
+    };
+    radio('look', 'Its look', 'model, face, skeleton, skins, hit areas -- this character keeps how it plays in Showdown', true);
+    radio('all', 'Its look and its settings', 'also its stats, moves, Showdown tuning, weapons and pictures (only from a '
+      + 'character that already has Showdown files: from a story character the settings stay this one\'s)', false);
+    for (const cb of boxes) cb.checked = LOOK.includes(cb.dataset.key);
+    const adv = el('details'); adv.style.cssText = 'font-size:12px';
+    adv.append(el('summary', null, 'Advanced: the files one by one'), kindsBox);
+    const kinds = () => boxes.filter((c) => c.checked).map((c) => c.dataset.key);
+    const out = el('div', 'muted'); out.style.cssText = 'min-height:36px;font-size:12px;white-space:pre-wrap';
+    const go = el('button', 'primary', 'Change it');
+    const cancel = el('button', 'btn', 'Cancel');
+    cancel.onclick = () => close();
+    const acts = el('div'); acts.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:8px';
+    acts.append(cancel, go);
+    b.append(p, row, el('div', 'muted', 'What to take from it:'), choice, adv, out, acts);
+    let seq = 0;
+    async function check() {
+      const my = ++seq;
+      go.disabled = true;
+      if (!pick.value) { out.textContent = 'No character matches.'; return; }
+      if (!kinds().length) { out.textContent = 'Tick at least one kind of file.'; return; }
+      out.textContent = 'Checking…';
+      try {
+        const d = await post('de_x_replace_one', { source: pick.value, target: code, dry: true, kinds: kinds() });
+        if (my !== seq) return;
+        if (d.ok === false) throw new Error(d.error_text);
+        out.textContent = `${d.target} becomes a copy of ${d.source}: ${d.files} files (${(d.kinds || []).join(', ')}).`
+          + ((d.kept_showdown || []).length ? ` ${d.source} has no Showdown files of its own, so ${d.target} keeps its own `
+            + `${d.kept_showdown.join(', ')} (what Showdown plays it by) and takes only ${d.source}'s look.` : '');
+        go.disabled = false;
+      } catch (e) { if (my === seq) out.textContent = e.message; }
+    }
+    pick.onchange = () => check();
+    go.onclick = async () => {
+      go.disabled = true; out.textContent = 'Writing…';
+      try {
+        const d = await post('de_x_replace_one', { source: pick.value, target: code, kinds: kinds() });
+        if (d.ok === false) throw new Error(d.error_text);
+        toast(`${d.target} is a copy of ${d.source} in the mods folder (${d.files} files${d.removed ? `, ${d.removed} of an earlier change taken out` : ''})`
+          + `${(d.kept_showdown || []).length ? `; its own Showdown files kept (${d.source} has none)` : ''}. Build to put it in the game.`, 'good');
+        close();
+        if (done) done();
+      } catch (e) { out.textContent = e.message; go.disabled = false; }
+    };
+    check();
+  }, []);
+}
+
 // A brand-new character made for Showdown: Add Character (its model, character files and .tex of your own, or copied),
 // then this dialog for its roster entry, portraits and place on the select screen.
 function newShowdownCharacter() { addCharacterDialog({ mp: true }); }
@@ -3237,11 +3434,12 @@ function newShowdownCharacter() { addCharacterDialog({ mp: true }); }
 // click inside it to put the pointer on the face; layer, lineup (lineup 2: the second page, L1 / R1 in the game) and
 // either lineup's background; and the character's stats -- health, dodges, weapons, deadeye, special moves, bot and
 // every other value of its m<code>.swt. Save writes into the mods folder; Build puts it on the disc.
-async function showdownEditor(startCode) {
+// host: drawn into that page area (Showdown > Showdown Characters) instead of over the page
+async function showdownEditor(startCode, host) {
   let info;
   try { info = await post('de_x_lineup_info', {}); } catch (e) { return toast('The select screen could not be read: ' + e.message, 'bad'); }
   const loadImg = (src) => new Promise((res) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = src; });
-  dialog('Showdown editor — the character select', (b) => {
+  (host ? (t, f, btns) => panel(host, t, f, btns.filter((x) => x.label !== 'Close')) : dialog)('Showdown editor — the character select', (b) => {
     const top = el('div'); top.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px';
     const viewSel = el('select'); viewSel.append(new Option('Lineup 1', '0'), new Option('Lineup 2 (second page: L1 / R1)', '1'));
     const bgPick = el('input'); bgPick.type = 'file'; bgPick.accept = '.png,.jpg,.jpeg,.tex'; bgPick.style.display = 'none';
@@ -3372,7 +3570,22 @@ async function showdownEditor(startCode) {
       for (const k of ['MRKDodge', 'PGJDodge', 'BDGDodge']) if (swt[k]) { const l = el('label'); l.style.cssText = 'display:inline-flex;gap:4px;align-items:center'; l.append(swt[k], document.createTextNode(k)); dodges.append(l); }
       grid.append(lab('Dodges', 'Mr Kelly\'s, Pig Josh\'s and Dan\'s dodge styles (.swt)'), dodges);
       for (const k of ['PunchDamage', 'KickDamage', 'DiveDamage', 'ThrowDamage']) if (swt[k]) grid.append(lab(k), swt[k]);
-      stats.append(el('b', null, 'Stats'), grid);
+      const chg = el('button', 'btn', 'Change to another character…');
+      chg.title = 'This Showdown character becomes a copy of any other character: its model, face, skeleton, skins, files';
+      chg.onclick = () => changeCharacterDialog(st.code, () => { load(true); loadStats(); });
+      const chgRow = el('div'); chgRow.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:8px';
+      const back = el('button', 'btn', 'Put back its own');
+      back.title = 'Take out what a change to another character wrote (its own files again after the next Build)';
+      back.onclick = async () => {
+        try {
+          const r = await post('de_x_replace_one_undo', { target: st.code });
+          toast(r.removed ? `${st.code.toUpperCase()}: its own files again (${r.removed} taken out of the mods folder). Build to put it in the game.`
+            : 'Nothing to put back: it was not changed here', r.removed ? 'good' : 'warn');
+          load(true); loadStats();
+        } catch (e) { toast(e.message, 'bad'); }
+      };
+      chgRow.append(chg, back, el('span', 'muted', 'keeps its place, lineup and name on the select screen'));
+      stats.append(chgRow, el('b', null, 'Stats'), grid);
       // every other value of the .swt
       const more = el('details'); more.style.marginTop = '8px';
       more.append(el('summary', 'muted', `All ${Object.keys(sw).length} values of m${st.code}.swt`));
@@ -4294,6 +4507,9 @@ export function init(bridge) {
   if (repAll) repAll.onclick = replaceAllCharactersDialog;
   const mpNew = document.querySelector('#crMpNew');
   if (mpNew) mpNew.onclick = newShowdownCharacter;
+  // Showdown > Showdown Characters (web/showdown.js) draws the same editor and opens the same dialogs
+  window.rdrShowdownChars = { editor: (host) => showdownEditor(undefined, host), add: () => showdownDialog(),
+                              create: () => newShowdownCharacter() };
   const mpEdit = document.querySelector('#crMpEdit');
   if (mpEdit) mpEdit.onclick = () => showdownEditor();      // (not the click event as its first character: 2026-11-29)
   const delChar = document.querySelector('#crDelChar');

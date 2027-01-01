@@ -291,16 +291,23 @@ function readB64(file) {
   });
 }
 
+// Import mod (top bar) takes every kind of mod file (2026-12-31, the user: a .rdrmod did not show in its file window, and
+// "not a mod pack" was all it said): a whole Mod (.rdrmod) goes to the Data Editor's import, which builds it after; a mod
+// pack (.zip) is checked against the disc as before; a saved version (.rdrmod.json) is listed under My mod > Versions.
 export function applyPack() {
   const pick = el('input');
   pick.type = 'file';
-  pick.accept = '.zip';
+  pick.accept = '.rdrmod,.zip,.json';
   pick.style.display = 'none';
   document.body.append(pick);
   pick.onchange = async () => {
     const f = pick.files && pick.files[0];
     pick.remove();
     if (!f) return;
+    if (/\.json$/i.test(f.name)) return addVersion(f);
+    const whole = () => (window.rdrImportWholeMod ? window.rdrImportWholeMod(f)
+      : A.toast('The Data Editor is not ready yet: try again in a moment', 'bad'));
+    if (/\.rdrmod$/i.test(f.name)) { close(); return whole(); }
     let b64;
     try { b64 = await readB64(f); } catch (e) {
       return A.toast('Could not read that file: ' + e.message, 'bad');
@@ -308,6 +315,7 @@ export function applyPack() {
     if (!$('#exportDlg') || $('#exportDlg').style.display !== 'block') open();
     const r = await A.withProgress('Checking the mod pack against your stock disc',
       () => call('pack_apply', 'POST', { zip_b64: b64, dry: true }));
+    if (!r.ok && r.rdrmod) { close(); return whole(); }        // (a .rdrmod named .zip)
     if (!r.ok) return renderProblem($('#expResult'), r.problem);
     showPackPlan(b64, r);
   };
@@ -408,30 +416,19 @@ async function openFolder(which) {
   if (!r.ok) A.toast(r.problem.message + (r.problem.fix ? '\n' + r.problem.fix : ''));
 }
 
-export function importMod() {
-  // In the document, not detached: the Studio's other file inputs are, and
-  // probe_fileinput.py measured THAT shape opening a dialog in the desktop
-  // window.
-  const pick = el('input');
-  pick.type = 'file';
-  pick.accept = '.json,.rdrmod.json';
-  pick.style.display = 'none';
-  document.body.append(pick);
-  pick.onchange = async () => {
-    const f = pick.files && pick.files[0];
-    pick.remove();
-    if (!f) return;
-    let text;
-    try { text = await f.text(); } catch (e) {
-      return A.toast('Could not read that file: ' + e.message, 'bad');
-    }
-    const r = await call('mod_import', 'POST', { doc: text, filename: f.name });
-    if (!r.ok) return A.toast(r.problem.message, 'bad');
-    A.toast(`Added "${r.name}" — ${r.files} file(s). `
-      + 'Put it on your disc from My mod > Versions.', 'good');
-    window.dispatchEvent(new CustomEvent('rdr:mods-changed'));
-  };
-  pick.click();
+// (the other two doors to the same: Build & share > Load a mod file, and My mod > Versions)
+export function importMod() { applyPack(); }
+
+async function addVersion(f) {
+  let text;
+  try { text = await f.text(); } catch (e) {
+    return A.toast('Could not read that file: ' + e.message, 'bad');
+  }
+  const r = await call('mod_import', 'POST', { doc: text, filename: f.name });
+  if (!r.ok) return A.toast(r.problem.message, 'bad');
+  A.toast(`Added "${r.name}" — ${r.files} file(s). `
+    + 'Put it on your disc from My mod > Versions.', 'good');
+  window.dispatchEvent(new CustomEvent('rdr:mods-changed'));
 }
 
 export function open() {

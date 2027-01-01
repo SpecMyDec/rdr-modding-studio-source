@@ -269,7 +269,7 @@ def parse_hd(data):
         return []
     try:
         count = struct.unpack_from("<I", data, pos + 12)[0]
-        if not 0 < count < 4096:
+        if not 0 <= count < 4096:              # the LAST index: 0 is a bank of one sound (2026-12-24)
             return []
         out = []
         for k in range(count + 1):
@@ -385,3 +385,267 @@ def to_wav(samples, rate=22050, channels=1):
                        rate * channels * 2, channels * 2, 16)
     hdr += b"data" + struct.pack("<I", len(pcm))
     return hdr + pcm
+
+
+# ------------------------------------------------------------------ a NEW sound in a bank (2026-12-24)
+# The user: "within the bank files add an option to add an entirely new audio file" -- not in place of a sound: one
+# more. The `.hd` is rebuilt from its records (Vagi 8 bytes, Smpl 42, Sset 4 + 2 a sample, Prog its header + its
+# splits), each chunk's records one after another behind its offset table and padded with 0xFF to 16 bytes, as the
+# game's own are (all 155 of them rebuild to the same bytes, checked before this was used); the Head's sizes and chunk
+# offsets follow. The new wave goes on the `.bd`'s end as the game's sounds are laid out: a zero block, the sound
+# (END on its last block), the 00 07 77.. terminator block.
+
+_REC_FIXED = {b"igaV": 8, b"lpmS": 42}
+_TERM_BLOCK = b"\x00\x07" + b"\x77" * 14
+# templates for new records, the game's own (snd_155, a character's voice: base note = its key, so it plays at the
+# wave's own rate; no detune, no velocity curve)
+_SMPL_T = bytes.fromhex("00000140" "7f000100" "00010000" "0040000a" "64ffff80" "c05f003c" "003c003c" "003c003c"
+                        "00000000" "00000000" "0003")
+_PROG_T = bytes.fromhex("24000000" "00146440" "0000003c" "00ff0000" "00000000" "64006400" "80008000" "80008000"
+                        "00000000")
+_SPLIT_T = bytes.fromhex("00000d3c" "0d0d0001" "0001003c" "003c003c" "7f400000")
+_VERS = bytes.fromhex("49454353" "73726556" "10000000" "00000200")
+
+
+def _rec_len(tag, data, o):
+    if tag in _REC_FIXED:
+        return _REC_FIXED[tag]
+    if tag == b"tesS":
+        return 4 + 2 * data[o + 3]
+    if tag == b"gorP":
+        return struct.unpack_from("<I", data, o)[0] + data[o + 4] * data[o + 5]
+    raise VagError("unknown .hd chunk %r" % tag)
+
+
+def hd_parse(hd):
+    """An `.hd` as its chunks -> {"order": [tag], "raw": {tag: bytes} (Vers, Head), "recs": {tag: [bytes | None]}}."""
+    out = {"order": [], "raw": {}, "recs": {}}
+    p = 0
+    while p + 16 <= len(hd):
+        if hd[p:p + 4] != b"IECS":
+            break
+        tag = bytes(hd[p + 4:p + 8])
+        size = struct.unpack_from("<I", hd, p + 8)[0]
+        if size < 16 or p + size > len(hd):
+            raise VagError("a broken .hd chunk %r at %d" % (tag, p))
+        out["order"].append(tag)
+        if tag in (b"sreV", b"daeH"):
+            out["raw"][tag] = bytes(hd[p:p + size])
+        else:
+            mx = struct.unpack_from("<I", hd, p + 12)[0]
+            n = 0 if mx == 0xFFFFFFFF else mx + 1
+            if n > 4096:
+                raise VagError("an .hd chunk %r with %d records" % (tag, n))
+            recs = []
+            for k in range(n):
+                o = struct.unpack_from("<I", hd, p + 16 + 4 * k)[0]
+                if o == 0xFFFFFFFF:
+                    recs.append(None)
+                    continue
+                ln = _rec_len(tag, hd, p + o)
+                recs.append(bytes(hd[p + o:p + o + ln]))
+            out["recs"][tag] = recs
+        p += size
+    if p != len(hd) or b"daeH" not in out["raw"]:
+        raise VagError("not an .hd the Studio can rebuild")
+    return out
+
+
+def hd_build(h, bd_size):
+    """hd_parse's dict (records changed or added) -> `.hd` bytes, the Head's sizes and chunk offsets set."""
+    parts, at = [], {}
+    pos = 0
+    for tag in h["order"]:
+        if tag in h["raw"]:
+            c = bytearray(h["raw"][tag])
+        else:
+            recs = h["recs"][tag]
+            c = bytearray(b"IECS" + tag + bytes(8))
+            struct.pack_into("<I", c, 12, (len(recs) - 1) & 0xFFFFFFFF)
+            o = 16 + 4 * len(recs)
+            table, body = bytearray(), bytearray()
+            for r in recs:
+                if r is None:
+                    table += b"\xff\xff\xff\xff"
+                else:
+                    table += struct.pack("<I", o + len(body))
+                    body += r
+            c += table + body
+            c += b"\xff" * (-len(c) % 16)
+            struct.pack_into("<I", c, 8, len(c))
+        at[tag] = pos
+        parts.append(c)
+        pos += len(c)
+    hi = h["order"].index(b"daeH")
+    head = parts[hi]
+    struct.pack_into("<II", head, 12, pos, bd_size)
+    for k, tag in enumerate((b"gorP", b"tesS", b"lpmS", b"igaV")):
+        if tag in at:
+            struct.pack_into("<I", head, 20 + 4 * k, at[tag])
+    return b"".join(bytes(x) for x in parts)
+
+
+def wave_body(samples):
+    """A sound as the banks lay one out: a zero block, the SPU-ADPCM (END on its last block), a terminator block."""
+    return bytes(BLOCK) + encode(samples) + _TERM_BLOCK
+
+
+def hd_keys(hd):
+    """Every key any program of an `.hd` plays."""
+    return {k for (_p, k) in key_sets(hd)}
+
+
+def add_sound(bd, hd, samples, rate, key, prog=0):
+    """A new sound in a PS2 bank -> (new .bd, new .hd, wave index): its wave on the .bd's end, a Vagi record (offset,
+    rate), a Smpl (base note = key), a Sset of that one sample and a split of program `prog` at `key` (low = high)."""
+    if not 0 < int(key) < 128:
+        raise VagError("a key is 1 to 127")
+    if not 1000 <= int(rate) <= 48000:
+        raise VagError("a PS2 sound plays at 1000 to 48000 Hz")
+    h = hd_parse(hd)
+    for tag in (b"igaV", b"lpmS", b"tesS", b"gorP"):
+        if tag not in h["recs"]:
+            raise VagError("the bank's .hd has no %s chunk" % tag[::-1].decode())
+    bd = bytes(bd) + bytes(-len(bd) % BLOCK)
+    vagi, smpl, sset, progs = (h["recs"][t] for t in (b"igaV", b"lpmS", b"tesS", b"gorP"))
+    last = next((r for r in reversed(vagi) if r), None)
+    wave = len(vagi)
+    vagi.append(struct.pack("<IH", len(bd), int(rate)) + (last[6:8] if last else b"\x00\xff"))
+    s = bytearray(_SMPL_T)
+    struct.pack_into("<H", s, 0, wave)
+    s[11] = int(key)
+    smpl.append(bytes(s))
+    sset.append(b"\x00\x01\x7f\x01" + struct.pack("<H", len(smpl) - 1))
+    while len(progs) <= prog:
+        progs.append(None)
+    p = bytearray(progs[prog] or _PROG_T[:4] + b"\x00" + _PROG_T[5:])
+    off, n, size = struct.unpack_from("<I", p, 0)[0], p[4], p[5] or 20
+    sp = bytearray(_SPLIT_T)
+    struct.pack_into("<H", sp, 0, len(sset) - 1)
+    sp[2] = sp[4] = sp[5] = int(key)
+    sp = bytes(sp[:size]) + bytes(max(0, size - len(sp)))
+    p = p[:off + n * size] + sp
+    p[4], p[5] = n + 1, size
+    progs[prog] = bytes(p)
+    new_bd = bd + wave_body(samples)
+    return new_bd, hd_build(h, len(new_bd)), wave
+
+
+def blank_bank():
+    """A bank of no sounds of its own -> (.bd, .hd): one short silence at key 0 (a bank is never empty: the game
+    loads its waves into sound memory, and no list row plays key 0)."""
+    head = bytearray(b"IECSdaeH" + struct.pack("<I", 0x40) + bytes(20) + b"\xff" * 32)
+    h = {"order": [b"sreV", b"daeH", b"igaV", b"lpmS", b"tesS", b"gorP"],
+         "raw": {b"sreV": _VERS, b"daeH": bytes(head)},
+         "recs": {b"igaV": [], b"lpmS": [], b"tesS": [], b"gorP": []}}
+    bd = bytes(BLOCK) + bytes([0, FLAG_END]) + bytes(14) + _TERM_BLOCK
+    h["recs"][b"igaV"].append(struct.pack("<IH", 0, 22050) + b"\x00\xff")
+    s = bytearray(_SMPL_T)
+    s[11] = 0
+    h["recs"][b"lpmS"].append(bytes(s))
+    h["recs"][b"tesS"].append(b"\x00\x01\x7f\x01\x00\x00")
+    sp = bytearray(_SPLIT_T)
+    sp[2] = sp[4] = sp[5] = 0
+    p = bytearray(_PROG_T)
+    p[4] = 1
+    h["recs"][b"gorP"].append(bytes(p) + bytes(sp))
+    return bd, hd_build(h, len(bd))
+
+
+def remove_key(bd, hd, key, prog=0):
+    """A sound added with add_sound taken out of a PS2 bank -> (new .bd, new .hd, info): the split of program `prog`
+    at exactly `key` (low = high = key), and its sample set, samples and wave when nothing else of the bank uses them
+    (the wave's bytes cut out of the .bd, the waves after it moved up). Every OTHER key plays what it played before;
+    the sets / samples / waves after a removed one are renumbered inside the .hd (only the .hd numbers them: the game's
+    lists play a program and a key, never a wave's number). (2026-12-24, the user: "Add the option to delete sounds")"""
+    key, prog = int(key), int(prog)
+    h = hd_parse(hd)
+    for tag in (b"igaV", b"lpmS", b"tesS", b"gorP"):
+        if tag not in h["recs"]:
+            raise VagError("the bank's .hd has no %s chunk" % tag[::-1].decode())
+    vagi, smpl, sset, progs = (h["recs"][t] for t in (b"igaV", b"lpmS", b"tesS", b"gorP"))
+    if not 0 <= prog < len(progs) or progs[prog] is None:
+        raise VagError("the bank has no program %d" % prog)
+
+    def splits_of(p):
+        off, n, size = struct.unpack_from("<I", p, 0)[0], p[4], p[5]
+        return off, n, size, [off + i * size for i in range(n)] if size else []
+
+    p = bytearray(progs[prog])
+    off, n, size, at = splits_of(p)
+    hit = [q for q in at if p[q + 2] == key and p[q + 4] == key]
+    if not hit:
+        raise VagError("the bank has no sound of its own at key %d" % key)
+    q = hit[-1]
+    gone_set = struct.unpack_from("<H", p, q)[0]
+    p = p[:q] + p[q + size:]
+    p[4] = n - 1
+    progs[prog] = bytes(p)
+    info = dict(set=None, samples=[], wave=None, bytes=0)
+
+    def set_refs():
+        out = []
+        for pi, pr in enumerate(progs):
+            if pr is None:
+                continue
+            _o, _n, _s, qs = splits_of(pr)
+            out += [struct.unpack_from("<H", pr, x)[0] for x in qs]
+        return out
+
+    if gone_set < len(sset) and gone_set not in set_refs() and sset[gone_set] is not None:
+        rec = sset[gone_set]
+        members = [struct.unpack_from("<H", rec, 4 + 2 * j)[0] for j in range(rec[3])]
+        sset.pop(gone_set)
+        info["set"] = gone_set
+        for pi, pr in enumerate(progs):                 # the sets after it: one number lower
+            if pr is None:
+                continue
+            pr = bytearray(pr)
+            for x in splits_of(pr)[3]:
+                v = struct.unpack_from("<H", pr, x)[0]
+                if v > gone_set:
+                    struct.pack_into("<H", pr, x, v - 1)
+            progs[pi] = bytes(pr)
+        for m in sorted(set(members), reverse=True):
+            still = any(r is not None and m in [struct.unpack_from("<H", r, 4 + 2 * j)[0] for j in range(r[3])]
+                        for r in sset)
+            if still or not m < len(smpl) or smpl[m] is None:
+                continue
+            wave = struct.unpack_from("<H", smpl[m], 0)[0]
+            smpl.pop(m)
+            info["samples"].append(m)
+            for si, r in enumerate(sset):               # the samples after it: one number lower
+                if r is None:
+                    continue
+                r = bytearray(r)
+                for j in range(r[3]):
+                    v = struct.unpack_from("<H", r, 4 + 2 * j)[0]
+                    if v > m:
+                        struct.pack_into("<H", r, 4 + 2 * j, v - 1)
+                sset[si] = bytes(r)
+            if any(r is not None and struct.unpack_from("<H", r, 0)[0] == wave for r in smpl) \
+                    or not wave < len(vagi) or vagi[wave] is None:
+                continue
+            o = struct.unpack_from("<I", vagi[wave], 0)[0]
+            vagi.pop(wave)
+            info["wave"] = wave
+            for si, r in enumerate(smpl):               # the waves after it: one number lower
+                if r is not None and struct.unpack_from("<H", r, 0)[0] > wave:
+                    r = bytearray(r)
+                    struct.pack_into("<H", r, 0, struct.unpack_from("<H", r, 0)[0] - 1)
+                    smpl[si] = bytes(r)
+            offs = [struct.unpack_from("<I", r, 0)[0] for r in vagi if r is not None]
+            end = min([x for x in offs if x > o] or [len(bd)])
+            if o in offs or o >= len(bd) or (end - o) % BLOCK:
+                continue                                # its bytes are another wave's too: they stay
+            bd = bytes(bd[:o]) + bytes(bd[end:])
+            ln = end - o
+            info["bytes"] += ln
+            for vi, r in enumerate(vagi):               # the waves after it start that much sooner
+                if r is not None and struct.unpack_from("<I", r, 0)[0] > o:
+                    r = bytearray(r)
+                    struct.pack_into("<I", r, 0, struct.unpack_from("<I", r, 0)[0] - ln)
+                    vagi[vi] = bytes(r)
+    if not vagi:
+        raise VagError("the bank would have no wave left")
+    return bytes(bd), hd_build(h, len(bd)), info

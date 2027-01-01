@@ -188,7 +188,7 @@ async function pick(p) {
 
 // While a build runs (body.building): everything can be looked at, nothing changed. Requests that would change
 // something are answered here with a refusal instead of reaching the Studio; reading goes on as usual.
-const READ_OK = /^(de_job|de_cancel|de_build|de_x_xbox_build|de_x_xbox_state|rebuild_pending|disc_state|note|de_x_mp_lineup|de_x_lineup_info|de_x_creature_stats|de_x_voice_lines|de_x_sound_sets|de_x_alt_looks|de_x_sd_options|streams_search|de_overview|de_x_xbox_play)$/;
+const READ_OK = /^(de_job|de_cancel|de_build|de_x_xbox_build|de_x_xbox_state|rebuild_pending|disc_state|note|de_x_mp_lineup|de_x_lineup_info|de_x_creature_stats|de_x_voice_lines|de_x_sound_sets|de_x_alt_looks|de_x_sd_options|streams_search|de_overview|de_x_xbox_play|de_x_xbox_fresh)$/;
 const WRITES = /(_set\b|set_|save|apply|write|patch|import|delete|remove|upload|transfer|rename|clone|restore|replace|paste|new_|newdat|_add\b|mp_add|picture|edit|commit|undo|redo|from_game|adopt|place|move|swap|grow|unlock|_bg\b|mode|crop|convert|export_mod|mod_load|mod_save|play$)/i;
 const origFetch = window.fetch.bind(window);
 window.fetch = (input, init) => {
@@ -220,7 +220,12 @@ document.addEventListener('click', async (e) => {
   playing = true;
   try {
     if (state.running) throw new Error('The Xbox game (RDR.exe) is running: quit it first, then Play builds and starts it');
-    if (window.rdrBuild) {
+    // nothing changed since the last good build: start it as it is (2026-12-22, the user: Play built again every time)
+    if (window.rdrSaveBeforeBuild && !(await window.rdrSaveBeforeBuild())) throw new Error('The game was not started: your level changes are not saved yet');
+    let fresh = false;
+    try { fresh = !!(await call('de_x_xbox_fresh')).fresh; } catch { fresh = false; }
+    if (fresh) toast('Nothing changed since the last build: starting the Xbox game');
+    else if (window.rdrBuild) {
       toast('Building into the Xbox game first…');
       const ok = await window.rdrBuild();
       if (!ok) throw new Error('The build did not go through (see the Log): the game was not started');
@@ -251,8 +256,30 @@ function buildAfterReset() {
   setTimeout(go, 800);
 }
 
+// Import mod (dataeditor.js) reloads the page too: what came in is said, and the game picked at the top is built with it
+function afterImport() {
+  let want = null, note = '';
+  try {
+    want = localStorage.getItem('rdr.afterImport'); note = localStorage.getItem('rdr.importNote') || '';
+    localStorage.removeItem('rdr.afterImport'); localStorage.removeItem('rdr.importNote');
+  } catch { return; }
+  if (!want) return;
+  let tries = 0;
+  const go = async () => {
+    if (!window.rdrDEStartJob || !window.rdrBuild) { if (++tries < 60) setTimeout(go, 500); return; }
+    await refresh();                                              // (which game is picked)
+    const game = state.platform === 'xbox' ? 'Xbox' : 'PS2';
+    if (note) toast(note, 'good');
+    if (want !== 'build') { toast('Imported. Build (' + game + ') at the top puts the mod in the game.', 'good'); return; }
+    toast('Building the mod into the ' + game + ' game: a big one takes a few minutes…');
+    if (await window.rdrBuild()) toast('The mod is in the ' + game + ' game: Play starts it.', 'good');
+  };
+  setTimeout(go, 800);
+}
+
 function init() {
   buildAfterReset();
+  afterImport();
   const sw = $('#deGameSel');
   if (!sw) return;
   sw.addEventListener('change', () => pick(sw.value));

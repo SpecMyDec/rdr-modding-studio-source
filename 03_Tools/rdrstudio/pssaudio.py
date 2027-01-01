@@ -60,6 +60,7 @@ def _body(data):
 def to_stm(data):
     """The movie's sound as one of the game's `.stm` streams: the same bytes under the stream's header, no loss."""
     chans, body = _body(data)
+    body += bytes(-len(body) % stm.WHOLE)
     return stm.build_header(RATE, chans, len(body)) + body
 
 

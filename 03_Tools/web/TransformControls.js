@@ -776,7 +776,10 @@ function onPointerMove( event ) {
 	// The LEFT button coming up while another button is still held. There
 	// will be no pointerup for it -- see the note above -- so end the drag
 	// here or it never ends.
-	if ( chordedButton( event ) === 0 && ! ( event.buttons & LEFT ) ) {
+	// Only while ANOTHER button is still down (buttons not 0): a full release always brings its own pointerup. A
+	// move that merely reported button 0 with no buttons (some mice and the app's WebView do, mid-drag) ended the drag
+	// and dropped the object while the button was still held (2026-12-18, the user: "placed prematurely").
+	if ( chordedButton( event ) === 0 && ! ( event.buttons & LEFT ) && event.buttons !== 0 ) {
 
 		onPointerUp.call( this, event );
 		return;

@@ -1,5 +1,411 @@
 # Changelog
 
+## 2.6.0 -- 2026-12-31
+
+Zombies and Survival modes for Showdown, a Game Modes workspace, abilities and weapons of your own, movies and sounds from
+any file, mods that install from one file, and a version for Linux.
+
+### Sharing mods
+- **Import mod** (top bar) takes every kind of mod file now: a whole Mod (`.rdrmod`), a mod pack (`.zip`) or a saved version
+  (`.rdrmod.json`). A `.rdrmod` did not show in its file window before, and could only go in from the Data Editor.
+- Importing a whole Mod keeps your current files first (as a Saved Mod), shows the mod's levels and game modes at once, and
+  builds it into the game picked at the top. Before, nothing showed until a Build and a restart.
+- Fixed: after Reset to stock and an import, Save could write over the Saved Mod that held your files from before the reset.
+
+### Linux (new)
+- An AppImage: one file, nothing to install. The whole Studio, with its 3D editor, imports, Saved Mods and both builds
+  (PS2 disc and Xbox).
+- File names are found whatever their capitals, as on Windows, so mods made on Windows work as they are.
+- Finds PCSX2 (AppImage, package or Flathub) and Blender. Deleted files go to the desktop's bin. Settings > Check for
+  updates puts the new AppImage in this one's place.
+- The Xbox recomp (RDR.exe) is a Windows program: Play starts it through Wine when that is installed; or add it to Steam
+  with Proton. This has not been tried in the game yet.
+
+### Zombies (2026-12-27)
+- Fixed (Xbox): a map with files of its own lost its weapon name table in the build, so an upgraded gun showed as
+  "Old_Pistol_Z". A typed Pack-a-Punch name now shows on the HUD, at the wall, in the mystery box and at the machine;
+  with none typed, the gun's own name in + marks.
+- The upgraded guns' rows follow the last weapon in the item list: a story save's weapons keep their places. (Its
+  other items still move while the upgraded guns are in the list.)
+- Xbox: a bought door swings open and debris floats up and shrinks away, in 0.3 s (seven steps). The PS2 keeps its two.
+- New: Shield (Xbox) -- on / off, its health, a build table and three parts placed in the 3D editor.
+- Downed: "Bullets while down" (32), and a slower crawl (15).
+- A custom map without AI rooms gets them, with the view file the AI finds its way by; its paths are made again when
+  they are not on its ground (the sky dome counted as ground).
+- Doors share their textures, and a build with many doors is several times quicker.
+- A map's burning places ("fires" in zombie_maps.json) go into the mode's rules.
+- Fixed (PS2): a file the mod has and the working disc has not left every game mode out of the build.
+
+### Saved Mods
+- Save / Load Mod also carry the lists kept beside the mods folder: the Xbox's own versions of files, perk icons and
+  machines, weapon extras, modes, zombie maps. A save made before this leaves the project's own lists alone.
+
+### Mod files and RDR Online
+- Export Mod / Import Mod (.rdrmod) now carry the mod's settings too: Showdown's modes, zombie maps, perk machines and
+  icons, sound banks, weapon extras, the Xbox's own versions of files, and every file's date.
+- RDR Online: a content pack whose pack.ini says studio=<mode name> is made again by each Xbox build into that game.
+- An RDR.exe with online play is never replaced by the Studio's own.
+- Fixed: a mod of the four player Coliseum was written twice on the Xbox, and the first half was lost.
+
+### Abilities (new workspace, between Logic and Weapons & Creatures)
+- New abilities of your own: on top of the game's move picked, what it does each time it is used -- start a timed
+  upgrade (Ignite, Explode, Poison, Knockdown, Ghost, Invulnerable, Speed Up ...), give health back, run faster for a
+  while, pay money (Survival). Xbox.
+- Lock Blast's most marks now works: both places the game adds a mark follow it, and Lock Blast fires them all when
+  that many are placed (it had waited for more and fired one a shot). 12 is the game's own limit (12 slots).
+
+- **Abilities: the special moves.** Each of the game's abilities (Lock Blast, Super Tackle, Eight Knives, Fire Barrier, Cannon, Ghost ...): what it does, which characters have it (as their special or melee special), and its numbers -- every character keeps its own in its .swt (the tackle's speed and time, the knives' speed and damage, the barrier's radius and how long it burns ...), so the table has a row per character; change a box and it is written into the mod (Ctrl+Z undoes it). **Give** an ability to any character, as its special or its melee special.
+- **Timed upgrades** (Pistol Ignite, Burning Rage, Ghost ...): how long each level lasts, how many shots, the HUD's glow colour.
+- **How the abilities work** (the game's own rules, every character -- data.plyr): Dead Eye (how long, how slow, time between marks, seconds a meter tank holds), locks (how long a lock lasts, re-lock delay, follow-up target delays), the Ricochet and Crazy Shoot stick combos, Sweep Target, how long timed upgrades last. Each ability's page shows its rules above the characters' numbers. Every edit goes into every copy of the file (the level's copy is the one the game reads -- the first Abilities tab wrote only SWAT.DAT's).
+- **Your own abilities:** + New ability -- a name of yours, one of the game's abilities to work as, your own numbers (an empty box keeps the character's), the characters that get it. "Save and give" writes the move and the numbers into each.
+
+### Showdown Characters
+- Change to another character: two plain choices -- "Its look" (model, face, skeleton, skins, hit areas: the character
+  keeps how it plays in Showdown) or "Its look and its settings"; the files one by one under Advanced.
+- Change to another character: a character with no Showdown files of its own (a story character such as Daren) gives
+  only its look -- the Showdown character keeps its own .cr, tuning, pictures, moves, arsenal and animation map.
+- Fixed (Xbox): a Showdown match with a character that has no second look and no mugshot (Daren as player 2) crashed
+  as the level started.
+- The Xbox build no longer warns about real-time cutscene streams (rt_*.stm) it had nothing to put back for.
+- Fixed: changing a character into another and then editing its stats or special made a second, old copy of its
+  settings that won over the new character's (a crash in Showdown). The edit now goes into the new character's copy,
+  and a change sets older copies aside.
+
+- **Change to another character** (the Showdown editor, a character picked): it becomes a copy of any other humanoid character -- its model, face, skeleton, skins and the files you tick (the Showdown pictures too, or untick to keep its photos); its place, lineup and name on the select screen stay. **Put back its own** takes the change out again. Into the mods folder; Build puts it in the game.
+
+### Weapons (Weapons & Creatures > Weapons: "Studio extras", 2026-12-23)
+- **Fire rate ×** per weapon: how fast the firing animation plays while anyone holds it, every mode, both consoles.
+- **Dismemberment** (on by default): its shots can take limbs off in Zombies / Survival modes; a leg shot off makes
+  a crawler. **Pierce shot**: its shots go on through to the horde enemies behind the one hit.
+- Kept in the project's weapon_extras.json, saved as they are changed.
+
+### Zombies / Survival (2026-12-22/23)
+- Windows: a barricade ticked "window" gets a sill under its boards, and its zombies climb through it once the boards
+  are down, walking or running. The crawling, climbing-in and rising animations are not part of the Studio: a Mod
+  (`.rdrmod`) can bring them. Without them zombies come in on the game's own moves and there are no crawlers.
+- Each zombie kind has a "Crawler" and a "Dismember" box: untick them for a kind that should never crawl (a big
+  character the crawl clips don't fit) or never lose a limb.
+- Crawlers no longer lie next to the player without attacking (they turn by crawling, then swing).
+- Weapons tab and Pack-a-Punch: Arm %, Leg % and Head % (each limb's own dismember chance).
+- Fixed: zombies came in on the room's floor instead of at their windows' spawns (Xbox; the plain call-in went out
+  after a window's command too). The windows' keeper can't be hurt any more (dead, doors and boards stopped working).
+- Crawlers: every slot of a crawler's animations is a crawl one (it stood up after each attack); a running kind's
+  crawling copy crawls fast.
+- Special rounds have their own "At once"; kinds only special rounds call don't count toward the regular total.
+- Weapons tab and Pack-a-Punch: a Dismember chance % per weapon (empty: the mode's).
+- Cleared debris shrinks to nothing as it goes.
+- Pack-a-Punch: two Dead Eyes -- "Dead Eye button" (the move the special button does with the weapon in hand) and
+  "Dead Eye always on" (a timed upgrade kept on, no meter): explosive rounds with Lock Blast. Older "Permanent
+  deadeye" settings become the always-on one. Dismemberment and Pierce shot can come with the upgrade.
+- Crawlers: each zombie kind gets a crawling copy of itself (same look, health and voice, half its speed), called in
+  where that kind loses a leg (leg shots, at the mode's dismemberment chance) or lives through an explosion.
+- Zombies take explosions standing (no more flying through the air).
+- A dismembered zombie no longer comes back missing its limbs (Xbox).
+- A zombie's second hit plays the punch sound.
+- Lock Blast with a clip bigger than 12 fires at 12 marks (it waited for marks it had no room for and never fired).
+- Perk machines: a placeholder prop to pick for every perk (barrel, crates, hay bales, pillars, tables ...); an
+  uploaded model still goes in its place.
+- PS2: a map a Survival-based mode plays gets its textures made smaller when its level is over 4.5 MB -- Zombie
+  Test's 5.9 MB level ran the PS2 out of memory while loading (the endless loading screen); at half size it loads.
+- 3D editor: a moving part's riding collision is drawn on the part and can't be moved away from it alone (moved by
+  itself, the platform had no collision); the build puts back any that was moved off.
+- Fire rate fixed: the next shot waits for the character's fire animation, which Double Tap's rate and a
+  Pack-a-Punched weapon's rate now speed up (they changed the gun's numbers before, which a pistol ignores). Xbox and
+  PS2.
+- The ammo display with a big clip: the rounds stack in rows of 12 instead of running across the screen (Xbox and PS2);
+  a Pack-a-Punched clip can hold up to 60.
+- PS2: Deadshot's Dead Eye refill and top-up, Pack-a-Punch upgrades the weapon in hand, Permanent deadeye, your own
+  abilities' effects, Lock Blast's most marks, and a zombie's swing that meets another zombie hits the player instead.
+- Crawlers: an enemy AI "Zombie, crawls"; a zombie a player's explosive
+  leaves alive becomes a crawler in its place with the health it had left (option, on by default). Xbox.
+- Dismemberment: an arm shot can take the forearm (a chance you set), a headshot kill takes the head, an explosion's
+  kill takes a limb, a crawler has no shins. Xbox.
+- Each enemy kind's Animations: its walk, run, stand, swings, kick and deaths -- any of the game's animations, the
+  zombie clips, or your own.
+- Voice lines for six more moments: walking around, running at you, close to a player, attacking, at a window, on
+  fire (the zombie voice fills them).
+- BO Zombie Health has a strength (% of the real formula, 50 by default); Deadshot has two settings (refill a minute,
+  tanks a kill); Pack-a-Punch "Permanent deadeye": a timed-upgrade special always on while the weapon is in hand, no
+  Dead Eye used, the character's own special kept (Xbox).
+- Perks (Juggernog's health) are taken back on Restart Level.
+- 3D editor: perk machines, windows, doors, wall buys and the box can be clicked, dragged with the handle and deleted;
+  a machine's baked model moves with it until the next Build.
+- The Xbox game keeps the last run's log (logs/rdr_previous.log).
+
+- **Pack-a-Punch upgrades the weapon equipped** (Xbox), holstered or not -- the slot the game's own HUD reads (holder +0x4C, else +0x48; a slot is the weapon's place in the list). It used to go by the last weapon fired. The PS2 still goes by the last fired.
+
+- **Deadshot**, a new perk machine (Xbox): Dead Eye comes back slowly (a tank in 50 s) and each kill adds a quarter tank, both times its Settings strength; badge DS. The Dead Eye meter found: the player's record +0x4CC (value in tanks, most = the .swt's MaxNotoriety, 3). Seen in game: 1.00 -> 1.20 -> 1.40 -> 1.60 tanks, 10 s apart. The PS2 sells it and shows it, its refill not yet (the PS2's meter not found).
+- **Lock Blast: most marks** (Abilities > How the abilities work / Lock Blast; Xbox): the game lets you mark as many targets as the rounds in your gun(s) -- set a number to allow more, up to 12 (its lock slots hold 12). Not yet tried in a match.
+- **PHD Flopper**, a new perk machine: no harm from fire, explosions or your own weapons (purple PHD badge). Both consoles (the PS2 shows its first 6 machines).
+- **Kill pay for explosive and fire kills** (with No combo multiplier): a dynamite kill and a Molotov / Snake Oil kill each pay their own amount.
+- **Special rounds:** only the ticked enemy types come, at one of the first rounds you list (picked at random each match, e.g. 5, 6 or 7), then every N rounds; how many come (0: as many as that round would have). The round banner says "Special Round".
+- **Weapon settings** for each mode: every weapon's damage, least damage, clip, ammo, shots a second, bullets a shot, range, spread, accuracy and blast radius on the mode's maps (changed ones in yellow; Pack-a-Punch multiplies the edited values).
+- **Zombified looks:** the build makes a rotted copy of each zombie character's own texture (grey-green skin, faded grimy clothes, blood) as a fifth look, <model>05; a Zombies mode's zombies wear it unless their looks are set (Heads and looks > Zombified). Seen on the Xbox.
+- **Bigger hordes on the Xbox:** up to 90 enemies at once (100 AI slots in a Survival match; it was 32). Tested: 48 at 59 fps; at 99 the game stopped -- its physics holds 100 moving bodies ("Too many primitive sets 100") -- so a horde never goes past 90 up at once (the rest wait). The animation frame buffers are 12 times the game's (it ran out at 200 slots). Killing ~90 in the very same frame still upsets the sound system (a test key does that; 48 at once is fine).
+- **BO Zombie Health** (a tick box by the health growth): Black Ops' formula, 150 at round 1, +100 a round to round 9, then x1.1 a round (round 10: 1,045). Every enemy of the mode gets it.
+- **Special Round banner text** of your own ("Round 2 - Hulk Night"), or empty for just "Round N".
+- **More zombified looks:** four styles from each character's own texture -- rotting, pale, bloody, charred -- worn at random (looks 4-7, <model>05..08).
+- **Show in 3D Editor** for each perk machine and the mystery box: the map opens in the 3D editor looking at it; the editor's Zombies panel lists the machines (Go / Move / Auto) and "Perk machine spot" moves one where you click.
+- **Fixed: a perk machine with no spot on the map could not be bought** (PHD Flopper on Zombie Test): it now stands beside the other machines (or where you place it).
+- **Fixed: Weapons tab edits did nothing on a map of your own** (the Old Pistol's damage and clip on Zombie Test): the Weapons tab writes every copy on the disc and your map is not on it; each build now gives the mode's maps the main weapon list as it is, then the mode's own settings and Pack-a-Punch.
+- **Cornered against a wall, zombies no longer push you through it:** a zombie standing its ground used to move the player out of its body (through walls when cornered); now only the player's own step into a zombie is undone, and zombies come no nearer than arm's length -- a crowd walls you in (they still reach you, 2.6 m).
+
+- **Fixed (Xbox recomp): changes not showing when the game is kept as an .iso in assets.** The recomp mounted the .iso and read every game file from it, so the archives a Build writes into assets were never read ("0 archive(s) rebuilt ... 62 unchanged": they were there already). A loose file in assets now wins over the image's own copy (runtime kernel/files.cpp). The Xbox build says so when assets holds only an .iso. (A user report, 2026-12-22; the .iso case itself not run here: no Xbox .iso of the game on this PC.)
+
+### Showdown (new workspace, next to Level and Animations)
+
+- **Gamemodes.** Every mode of Showdown's Game Modes list in one place: the game's three (Bounty Hunter, Sundown, High Noon), the new **Survival**, and modes of your own (Add a mode: a name and the rules of one of the four). The built-in modes' option rows (Bounty Limit, Fight Time, Number of Wins, Duel Rules) and Power ups can be changed. Save and apply writes the options screen and every file a mode needs; Build puts them in the game.
+- **Survival: a horde mode for Showdown (Xbox and PS2).** Rounds of enemies that come in one after another from spawn points round the map; a break between rounds where a shopkeeper comes and the game's own store opens. Play it alone (picking one character switches to Survival) or with others, everyone on one side -- there the **team colour picks the character's look** (the colours are its own and alternate outfits; the game itself goes by the player's number). On screen: the round and "Enemies remaining", or the time to the next round. Kills pay every player (the $ on screen, which the store spends); money is kept through a death. A **Keep Inventory** row in Showdown Options (Survival only): a player who dies gets his weapons and cartridges back when he respawns. Restart Level starts again at round 1 with no money.
+  - **Health, Speed and Hit for each kind of enemy** (empty: the character's own): how much it takes, how fast it walks and runs, what its punch does. The Studio gives such a kind a character type of its own that borrows the model, so nothing else in the game changes. The horde does not hurt its own.
+  - **Zombie Horde, ready made** (Add a mode > Zombie Horde): slow zombies in numbers, runners, a few hulks. Two zombie AIs, walking (arms out) and running: straight at the nearest player wherever he is, fighting with bare hands. Any character can be one. Zombies and the shopkeeper come in on the map's main floor, never on a roof or a rock.
+  - **Weapons are what they say.** An enemy's weapon is looked up in its character's own list now: "repeater" had been a shotgun, "shotgun" twin revolvers and "dynamite" Molotovs (modes saved with "repeater" keep the shotgun they had). New: twin pistols, rifle, bow, Molotov.
+  - **Enemies:** the kinds of enemy (character, AI, weapon, fire rate, accuracy, reward, how many at once), and their **voice lines** -- search the game's lines by their words, play them, pick lines for when it comes in, is hit, dies (a random one each time). Any of the game's lines plays for any enemy on any map: Save and apply adds the lines picked to each map's own list of streams (no sound memory), and takes them out again.
+  - **Voice lines from a character's sound bank** too: pick any character's bank in the voice lines window and its sounds are listed by what they are (battle cry, small / big hurt, dying, laugh ...), each take with its own ▶. A kind of enemy with lines of a bank gets that bank as its sound set, so they play (one bank a kind; on the PS2 the horde shares that one bank).
+  - **New sound banks:** "New bank (a copy)…" makes a bank of your own from any character's, under a number of its own, on both consoles: after a Build change its sounds in Media > Audio, and the character it came from keeps its own.
+  - **The store opens with X (Xbox) / Square (PS2)** beside the shopkeeper, with a prompt; walking up no longer opens it. **The shopkeeper can't be hurt** (killing him and walking up opened the store and left the screen black).
+  - **Lives** (Rules: 0 = no limit, 1 = one life): the round panel counts them; a player out of lives stays down (no respawn prompt). **Health comes back** after a set time unhurt, at a set rate (0: off).
+  - **Game over screen** when every player is out of lives: on the Xbox the picture fades, GAME OVER and the rounds survived come up over a slow turn round the map (a new angle every 5 s, dissolves between), then each player's kills, headshots, money earned and rounds, the HUD hidden; on the PS2 the same: the same turn round the map in the same shots (cuts between them, no fade), the HUD hidden. Then back to the main menu, as the pause menu's Quit. Its **music** is picked from the game's streams (Find… / Use), with its length. Fixed: the music never played (Xbox: streamed music needs the game's play-on-a-character call; PS2: a map only the mod has, in the mode, made the build drop every mode's music) -- seen starting on both in the test rigs.
+  - **Perk machines:** Double Tap (double damage), Juggernog (double health), Quick Revive (health back twice as fast, after half the wait), Stamina Up (runs 1.5 times as fast). A spot on each map (yours, or one of the main floor's spawn points picked for you) where X / Square buys it with the kills' money; lost with a life. **A machine stands at each spot** on both consoles, with collision (placeholder props for now: a barrel, two crates, a weapon barrel; your own models later). Stamina Up works on the PS2 too (Red 4.75 -> 7.125, back to 4.75 when the life is lost).
+  - **Round indicator, as Black Ops zombies has it:** "Round N" big and white as a round starts, then the round as tally marks (past 5 its number) at the bottom right above the money, with the enemies left and the lives above them. The PS2's Survival text has the Xbox's colours and sizes now.
+  - **Enemies hunt the player** from the moment they come in, and whenever their own AI loses him (the boss stood still). **No infighting:** the horde no longer shoots at its own or at the shopkeeper -- the game's table of who is whose enemy counted the horde as its own enemy; in Survival it is one side now, on both consoles (the horde had been firing at each other, the hits only blocked). The players are one side (CPU allies too). An enemy keeps closing in until it can see the player (it had stopped 10 m off behind walls).
+  - **Every kill counts for the combo** (some horde kills were kept out of the game's kill stats, and so out of its kill streak); kills and headshots are counted for the game over screen.
+  - **Heads and looks** (Enemies > Looks): tick the heads a character with several can wear (Sev came in with no head: a roster entry had no WhichHead) and the textures (its own, alternates 02-04); several ticked, one at random for each enemy.
+  - **Rounds:** each round's enemies (always) and a random pool (a type's weight is its chance) with how many random picks; after the last round its pattern repeats with more. Every heading of the rounds table says what it does when the pointer rests on it.
+  - **Store:** items, price, a separate **rebuy / ammo price** for a weapon already owned, cartridges a purchase gives, stock, and the round it comes in. Only the gun shop's weapons (38, upgrades included) can be sold: the game's store shows an item only when its gun shop has a picture of it, so a Molotov, Hot Bath or Strong Drink never showed (stores saved with them get weapons in their place). Checked on both consoles: unlock rounds, prices, the rebuy price. **Walk up to the shopkeeper** and the store opens (a Showdown player can not talk to him); step away and come back to open it again.
+  - **Maps:** a new Survival mode is on every Showdown map (on a map a mode is not on, its first round can not start), under the names the game gives them. One to four players fit on every map on the PS2.
+  - The Xbox recomp plays it (the recomp's src/game/survival.cpp). **PS2:** the Data Editor's build adds the **Showdown Survival** code mod to the working disc whenever there is a Survival-based mode, with the modes' rules in it (the same director, store prices and unlock rounds, solo play, one team, Keep Inventory and round panel, written in C: 03_Tools/ps2code/survival). **How many at once:** Showdown makes room for 6 AI characters; a Survival match now gets 40 on the Xbox (32 enemies at once, 24 kinds, 99 rounds) and 15 on the PS2 (14 at once, 12 kinds, 16 rounds); Save and apply says when a mode asks the PS2 for more (the rest wait their turn). PS2 limits: 4 Survival modes, 12 kinds of enemy, 16 rounds, 24 store items. Played in PCSX2: solo and two-player Survival (menu, rows, rounds, call-ins, kill money, breaks, shopkeeper, respawn, Keep Inventory giving weapons back). On the PS2 the horde's character types share one voice bank (the smallest of them): the PS2's sound memory could not hold one per type with two players (the level waited for ever). The round panel ("Round N" / "Enemies remaining", the time to the next round) shows at the top of the screen on the PS2 too.
+- **Pack-a-Punch settings: every upgradable weapon listed at once**, each with its **upgraded name** (the map's own swat.strtbl: "+Widowmaker+" stock), damage ×, clip ×, fire rate ×, fully automatic, and a **special move and melee special move**: while the Pack-a-Punched weapon is in hand the special button does that move (Lock Blast -> timed pistol ignite, seen on the Xbox), the character's own back when it is put away. 41 moves offered (the game's specials and its timed weapon upgrades: ignite, poison, explode, piercing, fast bullet ...). Both consoles (the character's type +0x20, its NormalSpecialMove +0x2B4 / MeleeSpecialMove +0x274 on both).
+- **Zombies, 2026-12-22 (Xbox and PS2):**
+  - **Enemies get stronger each round** (Rules: "Enemies' health: each round N % of their health / N health more, up to round M"; Zombies modes start at 10 % a round to round 20). Seen on the Xbox: round 2, a zombie's health 40 -> 44.
+  - **No combo multiplier** (Rules: "No combo multiplier: each kill pays $X, a headshot kill $Y"): the game's kill bounty and its combo are left out and every enemy killed pays that much; hits still pay. New Zombies modes have it on ($60 / $100). Seen on the Xbox (+$100 a headshot kill).
+  - **Shopkeeper on / off** (Rules): untick it and no shopkeeper comes and there is no store.
+  - **One window's boards were never torn:** the hidden character that sets the boards' states stood on window 1's zombie spawn, so that window's zombies never found room. It has a spot of its own now. Seen on the Xbox: window 1 torn bare.
+  - **Players no longer shove zombies aside** on a Zombies map (the players' MoverData CollisionAttenuation 0 for the match; their own back after), so a crowd can corner you. Not yet seen in real play.
+  - **Double Tap makes guns fire faster** too (its Settings: Fire rate ×, the usual ×1.33): every weapon's CyclicRate up, PullDelay / FireDelay down while you have it (the pump / lever goes by the fire rate). Pack-a-Punch's Fire rate × does the same for its weapon.
+  - **Pack-a-Punch clips hold 12 rounds at most** (the ammo display draws a round each and slid right with more).
+  - **Game over: the level's music stops** before the game-over music starts (they played over each other): the game's own fade of every stream with the music ID.
+  - **Animations > Custom animations:** the Studio's own clips (the zombies' walk, swings, double swing and running lunge) listed by name and played like the game's.
+  - **3D editor: a click picks the model, not the AI path under it** (a generated network lies over the whole floor and its lines ranked first: the handle sat on line_navPath_..., and the machine clicked never moved).
+  - **The player is not staggered by a zombie's hit:** a hit that does not kill takes the health itself, without the game's damage call and its hit reaction (one that kills goes through the game's).
+  - **Game-over music played for no one:** as the game plays a sound with neither place nor character (0x9ACD0) -- on the dead player it started, and was heard nowhere. Its row a music row too (top priority, the music ID, in the middle).
+  - **The windows' keeper after Restart Level:** called in again until it is in (its first call came while the game was still putting everyone back), its commands held until then -- the boards fall again after a restart (confirmed).
+  - **Pack-a-Punch upgrades only the weapon in hand** (the one last fired); otherwise it says so.
+  - **Zombies through a cleared doorway:** the AI paths are made with no door / debris in the way, lined up on the first one, and leaving out shells no node places (old pieces' leftovers, which walled the doorway in).
+  - **Running zombies' own attack:** a two-arm slam on the run (zmb_lunge).
+  - **Fixed (3D editor): the move / scale / rotate handle at 0,0,0** on a map of your own (and every other level that is no train / tile level), and moves made with it did not stay: every level opens with the track layout on (2026-12-13), and the world surfaces' own handle (at the model's centre, its drags saved as the model's reshape) was switched off whenever that was on. It counts only on a level that has tiles or train cars now.
+  - **Faster Build with machine models:** a picture already made for one level (machine, board, box) is used again for the next instead of made again (80 times on Zombie Test alone).
+  - **Zombies steer straight to their window** (face it and walk), not by the AI paths, which the windows' hallways do not have; the paths made again round the pieces now leave the windows' boards out, so the hallways join the rest.
+  - **Fully automatic fire fixed:** the trigger let go by time (every 33 ms) -- by a count of polls it was let go every time, and a Pack-a-Punched automatic gun never fired.
+  - **Pack-a-Punch from the game's own values:** each build multiplied the map's copy of the weapon list -- the one the last build wrote -- again (the Old Pistol+ had a 10,368-round clip, 13,078 damage and a fire rate of billions; the 8-round cap measured against that never held). Now always from SWAT.DAT's list, which Pack-a-Punch never writes.
+  - **Fully automatic like the Gatling gun:** fire held lets the trigger go every other frame (was every 60 ms), so the weapon's own fire rate (with Pack-a-Punch's and Double Tap's) sets how fast it shoots.
+  - **Zombies can't be pushed around:** a zombie touching a player has every move undone but its own step toward him (it was only the straight-away part: shoved sideways, it slid), and the player is kept off it.
+  - **A zombie's swing that meets another zombie hits the player in its reach instead** (and its second hit after): surrounding the player, their swings had landed on each other.
+  - **Health a round from each enemy's own:** a slot called in again grew on last round's (60 -> 66 -> 73 in round 2).
+  - **Restart Level:** the windows' keeper is called in again (Restart puts every AI character back; no board came down after a restart).
+  - **Repair** from anywhere near the window's inside (2.2 m round its inside point, or 1.8 m round the window).
+  - **Game-over music (and voice lines) on a map of your own:** its sound set-up is in its own archive, not SWAT.DAT, and the lists were made for the game's own maps only -- the music was added to no list and none played. Now every map a mode plays gets its lines (Zombie Test: snd_5698.csv, code 288).
+  - **AI paths made again round the machines and boards** on a map of your own, after they are put in (every 1.5 m where it fits, round the pieces and 8 m more): zombies got stuck on walls and objects.
+  - **Fixed: the game crashed on the first board torn off a window.** On a map of your own, the 2-player level's boards were put in again, then the 4-player level's old ones taken out piece by piece -- and the 2/4-player mirror took them out of the 2-player level too (window 2's boards, window 3, the debris, wall buy and box gone; a board torn off one that was not there crashed the game). The mirror is off while the machines and boards go in. And such a level is now made again each time from a clean copy of its own model files (kept in the Data Editor's cache; taken again when you edit the level): taking the old ones out piece by piece had left every old model's pictures behind (Zombie Test's Xbox bundle 6.8 MB -> 2.1 MB).
+  - **Fixed: the game crashed after a zombie was killed** (the swing's second step had no command at all; the game's command runner read a list that was not there). Seen fixed: 7 zombies killed at their windows and mid-swing, no crash.
+  - **Faster Build:** "applying the saved modes" asked whether the Xbox game was running for every file it read (two programs started each time: 2 minutes of it); the answer is kept 5 s now -- the modes step 128 s -> 5 s, a whole Xbox build of the test project 90 s -> 35 s.
+  - **Perk machine models: a picture the .mtl names where it is not** (a picture packed in a .blend is exported as a path to nowhere) is looked for by its name beside the model; an uploaded model with materials that have no picture says so.
+  - **Zombies hold their ground** (Xbox; PS2 to come): a zombie touching a player is not moved away by him -- each frame one that slid away is put back and the player goes back instead -- and zombies nearer than 0.7 m to each other are eased apart. (The CollisionAttenuation try alone did nothing.)
+  - **The swing is a combo of two:** the right arm, then the left as its follow-through; the left swing (and its hit, 0.5 s after the first) only while the player is still in reach -- step away and it is cut short.
+  - **Walk early, run later:** an enemy kind on the walking zombie AI has "Runs from round N": from that round it comes in running (a running twin of it: same character, looks, health, voice). **Runners lunge:** they swing without stopping.
+  - **Melee kill pay** with No combo multiplier: a kill by punch, knife or grab throw pays its own amount ($130 for new modes).
+  - **Zombie voice from a folder** (Enemies): a folder of WAVs in sub-folders (attack, pain, death, taunt ...) becomes a sound bank of its own on both consoles (a copy of the zombie character's): 3 battle cries, 3 hurts, 3 deaths -- the bank's dying and big hurts play from its own samples now (on the PS2 they were streams) -- and every zombie kind gets it.
+  - **Double Tap's fire rate now works:** the game works out the time between shots (1 / CyclicRate, weapon +0x50) as it reads the weapons, and fires by that; it is changed too now.
+  - **Game-over music plays:** the level's music is faded once, before it (it was faded each second, which cut the game-over music too).
+  - **Pack-a-Punch clips: 8 rounds at most** (12 still slid the ammo display).
+  - **Perk machine models from a Call of Duty pack:** pictures the pack names with its own "mtl_perk_" inside the name, "ximage_" pictures and built-in colours ($black_color) are found now (the Juggernog's can, rust, tech details and blood decal were plain grey).
+  - **Double hit:** the swing is back to a right then a left swing (the double-swing clip was played twice: four swings); the second hit comes 0.5 s after the first.
+- **Zombies' double hit:** every zombie attack is a right swing then a left one (0.8 s), and it **hits twice**: a zombie's hit on a player is done again 0.5 s later by the game's own damage call (the zombie still up and within 2.6 m). Seen on the Xbox; the PS2 keeps the damage call's arguments in its hook and calls it again.
+- **Zombies can't be shoved aside** (their RepulsionRate 0, a bump's push gone at once: .cr PushDecay 1000), so a crowd can corner the player; they keep 0.45 m apart. **More reach:** they swing from 2.6 m (2.2 before), the second hit counts within 3 m.
+- **Play (Xbox) builds only when something changed** since the last good Xbox build (the mod's files, the settings, the working disc: checked in a quarter of a second); before, every Play ran a whole build.
+- **A machine model too big for the game is skipped before it is read** (a Build sat on "applying the saved modes" for minutes a level with the 1.28-million-triangle upload).
+- **Buying a perk plays the health pick-up's gulp** (bank 0 "health_gulp"). Seen on the Xbox.
+- **Fixed: repairing a board crashed the Xbox game** (the hammer sound was played as a stream on the character; it is played at his place now). Seen: boards put back with the sound, no crash.
+- **Trainer: GIVE $10,000** (Xbox trainer tab, and a bindable key / button) for Survival / Zombies tests.
+- **Perk machine models from a file on this PC:** type the .obj's path; its objects are listed with their triangles (the one named for the perk ticked), the picked one read with its pictures from where its .mtl says -- TIFF / TGA / DDS too, which the browser could not read -- and, for a Call of Duty export's layered materials, the first colour layer and its tint from the pack's .gdt. Made machine-sized, stood on its base. At most 100,000 triangles (the user's Juggernog upload was the whole scene: 1.28 million triangles, no pictures); such a saved model is left out of builds with a note.
+- **PS2 limits no longer stop a Save:** more than 6 perk machines, 24 store items or 4 Survival-based modes are saved and outlined orange (the PS2 uses the first ones).
+- **Cancel build stops sooner:** safe points inside the game modes step (it ran a minute and more with none), and the perk models file is read once, not again for every level.
+- **Fixed: a Zombies map played as plain Survival (no enemies, no buys).** One player alone is put in the first Survival-based mode, and Survival does not play Zombie Test. Now the game moves to the mode that plays the map picked (each mode's file lists its maps; Xbox and PS2). Seen on the Xbox rig with Survival above Zombies, as in the user's project.
+- **Pack-a-Punch** (a machine like the perks', $5000): the weapon in hand is swapped for its upgraded one (only weapons the game has an upgraded version of: 16), made stronger on the mode's maps -- its **Settings** window has, for all weapons and for any weapon on its own: **damage ×, clip ×, fire rate ×, fully automatic** (fire held keeps firing). The upgraded weapons are made stronger in each of the mode's maps' own copy of swat.guns, so on those maps the store's / box's "+" weapons are the Pack-a-Punched ones (the box's default list is the plain weapons now). The weapon in hand is the one whose cartridges last went down; the old one is kept (taken away while in hand, the player was left with nothing in hand). Seen on the Xbox: Widowmaker+ with a 16 clip, 416 cartridges.
+- **Speed Cola** ($3000): reloads twice as fast (Settings: how much). The game's weapon table is found in memory (Xbox [0x676210], PS2 [0x79FD84], 1040 bytes a weapon) and its reload time field by the Studio's own values -- none or two fields fit: nothing changes (the log says so). The table is every character's, so the horde reloads faster too while a player has it. Xbox: the field found (+0x80, all 55 weapons agree).
+- **Perk badges** above the ammo: DT, JUG, QR, SU, SC in the perk's colour (the game's picture drawing is not known yet: letters for now). Seen on the Xbox.
+- **Stamina Up** (was Stamin-Up). The store's and the machines' prompts have the button icon too ("Press [X] for Juggernog", E on the keyboard; Square on the PS2).
+- **Zombies, round 2.** Their swing is a quick Black Ops style one (0.5 s: the arm out and back, then raked across at chest height, the body twisting into it) and they walk with their arms out and the back hunched -- a walk made from the game's own (its steps, speed and footsteps kept: a clip without its .gait crashed the level as it loaded), in place of the drag walk that stuttered. They keep the game's 0.45 m apart (they had stood on top of each other), swing from 2.2 m off and step in quicker. At a window they tear a board every 1-2 s; a player who comes within 2 m of the window is swung at, and they go back to the boards once he is 2.6 m off. Holding X / E / Square keeps putting boards back, one a second, $10 each, with a hammer's thunk. Seen in the Xbox game (walk, swing, chasing the player out of a doorway).
+- **Zombies maps: doors, wall buys, the mystery box (Xbox and PS2).** Level > Add to level on a Showdown map: **Zombie door / debris** (bought open: its price, door or debris, size; a window can be "behind" one, its zombies come once it is open; debris rises and shrinks away, a door swings open, where the game blends a piece's states), **Zombie wall buy** (a chalk board on the wall: a weapon and its price, then its ammo and how many cartridges), **Mystery box** (a random weapon). Hold X / E / Square beside them. Showdown > Gamemodes, a Zombies mode: the box's price and its **weapons with a weight each** (the chance shown), added and removed there. Perk machines now stand on maps of your own too. Seen on both consoles (box, debris, wall buy; the PS2 wall purchase itself not yet).
+- **Perk settings:** each perk machine row has a **Settings** button: how strong it is (Double Tap's damage, Juggernog's health, Quick Revive's health back, Stamina Up's run speed, times 1-10; the usual 2, 2, 2, 1.5). Both consoles.
+- **Gamemodes page on a 1080p screen:** the page fits the window (its wide rows had pushed it past the edge, cut off); the enemies table scrolls on its own. **+ Survival / + Zombies** are above Add a mode… and greyed out once the list has one.
+- The Coliseum (the Xbox game's own map, not on the PS2 disc): its perk machines can be bought at their spots; the build says no model stands there yet (it had stopped with "KeyError").
+- **Zombies swing their arms.** A zombie kind's punches and kick are an overhead arm swing of its own now (the arm up behind the head, then clawing down across, the other arm held out, the hands open), two new clips on the game's human skeleton (made from the game's own punches, arms redone: research/zombie_swing). Seen in the Xbox game and in PCSX2.
+- **Gamemodes: Save only saves.** Nothing goes into the game files when you press Save; the **Build applies the saved modes** as its first step (both consoles). Problems are shown before saving: what to change, in a box at the top, and the fields **outlined in red** (a mode in the list with a problem gets a ⚠); what only the PS2 can't do (more than 14 at once, more than 12 kinds) is saved but outlined in orange, with what to lower.
+- **Survival only when you add it:** the Game Modes list starts with the game's three; **+ Survival** and **+ Zombies** at the top of the list add one at once.
+- **Enemy weapons are real weapons now** (Six Shooter, Widowmaker, Twelve Guage, Owl Rifle, Halcon Rifle ...), not "pistol / rifle / shotgun". A weapon the character's own list doesn't have goes into a list of that kind's own. Saved modes keep what they had.
+- **Perk machine models of your own:** each kind of machine can take your own model (an .obj with its .mtl and pictures, or a .glb), with its scale and turn, in the Perk machines section; every machine of that kind on every map gets it (seen in the Xbox game). "Use the placeholder" goes back to the barrel / crates.
+- **Survival fixes:** riflemen and brutes on the "All-round" AI (Ugly Chris, the rsd soldiers) walked up and stood there -- the game's Showdown-bot AI only fights an enemy it has noticed, and a horde enemy never notices a Showdown player; they now use the gunman's AI without its pistol-only checks, and shoot. Dead enemies stay where they fell for 20 s (they vanished after 3 s and came straight back in when a round ended). The power-up row is hidden in Survival. The enemies left and the lives are at the bottom middle of the screen; the round's tally sits further right, over the money (both consoles).
+- **Build: Cancel build.** While a build runs, the top Build button is **Cancel build**: the build stops at its next safe point, before anything is written to the disc or the Xbox game files.
+- **Zombies maps, step 1: windows with barricades (Xbox and PS2).** In the 3D editor, on any Showdown map (the game's or one of your own), Add to level has **Zombie window (barricade)** and **Zombie spawn (out of bounds)**: windows with their boards (how many, width, facing, Flip), and spawns that each send their zombies to one window, listed under "Zombies map" and shown in the view. For a Zombies mode (the + Zombies button), the Build puts every window's boards in the map. Its zombies come in at their window's spawns, walk to it and swing at it, and a board comes off every 2 s; once it is bare they crawl through and come for you. Stand inside and hold **X** to put a board back ("Hold [X] to Repair" with the X button's icon; **"Hold E to Repair"** on the keyboard; Square on the PS2): **$10 a board**. Barricades are Zombies-only. Played on both consoles on a test map (a room with three windows off short hallways): on the PS2 the same director in the Survival code (its table has each mode's windows: up to 8), "Hold [Square] to Repair" with the Square icon, Restart Level puts the torn boards back.
+- **Your own Showdown maps** (New level) can be ticked in a Survival / Zombies mode's "Played on".
+- **Showdown Characters.** The character select editor (photos, pointers, lineups, backgrounds), Add to Showdown and New Showdown character, in their own tab (also still under Weapons & Creatures).
+
+### 3D editor
+- Import a model: "Skybox: follows the player" (names it skydome, no collision).
+
+- **Placed enemies really come when you say (PS2 and Xbox).** "After some seconds" and "when a flag is set" never called anybody in: the rule asked for a timer to be 0, and the game reads a timer nobody has made as -666. The enemies that seemed to come had simply been standing there. Mended, and rules made by an earlier Studio are mended when you build. Checked in the PS2 game: five enemies placed in the Cemetery for 6, 12, 20, 30 and 40 seconds each came in on the second.
+- **A behaviour that does not wait is made to wait.** Some (the Cemetery's gravediggers) stand there from the start whatever the moment; an enemy given a moment of its own now gets a waiting copy of the behaviour.
+- **Never more people than the game has room for.** The story has room for 15 people at once, Red among them; one more stopped the PS2 as the level began. An enemy now waits until somebody's place is free (as 161 of the game's own scripts do), and the Studio says so when a wave is full.
+- **When an enemy comes, changed afterwards.** Select an enemy you placed: "Comes" under its fields (at the start, after some seconds, when a flag is set).
+- **Fix: a character brought from another level stood at the level's middle for ever.** The game reads as many numbers off an enemy's WeaponList as that character knows weapons (2 for the Buffalo Soldier, 9 for a gravedigger); with more it lost its place and never read where the enemy stands. The list is cut to fit now, when placing and when changing the character. Seen in the PS2 game: Buffalo Soldiers, the King and Shadow Wolf in the Cemetery.
+- **Fix: another character's skin.** A new or changed enemy kept the skin and head number of the one it was made from; they go with the character now.
+- **Track window.** On a track level, View settings > Track...: the sets the train runs over, their order and Random, a copy of a piece, the train's speed, and the speeds the level's scripts set (all at once by a factor if you like). Checked in the PS2 game on Railroaded.
+- **Train car editor.** Select a zone that belongs to a train car (End of the Line's armoured cars, the handcar, the steam engine, Railroaded's cars): the Inspector's **Train car** section shows the car's driver and its three lists (damage zones, breakable windows, guns), and links the zone to the car as one of them, or takes it off. The game finds each listed zone as zone_<name>_01 (_02 for a second copy of the car) and hangs at the level start if one is missing, so the Studio only links zones it can find. Writes the car's own .veh, one Ctrl+Z.
+
+- **Real spawns show their character models** when View Settings › Characters is ticked (they follow the marker when you drag it).
+- **The player's spawns are real spawns too** (from the level's player brain), so you see where Red actually starts when it differs from the level's own spot.
+- **Duel spawns.** The duel opponent and the player's duel spot (for example Governor Griffon's in the Mansion roof) show as real spawns, with the same editing.
+- **Edit when they appear.** Clicking a real spawn offers "Edit when they appear…" (opens the .stateb that spawns them in Logic), "Edit the action…" and, for duels, "Edit the duel set-up…".
+- **Train levels laid out as the game loads them** (Railroaded, Hell Pass, its canyon, End of the Line): the track pieces in one straight line in loading order, the train and everything riding on it in its own lane beside the track, and each real spawn and AI line on the piece it belongs to instead of piled on one chunk.
+- **Fix: lines off the map on train levels.** Railroaded's AI paths, rails and tile seams (542 of its 1,132 lines) stood a whole tile-strip further on, off the map; they now lie on their tiles (each rail line on its rails). Dragging a line still moves it by what you drag.
+- **Rides with a track piece.** On a track level (Railroaded, End of the Line, Hell Pass), the Inspector of a zone has "Rides with a track piece": pick a piece and the zone is carried with it as the level scrolls -- the piece's own .til lists it (NumAttachedZones), which the game's track manager reads with the piece (it is how Railroaded's breakable fence posts ride their track). "(none)" takes it off. The layout view draws it on its piece. One Ctrl+Z, except a piece's first .til, which is a new file.
+- **Random track pieces, as the game does them.** A set's Random (in its .til): 0 in order, 1 a random middle piece, 2 a random middle piece not laid out now; the first and last pieces of a set are fixed. The layout's note now marks the middle pieces of a Random set (it guessed the last ones).
+- **Your animations first.** Animations lists the ones you added at the top, under their own heading, then the game's.
+- **Save level in the 3D view.** A Save level button beside "Mode: Move (G)" (it is there in full screen too, where the header is hidden) shows how many changes are waiting and writes them all at once.
+- **Fix: every change saved and the level reloaded.** Selecting the next object asked the Studio a few questions (its shape, whether it is solid, the Xbox side's state) and each question saved all your waiting moves and rebuilt the level -- a 5-second wait per change, and a drag started meanwhile was cut short. Questions no longer save; only Save level (or Ctrl+S, or leaving the level) does.
+- **Fix: a drag ending early.** The move handle could end a drag on a mouse movement that reported no button, dropping the object while the button was still held.
+- **Fix: dragged spawns jumping away on train levels.** A real spawn or spawn point dropped on Railroaded's train landed at its car-relative number near the world's middle; it now stays where you let go (on the car). Checked in the game: a spawn moved 4 m along the supply car appears that much further along it.
+- **Wheels under the cars.** A car's wheels are modelled once at its middle and placed by the game at the points of the car's wheels line; they are now drawn there (Railroaded's 48, End of the Line's 38), and each passenger car has its own four.
+- **Fix: a gap in Railroaded's train.** The second passenger car's pieces went on the first one (`passenger` is the start of `passengerB`), so both were drawn in one place and a car-sized gap was left. Each piece now goes to the car with the longest matching name; the twelve cars sit end to end.
+- **Map edit view / Train edit view.** On a train level, View settings › Show: Everything, the map without the train, or the train and what rides it alone. Whatever is hidden can't be clicked, and the camera goes to what's left.
+- **Fix: tan shadows.** The Mansion's shadow "gels" (the gazebo's lattice shadow, the fence's and the fountain's) have no texture and are see-through black; they were drawn as solid tan floors. They now darken the ground as in the game.
+- **Fix: yellow moving models.** Models that move with the level (stagecoaches, train cars and the like) were drawn a strong yellow; they now take the scene's light like the rest.
+
+### Load screen
+
+- **How much fits on the PS2.** With extra characters and props the window shows how much of the PS2's memory the level has left for them (measured in the game for 31 levels), and asks before saving more than fits.
+- **The Xbox's own picture.** With Game: Xbox the preview uses the Xbox's own colours, film, name place and timing (30 of the 35 levels differ from the PS2's); the contrast, tint and light are fitted to pictures of both games.
+- **Fix: colours edited here did not reach the Xbox** in some levels (the two consoles' files were merged by line, not by name).
+- **Fix (PS2): an animation fitted to another character's skeleton** was saved only for the Xbox with Sync edits off.
+- **Bones by name.** A prop's bone is picked from the character's own list (the hands are wrist_r and wrist_l) and checked when saving.
+- **More characters and props.** Level › Load screen › More characters and props: up to 4 more characters, each with its own looping animation (fitted to its skeleton like the main one's), and up to 8 props (any model in SWAT.DAT), placed around the main character -- a prop can ride a bone of the main character or of one of the others. The preview draws them; in the free camera, click one and move it with the 3D editor's gizmo (G move, R turn, Esc lets go). Checked in PCSX2 (Railroaded: King beside Red in his own pose, a rifle and a book) and on the Xbox recomp (the same scene; the recomp reads them from rdrstudio_hooks.cfg, written by Sync to Xbox).
+- **Free camera like the 3D editor.** Left-drag turns round, right-drag looks round from where you are, middle-drag (or Shift+left) slides, the wheel zooms, W A S D fly the way you look, Q / E down and up, Shift 4x. Click a shot's camera outline to pick that shot. **From shot** puts the free camera where the picked shot looks from; **Set shot from view** makes the picked shot look from the free camera (its numbers go into the Camera shots table, keeping the shot's own Azimuth; Save scene writes them); **FOV** sets the free camera's field of view.
+
+- **Free camera in the preview.** Tick "free camera" under the preview: left-drag turns round the character, right-drag (or Shift-drag) moves, the wheel zooms, W A S D / Q E fly while the pointer is on the preview, ⌂ puts it back. The game's five camera shots are drawn as camera outlines, the current one in gold.
+- **Fix: the character's light.** LightDiffuse is the light's colour (red, green, blue), as the game reads it (its load show copies the four numbers into its light and the renderer uses the first three as the colour). The preview read the first number as a strength: most levels' (4.67, 1, 1) -- a strong warm red-orange in the game -- came out bright white, Bridge's even grey a dim blue.
+- **Loop smoothly.** A new animation (BVH / FBX) loops without a jump: its last 0.4 s is cross-faded into its start and its drift across the ground taken off (a tick in the preview, on by default). For one you added already: Animations › Smooth its loop. The Fortnite dance's jump at the loop went from 11.7° to under 1°.
+- **Fix: an animation you added did not show in the load screen's lists** -- not even after a build and a restart -- with Game: Xbox and Sync edits off (it lives in the Xbox's own files until a Sync). The lists read those too now, and a new animation shows at once.
+- **Sounds.** Level › Load screen › Sounds: what the load screen plays as its animations run -- each sound at a frame of the character's or the weapon's animation (the gun's spin and catch, a knife thrown...), named from the game's sound lists, with ▶ to hear it. Change a sound or its frame, add one, take one out, Save sounds. The level gets its own copy of the animation with them (<clip>_snd, in its .dat folder), so other levels that show the same animation keep theirs. Both consoles.
+- **Save scene at the top** of the Load screen tab too (beside the level), the same as the one under the Scene numbers.
+
+### Doors between levels (Xbox)
+
+- **Ammo: exactly what the door says.** Each trip through a door added its cartridges to what the player had (Tombstone's shops: 156, 312, 630 ...). Now the player comes out with exactly the amount set; tick **Add ammo on top** on a door for the old way. Coming back through a door with its own weapons gives back what you had, not that on top of it.
+- **The prompt's own words.** Each door has **Prompt** and **Prompt while shut**: what the game writes at the door, open and not yet open (a door with conditions shows nothing till they are met, unless you write something for it).
+- **Fix: out of a shop and into the saloon.** The player came out at the right door and a second later stood where he had been left in that town before. He stays at the door now.
+- **Fix: one press, two doors.** Where the game has a door of its own at the same spot (Tombstone's shops), both answered, and the game could stop on the way out. Only one does now.
+- **Fix: ammo growing at doors with no weapons set.** The player kept his old cartridges on top of the ones he came with; he has what he came with now.
+- **Fix: train smoke in the shops.** An area's effects stop when you leave it and go on when you come back.
+- **Fix: leaving Railroaded for another area could stop the game** (track laid while the screen went black was never taken away).
+- **Tombstone's shopkeepers.** In a chain of levels everybody behind a counter was the gun shop's owner: the game's doors change him into the tailor, the barman, the general store's or the bank's man, which a chain can not use. The right one is in each shop's own list now (when the shop is brought in, and checked at every Build).
+
+### Building
+
+- **Building with another copy of the game open.** PCSX2 running another disc (a second copy of Red Dead Revolver) no longer stops a build; only the disc you build into matters.
+
+### Audio
+
+- **New bank (a copy)…** in Media > Audio's Sound effects (banks): a copy of any bank (a character's, say) under a number no file of either game or of your mod has (the games use 200, 298 and 299 themselves, which the Showdown editor's copy did not know), made on the PS2 and the Xbox at once; listed under "Your new banks" with the names of the one it came from.
+- Fix: a sound bank edited on the Xbox side with Sync edits off: a second edit started from the old copy, and the Xbox build never gave the game such a bank (a new bank's sounds missing: "Sound bank took longer than 300 frames to load").
+
+### Settings
+
+- **Fix: Reset to stock left the doors between areas** (and their weapons and characters, Showdown's modes, the added animations' list): kept beside the mods folder, the next build wrote them all back into the game. A reset takes them away now (kept, dated, and in the Saved Mod it makes), and a Saved Mod carries them and brings them back when loaded.
+- **Xbox builds with another RDR open.** A build into the Xbox game is refused only while THAT game (the RDR.exe set in the Studio) is running; another copy elsewhere no longer blocks it.
+- **PS2 original disc / Xbox original disc** together at the top of Settings ("Original disc" is "PS2 original disc" now).
+- **Xbox original disc.** Settings › Xbox original disc (unedited game files): the folder Reset to stock (Xbox) puts the game files back from, and the Studio reads the game's own files from -- pick your own unedited copy, or go back to "unedited assets" beside the game files.
+
+### Cutscenes
+
+- **Fix: weapons were yellow cubes in the installed app** (the source showed them). Two imports packed a second, partial copy of the model library into the app, and the cutscene viewer found that one; the viewer says why now when a model can't be read.
+- **The Bridge's explosion in the viewer.** An effect made of other effects (the Bridge's fuses, its four blasts and the fire after them) drew nothing; its steps, their waits and what they put out are followed now. Every effect in the game's 120 cutscenes that has files is drawn, and fires, sparks and flashes glow (they were painted on like smoke).
+- **The Saloon's dead on the PS2.** The five people lying and slumped in the Saloon's ending (the dancer at the wall, the man by the table, the two at the back ...) are in the PS2's real-time ending now too, as on the Xbox. Seen in the game, with Sheriff Bartlett's office after it.
+- **Fix (PS2): a cutscene with people added to it by the Studio drew nothing** (a dark screen with a lamp here and there). The PS2 build put the added people in the scene but not their poses in its motion file, so the camera read someone else's numbers; it writes them now, as the Xbox build always did.
+- **Hell Pass's ending, first part, on the PS2** (the wagon at sundown). Its place -- three of Hell Pass's track tiles and their sky, the ground flattened where the people stand, the far hills drawn nearer, as on the Xbox -- goes into the canyon level, cut to what the camera sees (about 5,300 triangles). Seen in the game. Hell Pass slides its world along with the coach; the PS2 now puts it back while a cutscene plays, as the Xbox does (new in the PS2's cutscene code: the world's slide is 0 all through the scene, checked in the game), so the first part's ground stays under its people after a full ride. **The Governor's office (the second part) plays real-time on the PS2 too**, shot for shot as on the Xbox, lit as the mansion is (its own light and fog are put in while it plays, the level's own back after). Hell Pass's last stretch also zeroes the slide without moving what slid, which the office's pieces kept; the PS2's cutscene code keeps what was thrown away and puts all of it back.
+- **Sheriff Bartlett's office on the PS2** (after the Saloon and after the Bridge). Its pieces are taken from the office's own PS2 level, moved under the playing level and cut to what the camera sees (about 4,900 triangles, textures at most 64 a side -- at 128 the PS2's video memory overflowed into coloured noise). Seen in the game after the Bridge and after the Saloon. Its cell door comes along with its motion; the chair stands still.
+- **Bear Mountain's opening on the PS2.** The camp it was filmed in (from the prototype's SWAT.ZIP, as on the Xbox) now goes into the PS2's woods level too -- only what the cutscene's camera sees (about 4,000 of its 14,900 triangles, the sky whole, textures at most 128 a side), so the PS2 has room for it. Seen in the game: the camp, its rock, trees, fence and sky, the chiefs at the fire, then the level plays on. Without the prototype picked it stays a movie, and the build says so.
+
+### Animations
+
+- **Delete an animation you added.** Animations: pick one of yours (made with New animation from BVH / FBX) and **Delete this added animation…** -- it says first where it is still used (a load screen, a cutscene). It is taken out of your mod (the Xbox's own files, the .dat folder, the build's queue); the game's own animations cannot be deleted.
+- **Fix: an FBX of a game character exported from Blender came out all wrong** (arms and legs 60-130 degrees off). The Blender add-on (io_rdr_revolver) builds characters facing -Y, the Studio's skeletons face +Y: the same skeleton half a turn round, so the FBX's rest pose was taken for "not the game's" (33 cm off) and its bones were read the wrong way. The FBX is now turned onto the clip's facing (by the hips) and stood over its root first; then the rest is the game's (0 cm) and the motion comes through exactly. Extra '_end' bones Blender adds on export are still left out. (Add-on 0.31.5's Export Animation for RDR Studio writes a file the earlier Studio reads right too.)
+- **Fix: FBX dances from other rigs came out warped** (body twisted, arms bent the wrong way, head turned round). The retarget is now the Blender add-on's own (bones matched by Unity / Mixamo / Biped names, each bone's rest lined up by bone direction, legs fitted with planted feet, hips scaled to the character); the FBX's rig is first turned to face the way the game's character faces. Checked on DanceMoves.fbx: every limb points where the source's does, at every frame.
+- **Fix (PS2): a cutscene with an added character the level does not have stopped the game while the level loaded** (Jack Swift added to Sheriff 1870: a black screen). The game's own cutscene-only people are written with "NeedsSound 0" -- the level does not look for that character's own sounds -- and the Studio's added people now are too. Seen in the game: Jack dancing a new animation in Sheriff 1870's ending.
+- **New animations.** Animations › Blender round trip: give a name and **New animation from BVH / FBX…** -- the clip picked gives the skeleton, the file the motion and the length (any length; 30 keys a second, a file at another rate is resampled). Checked first, then **Add it** puts it in the archive as a new clip (or into your mod when the archive's table is full: Build puts it on the disc). A Blender BVH (Z-up) is told from a Y-up one by its own skeleton. The game plays it where something names it: a cutscene's Add, a script, a character's moves.
+- **Animations from other games and programs (FBX).** A humanoid rig that is not the game's -- Unity's (Hips, LeftUpperArm ...), Mixamo's (LeftArm, LeftForeArm ...), like the Fortnite emote packs -- is now RETARGETED onto the game's skeleton: spine, neck, head, arms, hands, every finger, legs and toes follow their bones, each turned from its own rest (its T-pose lined up with the game's arms-down pose), the two rigs turned to face the same way, the hips' travel scaled to the character. Before, a few names matched by chance and the body came out warped with the head backwards.
+- **Facing.** Under the preview of a new animation: As made / Turned around / 90° left / 90° right -- the preview plays it turned, and Add it keeps the choice.
+- **Fix: a character added to a cutscene stood a hip height up in the air** with a standing animation (the clip's root height was counted on top of the skeleton's own). They stand on the ground where they are put now.
+- **Fix: a cutscene's added character with a new animation still waiting in your mod** was built without it ("no animation named ..."); the build reads the mod's files first.
+- **New animations: see it first, then it is there.** After the check the new animation plays in the view on the picked clip's skeleton and model ("Preview of ... (not added yet)"); Add it puts it in the list at once (it only showed after a restart), and in Level › Cutscenes' Add too.
+- **Fix: a new animation said "No matching skeleton".** A rig is found by the clip's name (srd_..., akm_...), and a new name says no character: the Studio remembers which clip each new one was made on and finds its rig and its character through it, in the viewer and in the cutscenes. One waiting in your mod (the archive's table was full) is read like any other.
+- **Fix: "the skeleton passed for cross-checking has 59 bones ..."** refused importing into a clip when the skeleton picked for the model was not the clip's own size. That check only compares names; a skeleton of another size is now noted and skipped.
+
+- **Import FBX animations.** Animations › Blender round trip: **Import BVH / FBX…** takes an .fbx too. Blender (found by itself, or RDR_BLENDER) reads it in the background: the FBX armature's bones are matched to the clip's by name, its motion sampled at the clip's own rate for exactly its keys (held on its last pose when shorter, cut when longer), and it goes through the usual check and Write it. Bones the FBX moves as the clip does keep the clip's exact values (an FBX's baked curves wobble a little), bones it has not keep the clip's motion, and the report says which bones changed. The FBX must be on the game's skeleton: an armature from the Studio's own BVH or .glb export (File › Export › FBX, Armature, Bake Animation; untick NLA Strips if the action is not in one). A rig from another program is not retargeted.
+
+### 3D editor
+
+- **Save Level: moves stay in the app until you save.** Moving, nudging or turning something used to write the disc and reload the whole level each time (about 5 seconds, and the next move waited for it). Now they are kept here and the new **Save Level (N)** button at the top (Ctrl+S) writes them all at once, with one reload; one Ctrl+Z after it takes the whole save back. Before saving, Ctrl+Z takes back your last unsaved move. Anything else that writes (adding, deleting, a build, another tab) saves the waiting moves first, opening another level saves them, and closing the Studio asks.
+- **Real spawns.** Many enemies stand at 0,0 (or one shared point) in their .enm and are put somewhere else by their AI: a state that sends them to a point of a spawn group (.aisp), or an action with a Position (and Teleport). The new layer **Real spawns** (on by default) follows each enemy's behaviour table to those places and shows them as red markers, with a dashed line from where the .enm creates the enemy. Click one to see who appears there and which state sends them. Drag it with the gizmo to move where they appear; Save Level writes it into the .aisp or the action file (a shared SWAT.DAT action is changed for every level, and it says so). Fort's soldiers each have their own spot, Tombstone's shopkeepers theirs, Sheriff 1870's horse robbers their teleports.
+- **AI spawn points can be moved** too (the AI spawn points layer): drag one, Save Level.
+- **Fix: the trains' armour, cannons and turrets stood at the world origin** (Train, Train End). Pieces of a train car that do not say the car's name follow the car's own file; a cannon's turret stands on its cannon.
+
+### Moving parts
+
+- **Platforms on tracks.** A moving part can **Follow a path**: points (metres from where it stands), how long it waits at each, back the same way or on round to the start, seconds a loop -- in Import a model and in the inspector's Change motion. **Add a moving platform…** (under Import a model) makes a solid plank platform of any size with no model file: click where it starts, write its points. Players ride it.
+- **Models keep their animation.** Import a model takes a .glb's own animation: **Its own animation (from the file)**. A model whose objects move apart, or a mesh on an armature, comes in as one moving part per moving piece (each following its object or the bone most of its corners follow; the game moves whole pieces, it does not bend a level mesh), the still pieces as a plain model.
+- **Export whole level (.glb) has the skeletons.** Every moving part of the level (flags, washing on the line, signs, birds, doors, the windmill ...) is written with its own bones and its looping clip, so Blender (File > Import > glTF) plays them; edit them and bring them back with Import a model, Keep its own place. The Blender add-on (0.30.0) cuts an armature-bent mesh into moving parts with **Split by bone into moving parts**. (No stock tree moves in the game: the swaying pieces are flags, cloth, signs and the like.)
+
+### Cutscenes
+
+- **Fix (PS2): endless loading after Sheriff 1870.** Quitting to the main menu from the level's reward page loaded for ever. The cause was the dog in the opening scene: an animal brings its own sounds, and a level that never has them leaves the PS2 without room for the menu's. Build (PS2) now leaves out an animal the level has no sounds for and says so in its log; Sheriff 1870's opening plays without the dog there (the Xbox keeps it).
+- **Cutscenes on the PS2 hold the level, as the movies did.** While a real time cutscene plays, the level stands still: its people, its vehicles and the player. Hell Pass's coach no longer drives off during its opening (the first checkpoint was missed), and the level's music waits for the scene to end. The screen is black from the scene's end until its people are gone, and on to the reward page when the level ends after it.
+- **Fix (PS2): the level's music played on over a cutscene** (the mansion's ending). The script now stops it the way the game's own scripts do.
+- **Xbox: black after a real time cutscene and through a sub area door** until the player is in place, then a short fade in: no more moment back in the level before the player is moved, and no second Red as he is rebuilt.
+
+- **Cutscenes: a Sound tick box** beside Play: untick to watch a cutscene without its sound (kept for next time).
+- **Cutscenes: one Model list for a thing.** It holds the weapons and then every other model of the game; the separate "or any thing" box is gone.
+- **Every type-ahead list shows all of its entries** (the animations for a character in a cutscene stopped after the first few): the whole list opens under the box, narrowed as you type, with the arrow keys, Enter and Esc. In Cutscenes, AI Logic, Logic and the Data Editor alike.
+
+- **Cutscene viewer: the Sev men.** The mansion's hall (mansinta 02) showed none of them: their parts (sev_01 ..) are named for no character, and the viewer now takes the man the level itself puts there (its .enm), with his own head. Battle Royale's opening and ending gave both Jessies one head and the hat: each has his own now.
+- **Cutscene viewer: the mansion's chair turns** with Bo (mansintb 03): a piece of two bones, its seat on the second. **The roof's gate** (mansroof 02) is blown: its broken half was never drawn; it comes, and the whole gate goes, at the moment the scene moves it. (The blast's fire and smoke are not drawn in the viewer yet.)
+- **Fix: the sheriff's office scene** (tombsher 01) played Tombstone's opening sound: it has its own, brim_close01a, as the game plays it. **theater 01** has no sound in the game at all (no level plays it); give it one with the cutscene's sound picker.
+
+- **Cutscene maps: no more white shadows.** Tombstone's and Fort Mercer's shadows of no picture (under the porches, the hotel, the church) were drawn as white shapes; they lie dark and see-through on the ground now.
+- **Cutscene maps: the level's placed pieces where they belong.** What a level keeps at the world's origin and puts in place with its nodes (junk, glass, cannons, the stagecoach) stood in a pile at 0,0 in the cutscene view; it is placed as in the 3D editor now, copies and all.
+- **Export scene: "with the map".** A tick box beside Export scene puts the level in the .glb whether or not Map shows it.
+
+- **Cutscenes: the camera flies as the 3D editor's does.** W and S go where you look, A and D to the side, Q and E down and up; it follows View settings › Moving (in Fly the camera turns on the spot), and the new **Fly speed** there is shared by the 3D editor, Cutscenes and the Animations tab.
+
+- **Cutscenes: effects in the viewer.** A cutscene's fire, smoke, sparks and blasts play in Level › Cutscenes and the Animations tab's puppet shows, from the game's own effect files, at the moment the scene sets them off: the mansion roof's fuses burning in Griffon's hand and the gate's blast with its fires, a pistol's flash. They go with "Weapons and things"; a picture is the same played, dragged to or jumped to.
+- **Cutscenes: edit the camera's way.** **Points from the scene's camera** makes the shot's own camera move into points along its way, where it bends most; drag them in the view, change their times and lens, add (**A point on the way here**: where the scene's camera is at that picture) or take away. **Speed along it** (¼× to 4×) makes the camera go faster or slower along its way, with or without a gentle start and stop.
+- **Cutscenes: Fly turns on the spot.** With View settings › Moving on Fly, dragging with the left button turns the camera where it stands in Cutscenes too (not when you grab a handle; a click still picks). A **Fly** speed slider sits beside Scene camera.
+- **Cutscenes: Export scene** sits beside Import scene, to the right of "with the map".
+
+### Movies and the Data Editor
+
+- **Media › Videos/Pictures: watch and replace the movies, PS2 and Xbox.** Every movie is listed with the games it is in; pick PS2 or Xbox and it plays in the page (the Studio makes a copy a browser can play: ffmpeg comes with the Studio now). **Replace this video…** takes any video for the PS2: it is made into the game's own movie (512x448, 30 a second, its sound as the game's) and goes into your mod (Movies) and onto the working disc at once; every PS2 build puts it there again. For the Xbox, give a .bik (the Studio cannot make Bink: RAD Game Tools' free Bink tools can); it goes into your mod and the recomp's mods folder. **The game's own** puts the original back. Tried in the PS2 game: a replaced intro plays to its end and the game goes on to the title.
+- **Data Editor › Working disc: Find a file.** Type part of a name (or use * and ?) under "filter folders": every file of that name in the game's .dat files, the PS2's or the Xbox's. Click one to open its .dat with all its files shown, or copy it straight into your mods or the Workbench.
+
+### Reset to stock
+
+- **Fix: Reset to stock left the cutscenes in.** The Level › Cutscenes choices (which movies play in real time, your edits) stayed, and the build right after the reset put them back into the game -- the Xbox's above all. Reset to stock without "keep my mod" now takes them out too; they are kept in the Saved Mod and as "cutscenes before reset <date>.json".
+- **With Sync edits on, Reset to stock resets both** the PS2 disc and the Xbox game.
+
+### Level editor and Missions
+
+- **Placing enemies works.** A new enemy only appears when the level calls its group, and the first placements joined a cutscene's performers (they never came). Pick when it comes in the Characters pane (**Comes**): with one of the level's waves, at the start, after some seconds, or when a flag is set. It is copied from a real enemy of the level, never a performer.
+- **Any character, in any level.** The Character list of an enemy (Logic › Missions and the level editor) has every character of the game: one from another level brings its files into the level with it (its model, skins, skeleton, moves), straight into the archive where there is room, the rest at the next Build. On the PS2 an animal is refused in a level without its sounds (see the Sheriff 1870 fix).
+
 ## 2.5.0 -- 2026-12-16
 
 The game's cutscenes, played by the game itself and yours to change, on the Xbox and the PS2; levels joined by doors into one game; a level select for the PS2.

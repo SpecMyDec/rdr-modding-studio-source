@@ -464,6 +464,11 @@ def build_header(rate, channels, data_size, unrounded=None, loop=None,
     return bytes(head)
 
 
+# a stream's sound is whole blocks of this many bytes, in all 8,361 of the game's. One that ended within a block left the PS2's
+# sound driver waiting for the rest: the next sound bank never came in, the main menu loaded for ever (2026-12-17)
+WHOLE = 0x200
+
+
 def encode(chans, rate, loop_at=None):
     """PCM int16 per channel -> a complete `.stm`. Inverse of `decode`.
 
@@ -476,10 +481,9 @@ def encode(chans, rate, loop_at=None):
         raise ValueError("one or two channels, not %d" % len(chans))
     nch = len(chans)
     n = max(len(c) for c in chans)
-    # Every shipped data_size is a multiple of 64*channels. One byte holds two
-    # samples, so pad each channel to a multiple of 128 samples and the
-    # payload lands on that boundary without a partial final group.
-    pad = (-n) % (INTERLEAVE * 2)
+    # Every shipped data_size is a multiple of 0x200 (WHOLE). One byte holds two
+    # samples, so each channel is padded to that: 1024 samples, 512 in stereo.
+    pad = (-n) % (WHOLE * 2 // nch)
     total = n + pad
 
     loop = None

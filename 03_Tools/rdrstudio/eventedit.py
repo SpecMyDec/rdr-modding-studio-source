@@ -79,6 +79,20 @@ def glow_remove(text, index):
     return _bump(text[:s] + text[_eat_line_end(text, e):], "NumGlows", -1)
 
 
+def glow_move(text, index, pos):
+    """A glow put somewhere else (with the model it is the lamp of, 2026-12-27)."""
+    bl = _glows(text)
+    if not 0 <= index < len(bl):
+        raise EventError("there is no glow %d in this file" % (index + 1))
+    s, e, _o = bl[index]
+    block, n = re.subn(r"(Position[ \t]+)%s([ \t]+)%s([ \t]+)%s" % (NUM, NUM, NUM),
+                       lambda m: "%s%s%s%s%s%s" % (m.group(1), _f(pos[0]), m.group(2), _f(pos[1]), m.group(3), _f(pos[2])),
+                       text[s:e], count=1)
+    if not n:
+        raise EventError("glow %d has no Position line" % (index + 1))
+    return text[:s] + block + text[e:]
+
+
 DEFAULT_GLOW = ("Glow\n{\n\tTextureName\tsun01\n\tColor\t1.000000\t1.000000\t1.000000 \n\tWashoutColor\t1.000000\t1.000000"
                 "\t1.000000 \n\tWashoutAngle\t66.599945 \n\tFadeoutAngle\t101.599960 \n\tObstructConeSize\t0.000000 \n"
                 "FadeInRate\t10.695496 \nFadeOutRate\t10.074048 \n\tScale\t8.000000 \n\tPosition\t0.000000\t0.000000"
@@ -205,6 +219,30 @@ def aisp_add(text, group, pos, heading=0.0):
     return text[:at] + line + text[at:]
 
 
+def aisp_move(text, group, index, pos, heading=None):
+    """One point of an AI spawn group moved (its owner -- World, Tile <name>, a car -- kept; heading kept unless
+    given). 2026-12-17: the 3D editor's "Real spawns" are these points, and the user asked to change them there."""
+    lines, _g = _aisp_lines(text, group)
+    if not 0 <= index < len(lines):
+        raise EventError("there is no point %d in AI spawn group %s" % (index + 1, group))
+    s, e, line = lines[index]
+    lead = 2 if line.split()[0].lower() == "tile" else 1
+    # the numbers after the owner word(s): x y z heading
+    m = re.match(r"(\s*" + r"\S+\s+" * lead + r")", line)
+    head, rest = line[:m.end()], line[m.end():]
+    nums = list(re.finditer(NUM, rest))
+    if len(nums) < 4:
+        raise EventError("point %d of %s has no x y z heading" % (index + 1, group))
+    vals = [_f(pos[0]), _f(pos[1]), _f(pos[2]), _f(heading) if heading is not None else nums[3].group(0)]
+    out, last = [], 0
+    for k in range(4):
+        out.append(rest[last:nums[k].start()])
+        out.append(vals[k])
+        last = nums[k].end()
+    out.append(rest[last:])
+    return text[:s] + head + "".join(out) + text[e:]
+
+
 # ---------------------------------------------------------------------------------------------- doors
 
 def _subs(text):
@@ -267,11 +305,15 @@ KIND_EXT = {"glow": ".glows", "camera": ".cam", "aispt": ".aisp", "transition": 
 
 def edit(text, kind, op, index=None, pos=None, group=None, heading=0.0):
     """-> (new text, name of an added item or None)."""
+    if kind == "glow" and op == "move":
+        return glow_move(text, index, pos), None
     if kind == "glow":
         return (glow_remove(text, index), None) if op == "remove" else (glow_add(text, pos, index), None)
     if kind == "camera":
         return (camera_remove(text, index), None) if op == "remove" else camera_add(text, pos, index)
     if kind == "aispt":
+        if op == "move":
+            return aisp_move(text, group, index, pos, heading), None
         return (aisp_remove(text, group, index), None) if op == "remove" else (aisp_add(text, group, pos, heading), None)
     if kind == "transition":
         return (door_remove(text, index), None) if op == "remove" else (door_add(text, pos, index), None)

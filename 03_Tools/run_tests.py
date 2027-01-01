@@ -93,6 +93,11 @@ OFFLINE = [
     # game would show, which is the half M12 asks for.
     ("[M12] a csv cell edit reaches the name the game shows",
      ["scripts/verify_csv_edit.py"], True),
+    # Quick-safe: in memory only (2026-12-26: linked doors, 32 doors, downed / bank / computer-player rules).
+    ("zombies: linked doors and the downed / bank rules",
+     ["scripts/verify_zombie_rules.py"], True),
+    ("Saved Mods carry the lists beside the mods folder",
+     ["scripts/verify_saved_mods.py"], True),
     # Quick-safe: applied and re-parsed in memory off 01_Vanilla. verify_swui
     # proves IDENTITY across every UI file; this is the EDIT half M14 asks
     # for, on pause.swui because its 26 spare bytes make "does it still fit"

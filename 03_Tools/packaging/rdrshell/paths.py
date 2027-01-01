@@ -22,6 +22,8 @@ import json
 import os
 import sys
 
+from rdrshell import linux
+
 APP_NAME = "RDR Modding Studio"
 DOCS_NAME = "RDR Mods"
 SETTINGS_VERSION = 1
@@ -52,7 +54,10 @@ def _local_appdata():
         # config._settings_file() always had this form and its comment
         # predicted this exact junk directory; emulog() and sstates() were
         # corrected in d08418f.
-        base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        #
+        # Linux (2.6.0, the AppImage): ~/.local/share, where its programs keep their files.
+        base = linux.system().data_home() if os.name == "posix" else os.path.join(
+            os.path.expanduser("~"), "AppData", "Local")
     return os.path.join(base, APP_NAME)
 
 
@@ -62,6 +67,8 @@ def _documents():
     OneDrive redirects it, and so does any corporate profile. The registry
     holds the truth; the expanduser guess is only the fallback.
     """
+    if os.name == "posix":
+        return os.path.join(linux.system().documents(), DOCS_NAME)
     try:
         import winreg
         key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"

@@ -3,8 +3,12 @@ import { OrbitControls } from './OrbitControls.js';
 import { TransformControls } from './TransformControls.js';
 import { createAnimPlayer, parseSkeleton } from './anim3d.js';
 import { PupLayer, loadShow } from './pupscene.js';
-import { flyCam } from './flycam.js';
+import { flyCam, flySpeed } from './flycam.js';
 import { startLoadPreview } from './loadpreview.js';
+import { initPickLists } from './picklist.js';
+import { levelGlb } from './blenderexport.js';
+window.__levelBlend = (stem) => exportBlend(stem, () => {});   // (browser checks)
+initPickLists();   // every type-ahead list shows all its entries, not the browser's first few (picklist.js)
 
 // ---------------------------------------------------------------- utilities
 
@@ -86,6 +90,55 @@ const api = async (route, opts) => {
 const post = (route, body) =>
   api(route, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                body: JSON.stringify(body) });
+
+// ------------------------------------------------------- local edits (Save Level)
+//
+// 2026-12-17, the user: "Making changes too quickly in the 3D editor, causes changes to not work until the previous
+// change is finished ... it takes a while to update each time you move a single item, so you need to wait a solid 5
+// seconds for each. Make it so changes made are local to the app, and then add a Save Level button". Every move used
+// to be a disc write plus a level reload. Moves and turns now stay here (pending, by node uid, in the file's own
+// numbers) until Save Level (Ctrl+S) writes them in ONE move call and ONE reload. Anything else that writes (adding,
+// deleting, a build, another tab) saves them first, so a write never sees uids the moves have not reached.
+const localEdits = {
+  pending: new Map(),     // uid -> { uid, pos?, angle? } as the move route takes them
+  stack: [],              // local undo: { label, snap: [[uid, before]] }
+  shown: new Map(),       // uid -> { pos: Vector3, rotY } drawn after the last local edit
+  where: null,            // { archive, manifest, area } the pending moves belong to
+  saving: null,           // the save in flight (a Promise)
+  busy: false,            // set while saving, before its first request (the fetch wrapper must not save again)
+  geom: new Map(),        // models whose shape is baked into the level: surface number -> { s, rot, t, alone } (geomWith)
+  extra: new Map(),       // spawn edits: key -> { route, body, label } (a .aisp point, an action's Position)
+};
+function localCount() {
+  return localEdits.pending.size + localEdits.extra.size + localEdits.geom.size + (window.__cc?.spline && ccSplineChanged() ? 1 : 0);
+}
+// POST routes that only read or check: they do not make the pending moves be saved first
+// (and what the Inspector asks when you SELECT something -- geom_shape, set_solid's status, the Xbox side's state --
+// plus the remembered view settings and notes: each of those saved every pending move and reloaded the level, so
+// clicking the next thing after a move cost a 5-second rebuild, 2026-12-18, the user)
+const LOCAL_NO_SAVE = /^(move|geom_moves|object_groups|settings|note|geom_shape|.*_state|.*(check|preview|dry|list|search|find|meta|peek|probe|query|info|status|log|watch|look|count|guess|plan).*)$/i;
+{
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (url, opts) => {
+    try {
+      const u = typeof url === 'string' ? url : (url && url.url) || '';
+      if (localCount() && !localEdits.busy && !localEdits.saving && u.startsWith('/api/')) {
+        const route = u.slice(5).split('?')[0];
+        const method = ((opts && opts.method) || 'GET').toUpperCase();
+        const dry = opts && typeof opts.body === 'string' && /"(dry|status)"\s*:\s*true/.test(opts.body);
+        let save = method === 'POST' && !dry && !LOCAL_NO_SAVE.test(route);
+        if (!save && method === 'GET' && route === 'level' && !/[?&]reload=1/.test(u)) {
+          // another level opened: the moves of the one left are saved, not lost
+          const q = new URLSearchParams(u.split('?')[1] || '');
+          save = (q.get('archive') || '').toUpperCase() !== String(localEdits.where?.archive || '').toUpperCase()
+            || (q.get('area') || '') !== (localEdits.where?.area || '');
+        }
+        if (save) await savePending('before ' + route);
+      }
+    } catch (e) { console.error('[local edits]', e); }
+    return realFetch(url, opts);
+  };
+}
 
 // -------------------------------------------------------------- preferences
 //
@@ -317,6 +370,9 @@ const KINDS = {
            event: true },
   glow:  { color: 0xf0e070, label: 'Light glows', on: false, event: true },
   aispt: { color: 0x60c0f0, label: 'AI spawn points', on: false, event: true },
+  // where enemies really appear (realspawn.py): the spawn points and Position commands their AI sends them to; their
+  // .enm place is often 0,0,0 (2026-12-17, the user asked to see and change them)
+  realspawn: { color: 0xff5a3c, label: 'Real spawns', on: true, event: true },
 };
 
 // ------------------------------------------------- the game's own vocabulary
@@ -720,6 +776,8 @@ const renderMat = new THREE.MeshBasicMaterial({
 const renderPlain = new THREE.MeshStandardMaterial({
   color: 0xb8a68c, roughness: 0.95, flatShading: true, side: THREE.DoubleSide,
 });
+// an untextured part of a dynamically lit model (the stagecoach's undercarriage): plain grey, lit
+const dynPlain = new THREE.MeshStandardMaterial({ color: 0x8c8a86, roughness: 0.9, side: THREE.DoubleSide });
 let renderMode = 'textured';   // textured | vertexcolor | plain | off
 var lastRenderMode = 'textured';  // what the Layers' Models switch turns back on
 // LOD 1 by default: a level can hold 20+ actors, and LOD 0 is the model
@@ -786,10 +844,18 @@ function materialFor(archive, i, variant, tint) {
   // it belongs in the multiply path: a white tint then costs nothing, and the
   // 0.8 grey the game uses on these gives the soft darkening it is there for.
   if (i == null && v.includes('2p')) return secondPassPlain(tk, tint);
+  if (i == null && v.includes('dyn')) return dynPlain;
   if (i == null) return tint ? plainTinted(tk, tint) : renderPlain;
   const key = texKey(archive, i) + '|' + v + '|' + tk;
   if (texMats.has(key)) return texMats.get(key);
   const second = v.includes('2p');
+  if (v.includes('dyn')) {
+    const dm = new THREE.MeshStandardMaterial({ map: textureFor(archive, i, false), side: THREE.DoubleSide,
+                                                 transparent: true, alphaTest: 0.35, roughness: 0.85, metalness: 0 });
+    if (tint) dm.color.multiply(new THREE.Color(tint[0], tint[1], tint[2]));
+    texMats.set(key, dm);
+    return dm;
+  }
   const m = new THREE.MeshBasicMaterial({
     map: textureFor(archive, i, second), side: THREE.DoubleSide,
     transparent: true, alphaTest: second ? 0 : 0.35,
@@ -819,6 +885,19 @@ function materialFor(archive, i, variant, tint) {
     if (tint[3] < 1) { m.opacity = tint[3]; m.transparent = true; }
   }
   texMats.set(key, m);
+  return m;
+}
+
+// a see-through black shadow (see setRenderMode's `gel`), one material per opacity
+const gelMats = new Map();
+function gelMaterial(alpha) {
+  const k = Math.round(alpha * 100);
+  if (gelMats.has(k)) return gelMats.get(k);
+  const m = new THREE.MeshBasicMaterial({
+    color: 0x000000, transparent: true, opacity: k / 100, depthWrite: false, side: THREE.DoubleSide,
+    polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+  });
+  gelMats.set(k, m);
   return m;
 }
 
@@ -1019,7 +1098,7 @@ function stepFly() {
   const rawDist = camera.position.distanceTo(controls.target);
   if (navMode !== 'fly') fly.lastDist = rawDist;
   const dist = navMode === 'fly' ? (fly.lastDist || 40) : rawDist;
-  const sp = fly.speed * Math.max(0.35, Math.min(6, dist / 40))
+  const sp = fly.speed * flySpeed() * Math.max(0.35, Math.min(6, dist / 40))
              * (fly.keys.has('ShiftLeft') ? 4 : 1);
   const step = move.normalize().multiplyScalar(sp * dt);
   camera.position.add(step);
@@ -1326,10 +1405,14 @@ function buildLevel(data, keepView, keepCamera) {
     // overlapping itself"). Editing works laid out now, and on any other level the layout moves nothing.
     trackLayout = true;
   }
+  if (key !== builtLevelKey) listAlso = null;
   builtLevelKey = key;
   loadGen += 1;
   applyTileOrigins(data);
   level = data;
+  zmLevelChanged();
+  for (const n of data.nodes) n.pos0 = n.pos ? n.pos.slice() : null;   // its place in the file (followNode)
+  loadObjGroups();
   refreshLevelName();
   chunkUid = uidChunk = null;   // rebuilt lazily for the new level
   for (const g of Object.values(groups)) {
@@ -1393,11 +1476,11 @@ function buildLevel(data, keepView, keepCamera) {
         // meant it drew as nothing at all, so 86 deliberate markers were
         // invisible. Draw it as an arrow that shows its heading.
         if (!pts.length) continue;
+        // (its point in the shape, its place the node's, as a longer line's: a drag wrote the point into the place)
         obj = new THREE.Mesh(
-          new THREE.ConeGeometry(0.3, 1.2, 6),
+          new THREE.ConeGeometry(0.3, 1.2, 6).translate(pts[0].x, pts[0].y + 0.6, pts[0].z),
           new THREE.MeshStandardMaterial({ color: col, roughness: 0.5 }));
-        obj.position.copy(pts[0]).add(
-          new THREE.Vector3(n.pos[0], n.pos[1] + 0.6, n.pos[2]));
+        obj.position.set(n.pos[0], n.pos[1], n.pos[2]);
       } else {
         obj = new THREE.Line(
           new THREE.BufferGeometry().setFromPoints(pts),
@@ -1547,6 +1630,7 @@ async function loadLevelEvents(archive, area) {
     if (!level || level.archive !== archive
         || gen !== loadGen) return;   // level or area changed under us
     buildEventMarkers(levelEvents);
+    loadRealSpawns(archive, gen);
     applyHidden();   // the markers just made obey the layer switches too (Only this sub area's objects: cameras, doors)
     assignFrames();
     applyTrackLayout();
@@ -1570,6 +1654,16 @@ function clearGroup(g) {
     c.traverse?.((o) => { o.geometry?.dispose?.(); });
     c.geometry?.dispose?.();
   }
+}
+
+// the layout frame (a train car, a track tile, a rail vehicle) of a spawn point's owner module: a point the .aisp
+// places relative to a car or a tile moves with it when the level is laid out (2026-12-18, asked: Railroaded's and
+// Hell Pass's spawns "all overlapping the same chunk"). A tile used in several slots: its first.
+function frameOfOwner(owner, okind, frames) {
+  if (!owner || !okind || okind === 'world') return null;
+  const low = String(owner).toLowerCase();
+  const f = (frames || levelEvents?.frames || []).find((x) => String(x.module || '').toLowerCase() === low);
+  return f ? f.id : null;
 }
 
 function addEventNode(kind, name, pos, extra) {
@@ -1738,7 +1832,7 @@ function buildParticles(ev) {
     ptxGroup.add(points);
     const from = new THREE.Vector3(...p.points[0]);
     const to = p.points.length > 1 ? new THREE.Vector3(...p.points[p.points.length - 1]) : from.clone();
-    ptxSystems.push({ points, q, max, from, to, acc: 0, n: 0,
+    ptxSystems.push({ points, q, max, from, to, acc: 0, n: 0, line: p.name,
       age: new Float32Array(max), life: new Float32Array(max), vel: new Float32Array(max * 3),
       birth: v3(q.RadiusBirth, [0.1, 0]), pv: v3(q.PositionVar, [0, 0, 0]), v0: v3(q.Velocity, [0, 0, 0]),
       vv: v3(q.VelocityVar, [0, 0, 0]), damp: v3(q.VelocityDamping, [0, 0, 0]),
@@ -1922,10 +2016,12 @@ function buildEventMarkers(ev) {
       const p = grp.points[i];
       const n = addEventNode('aispt', `${grp.group} #${i + 1}`, p.pos,
         { source: grp.source, kind: 'spawn_point', data: p, group: grp.group });
+      n.frame = frameOfOwner(p.owner, p.kind, ev.frames);
       const m = new THREE.Mesh(
         new THREE.ConeGeometry(0.28, 1.0, 5),
         new THREE.MeshStandardMaterial({ color: KINDS.aispt.color, roughness: 0.6 }));
       m.position.set(p.pos[0], p.pos[1] + 0.5, p.pos[2]);
+      m.userData.yOffset = 0.5;
       if (p.heading != null) m.rotation.y = THREE.MathUtils.degToRad(p.heading);
       tagEvent(m, n, PICK_MARKER);
       groups.aispt.add(m);
@@ -2257,6 +2353,10 @@ function renderEventsPanel() {
 // Layout is VIEW-ONLY. Positions on screen would no longer match the numbers
 // in the files, so the gizmo is detached while it is on.
 let trackLayout = false;
+// which side of a train level is shown and clickable: 'all', 'map' (the track and its scenery, no train) or 'train'
+// (the cars and everything riding them) -- 2026-12-18, the user: "Train edit view" and "Map edit view"
+let trackView = 'all';
+try { trackView = localStorage.getItem('rdr.trackView') || 'all'; } catch {}
 let nudgeBusy = false;      // one arrow-key write in flight at a time
 
 function frameKey(mod) {
@@ -2270,12 +2370,29 @@ function assignFrames() {
   const frames = levelEvents?.frames || [];
   if (!frames.length) return;
   const cars = frames.filter((f) => f.kind === 'train_car');
-  const keyed = frames.map((f) => [frameKey(f.module), f]);
+  // longest name first: `passenger` is also the start of `passengerB`, and the second passenger car's every piece
+  // went on the first one -- both drawn in one place and a car-sized gap in the train (2026-12-18, the user's picture)
+  const keyed = frames.map((f) => [frameKey(f.module), f]).sort((a, b) => b[0].length - a[0].length);
+  const carsLong = cars.slice().sort((a, b) => frameKey(b.module).length - frameKey(a.module).length);
 
   for (const n of level.nodes) {
     const src = (n.source || '').toLowerCase();
     const hit = keyed.find(([k]) => k && src.includes(k));
     n.frame = hit ? hit[1].id : null;
+    // spawn points and real spawns placed relative to a car or a tile: its frame, by their owner (their file is the
+    // level's .aisp, which names no car)
+    const d = (n.event && n.event.data) || {};
+    if (!n.frame && n.kind === 'aispt') n.frame = frameOfOwner(d.owner, d.kind);
+    else if (!n.frame && n.kind === 'realspawn' && d.kind === 'aisp') n.frame = frameOfOwner(d.owner, d.okind);
+  }
+  // a zone that rides a track piece through the piece's own .til (NumAttachedZones -- Railroaded's fence posts, or
+  // one you attached in the Inspector): that piece, whichever file the zone is in (2026-12-18)
+  const riding = new Map();
+  for (const f of frames)
+    if (f.kind === 'tile') for (const z of f.attached || []) if (!riding.has(z.toLowerCase())) riding.set(z.toLowerCase(), f.id);
+  for (const n of level.nodes) {
+    const k = String(n.name || '').toLowerCase();
+    if (n.kind === 'zone' && riding.has(k)) n.frame = riding.get(k);
   }
   // Surfaces join on the MESH name for cars -- see above -- and otherwise through the node that names their chunk
   // (a rail vehicle's pieces: Coach's and Hell Pass's stagecoach, 2026-12-13).
@@ -2284,14 +2401,112 @@ function assignFrames() {
     const ri = n.props && n.props.resourceIndex;
     if (n.frame && ri != null && ri !== '') chunkFrame.set(Math.round(+ri) - 1, n.frame);
   }
-  const vehicleIds = new Set(frames.filter((f) => f.kind === 'vehicle').map((f) => f.id));
+  // a car's cannons, turrets and guns (zone_cannon01dgoX, zone_crack01turretC, zone_gunB) do not say the car's name;
+  // their node comes from the car's own file, so they go with it (2026-12-17, the user: the train's armour pieces and
+  // cannons stood at the world origin)
+  const movingIds = new Set(frames.filter((f) => f.kind === 'vehicle' || f.kind === 'train_car').map((f) => f.id));
   for (const o of renderGroup.children) {
     const nm = (o.userData.render?.name || '').toLowerCase();
-    const hit = cars.find((f) => nm.includes(frameKey(f.module)));
+    const hit = carsLong.find((f) => nm.includes(frameKey(f.module)));
     const byNode = chunkFrame.get(o.userData.render?.chunk);
-    o.userData.frame = hit ? hit.id : (byNode && vehicleIds.has(byNode) ? byNode : null);
+    // the node's own file first (`lvl_traingood_passenger.znes` places zone_WHEELS_passengerB_01, the FIRST
+    // passenger car's wheel B -- by its name it went to passengerB), then the name
+    o.userData.frame = byNode && movingIds.has(byNode) ? byNode : (hit ? hit.id : null);
+  }
+  for (const o of instanceGroup.children) {
+    const n = nodeOf(o.userData.instanceOf);
+    o.userData.frame = n && n.frame && movingIds.has(n.frame) ? n.frame : null;
   }
   assignTileFrames(frames);
+  // a tile's own pieces the rail-strip grouping left out (its breakable fence posts, zone_crack01post10A ...): the tile
+  // of the node that names them (2026-12-18)
+  const tileIds = new Set(frames.filter((f) => f.kind === 'tile').map((f) => f.id));
+  // and a piece whose node names its tile's own file goes on THAT tile: the rail-strip grouping counts strips in chunk
+  // order and was a tile out in places (tgh11's rail on tgh10's slot, Railroaded, 2026-12-18)
+  // (a chunk two tiles share is drawn once per node: the node it was placed for decides)
+  for (const o of [...renderGroup.children, ...instanceGroup.children]) {
+    const own = o.userData.instanceOf != null ? nodeOf(o.userData.instanceOf) : null;
+    const byNode = own && own.frame ? own.frame : chunkFrame.get(o.userData.render?.chunk);
+    if (byNode && tileIds.has(byNode)) o.userData.frame = byNode;
+  }
+  // where each tile was AUTHORED: its pieces' node matrices, lines, boxes and zones sit in one long strip (Railroaded's
+  // tgc11 at 90, 0, -92), while the pieces with no matrix and its spawn points are the tile's own. The layout takes the
+  // strip place off before it adds the slot's (it added both: the track came out twice as long and 92 m aside, 2026-12-18)
+  const votes = new Map();
+  for (const n of level.nodes) {
+    if (!n.frame || !tileIds.has(n.frame) || !n.pos || (n.kind !== 'zone' && n.kind !== 'bound')) continue;
+    const k = n.pos.map((v) => Math.round(v)).join(',');
+    const m = votes.get(n.frame) || new Map();
+    m.set(k, (m.get(k) || 0) + 1);
+    votes.set(n.frame, m);
+  }
+  for (const f of frames) {
+    if (f.kind !== 'tile') continue;
+    const m = votes.get(f.id);
+    const best = m ? [...m.entries()].sort((a, b) => b[1] - a[1])[0][0] : null;
+    f.authored = best ? best.split(',').map(Number) : [0, 0, 0];
+  }
+  clearTrainLane(frames);
+  placeWheels(frames);
+}
+
+// A car's wheels are modelled once, round the car's middle; the game puts wheel A, B, C, D at the points of the car's
+// `line_<car>_wheels` (Railroaded's caboose: -4.4, -2.29, 2.31, 4.41 along it, 0.4 up). Drawn where modelled, all
+// four sat in a heap under the middle of the car (2026-12-18, the user's picture).
+function placeWheels(frames) {
+  for (const f of frames) {
+    if (f.kind !== 'train_car' && f.kind !== 'vehicle') continue;
+    const key = frameKey(f.module);
+    const line = level.nodes.find((n) => n.kind === 'line' && n.frame === f.id
+      && String(n.name || '').toLowerCase() === `line_${key}_wheels`);
+    const pts = line && line.verts;
+    if (!pts || !pts.length) continue;
+    for (const o of renderGroup.children) {
+      if (o.userData.frame !== f.id || o.userData.wheelAt) continue;
+      // (End of the Line's armoured cars: zone_alpha_02_WHEELS_armouryAA_01)
+      const m = /^zone_(?:alpha_\d+_)?wheels_(.+?)([a-z])_\d+$/i.exec(o.userData.render?.name || '');
+      if (!m || m[1].toLowerCase() !== key) continue;
+      const i = m[2].toUpperCase().charCodeAt(0) - 65;
+      const p = pts[i];
+      if (!p) continue;
+      const lp = line.pos || [0, 0, 0];
+      o.userData.wheelAt = [p[0] + lp[0], p[1] + lp[1], p[2] + lp[2]];
+      // before the layout first records where the mesh sits (its base), or on top of it if it already has
+      if (o.userData.base) for (let k = 0; k < 3; k++) o.userData.base[k] += o.userData.wheelAt[k];
+      o.position.set(o.position.x + o.userData.wheelAt[0], o.position.y + o.userData.wheelAt[1],
+                     o.position.z + o.userData.wheelAt[2]);
+    }
+  }
+}
+
+// The train (and a rail vehicle) on its own lane beside the laid-out track, clear of the terrain: the server puts it a
+// fixed 60 m aside, but Railroaded's tiles reach 149 m to that side and the cars ran through them (2026-12-18, the user:
+// "off to the side not clipping anything else"). Measured from the surfaces themselves, once per level.
+function clearTrainLane(frames) {
+  const tiles = new Set(frames.filter((f) => f.kind === 'tile').map((f) => f.id));
+  const riders = frames.filter((f) => f.kind === 'train_car' || f.kind === 'vehicle');
+  if (!tiles.size || !riders.length) return;
+  let tileMin = Infinity, riderMax = -Infinity;
+  const rid = new Set(riders.map((f) => f.id));
+  for (const o of renderGroup.children) {
+    const g = o.geometry;
+    if (!g) continue;
+    if (!g.boundingBox) g.computeBoundingBox();
+    const b = g.boundingBox;
+    if (tiles.has(o.userData.frame)) {
+      const f = frames.find((x) => x.id === o.userData.frame);
+      const at = o.userData.instanceOf != null ? (o.userData.base ? o.userData.base[2] : o.position.z) - ((f.authored || [0, 0, 0])[2]) : 0;
+      tileMin = Math.min(tileMin, b.min.z + at + ((f.offset || [0, 0, 0])[2] || 0));
+    } else if (rid.has(o.userData.frame)) riderMax = Math.max(riderMax, b.max.z);
+  }
+  if (!isFinite(tileMin)) return;
+  if (!isFinite(riderMax)) riderMax = 5;
+  const lane = Math.round(tileMin - 25 - riderMax);
+  for (const f of riders) {
+    if (!f.offset) f.offset = [0, 0, 0];
+    if (f.laneFrom === undefined) f.laneFrom = f.offset[2];
+    f.offset[2] = Math.min(f.laneFrom, lane);
+  }
 }
 
 // Draw the copies you make.
@@ -2363,11 +2578,23 @@ function addInstanceCopies() {
     const ri = node.props && node.props.resourceIndex;
     return ri == null || ri === '' ? null : Math.round(+ri) - 1;
   };
-  const isMoved = (node) => { const p = node.pos || [0, 0, 0]; return Math.hypot(p[0], p[1], p[2]) > 1e-6; };
+  // A cannon's turret (zone_cannon01dgoX_01 attr.turret = zone_crack01turretC_01): its node stays at 0,0,0 and the
+  // game draws it on the cannon (2026-12-17, the trains' turrets stood at the world origin).
+  const isMovedNode = (node) => { const p = node.pos || [0, 0, 0]; return Math.hypot(p[0], p[1], p[2]) > 1e-6; };
+  const turretHost = new Map();
+  for (const node of level.nodes) {
+    const t = node.props && node.props['attr.turret'];
+    if (t && isMovedNode(node)) turretHost.set(String(t).toLowerCase(), node);
+  }
+  const at = (node) => {
+    if (isMovedNode(node)) return node;
+    const host = turretHost.get(String(node.name || '').toLowerCase());
+    return host || null;
+  };
   const authoredUse = new Set();
   for (const node of level.nodes) {
     const c = idOf(node);
-    if (c != null && !isMoved(node)) authoredUse.add(c);
+    if (c != null && !at(node)) authoredUse.add(c);
   }
   const placedOriginal = new Set();
   for (const node of level.nodes) {
@@ -2375,27 +2602,38 @@ function addInstanceCopies() {
     if (ri == null || ri === '') continue;
     const src = byChunk.get(Math.round(+ri) - 1);
     if (!src) continue;
-    const p = node.pos || [0, 0, 0];
-    const moved = Math.hypot(p[0], p[1], p[2]) > 1e-6;
-    if (!moved) continue;           // the authored instance; already drawn
+    const where = at(node);
+    if (!where) continue;           // the authored instance; already drawn
     const ch = src.userData.render.chunk;
     if (!authoredUse.has(ch) && !placedOriginal.has(ch)) {
       placedOriginal.add(ch);
-      applyMatrix(src, node.rot, node.pos);
+      applyMatrix(src, where.rot, where.pos);
       src.userData.instanceOf = node.uid;
       src.userData.base = undefined;      // the track layout takes its place from here
       n++;
       continue;
     }
     const clone = new THREE.Mesh(src.geometry, src.material);
-    applyMatrix(clone, node.rot, node.pos);
+    applyMatrix(clone, where.rot, where.pos);
     clone.userData.render = src.userData.render;
     clone.userData.archive = src.userData.archive;
     clone.userData.instanceOf = node.uid;
     clone.userData.pickRank = PICK_SURFACE;
     clone.renderOrder = src.renderOrder;
+    const nf = node.frame || null;
+    clone.userData.frame = nf && (levelEvents?.frames || []).some((f) => f.id === nf
+      && (f.kind === 'train_car' || f.kind === 'vehicle')) ? nf : null;
     instanceGroup.add(clone);
     n++;
+  }
+  // moved originals and copies on a train car or a rail vehicle take the layout's shift again (this runs again on
+  // every render mode change and light reload, after the layout was applied)
+  if (levelEvents?.frames?.length && !levelEvents.error) applyTrackLayout();
+  autoGroups();
+  // moves not saved yet, drawn again over the places just set
+  if (localEdits.geom.size) {
+    for (const o of renderGroup.children) if (o.userData.instanceOf != null) o.userData.geomBase = undefined;
+    poseGeom();
   }
   return n;
 }
@@ -2452,12 +2690,11 @@ function applyTrackLayout() {
   // Using x alone drew TRAINGOO's whole third tile set 11 m too high and
   // 18.5 m sideways -- while the tool reported the level as unfolded.
   const ZERO = [0, 0, 0];
-  const off = (id) => (trackLayout && id && byId.has(id))
-    ? (byId.get(id).offset || ZERO) : ZERO;
-  const place = (o, id) => {
+  const off = (id, rel, n) => layoutShift(byId.get(id), rel, n);
+  const place = (o, id, rel, n) => {
     if (o.userData.base === undefined)
       o.userData.base = [o.position.x, o.position.y, o.position.z];
-    const d = off(id);
+    const d = off(id, rel, n);
     o.position.set(o.userData.base[0] + (d[0] || 0),
                    o.userData.base[1] + (d[1] || 0),
                    o.userData.base[2] + (d[2] || 0));
@@ -2466,15 +2703,24 @@ function applyTrackLayout() {
   for (const [uid, obj] of meshes) {
     const n = nodeOf(uid);
     if (!n) continue;
-    place(obj, n.frame);
+    place(obj, n.frame, isTileRelative(n), n);
   }
-  for (const o of renderGroup.children) place(o, o.userData.frame);
+  for (const o of renderGroup.children) place(o, o.userData.frame, o.userData.instanceOf == null);
   for (const o of standInGroup.children) place(o, o.userData.frame);
   for (const o of vehiclePartGroup.children) place(o, o.userData.frame);
+  for (const o of instanceGroup.children) place(o, o.userData.frame);
+  // the characters stand on their markers (moved with their car or tile); a real spawn's line back to where the .enm
+  // creates the enemy is hidden while laid out (that end does not move)
+  for (const c of castGroup.children) {
+    const mk = c.userData.castFor != null ? meshes.get(c.userData.castFor) : null;
+    if (mk) c.position.set(mk.position.x, mk.position.y - (mk.userData.yOffset || 0), mk.position.z);
+  }
+  for (const o of groups.realspawn.children) if (o.isLine) o.visible = !trackLayout;
+  applyTrackView();   // characters drawn since (real spawns' models) follow the Map/Train view too
   // Re-attaching by hand here would put the handle back on the node proxy at
   // the origin for a world surface. syncSelectionUI knows which of the two
   // anchors this selection wants; it is also the only place that knows.
-  if (trackLayout) worldSel = null;
+  if (layoutOn()) worldSel = null;
   if (selected != null) syncSelectionUI(false);
   updateHud();
 }
@@ -2486,11 +2732,47 @@ function frameOffsetOf(uid) {
   if (!trackLayout) return [0, 0, 0];
   const n = nodeOf(uid);
   const f = n && n.frame ? (levelEvents?.frames || []).find((x) => x.id === n.frame) : null;
-  const o = f && f.offset ? f.offset : [0, 0, 0];
-  return [o[0] || 0, o[1] || 0, o[2] || 0];
+  return layoutShift(f, n && isTileRelative(n), n);
+}
+
+// a frame's shift in the layout: its slot, less where it was authored (a tile's strip place) unless the thing is placed
+// relative to the tile itself (its spawn points) or drawn round the tile's own origin
+function layoutShift(f, rel, n) {
+  if (!trackLayout || !f) return [0, 0, 0];
+  const o = f.offset || [0, 0, 0], a = (!rel && f.authored) || [0, 0, 0];
+  // a tile's line (AI path, rail, seam) keeps its POINTS at the tile's strip place too, and the line is drawn at
+  // points + node position: the strip place counted twice. Railroaded's nav paths, rails and seams stood a whole
+  // tile-strip further on, off the map (2026-12-18, the user's video: 542 of its 1,132 lines). Taken off once more
+  // -- a fixed amount, so a line you drag still moves by what you drag it.
+  const k = n && n.kind === 'line' && f.kind === 'tile' && lineAtStrip(n, a) ? 2 : 1;
+  return [(o[0] || 0) - k * a[0], (o[1] || 0) - k * a[1], (o[2] || 0) - k * a[2]];
+}
+// are this line's points at the tile's strip place (not round the tile's own origin)? Asked of the points alone,
+// which a drag does not change.
+function lineAtStrip(n, a) {
+  if (n._atStrip === undefined) {
+    const v = n.verts || [];
+    if (!v.length) n._atStrip = false;
+    else {
+      const m = [0, 1, 2].map((i) => v.reduce((t, p) => t + p[i], 0) / v.length);
+      n._atStrip = Math.hypot(m[0] - a[0], m[2] - a[2]) < Math.hypot(m[0], m[2]);
+    }
+  }
+  return n._atStrip;
+}
+function isTileRelative(n) {
+  return !!n && (n.kind === 'aispt' || n.kind === 'realspawn');
+}
+
+// the layout in force: on, and the level has something laid out (tiles, train cars). Every level opens with it on
+// (2026-12-13) -- the world surfaces' own handle (worldTargetFor) was off on every level since: the move / scale /
+// rotate handle sat at 0,0,0 on a map of your own, and moves made there did not stay (2026-12-22, the user)
+function layoutOn() {
+  return trackLayout && (levelEvents?.frames || []).some((f) => f.kind === 'tile' || f.kind === 'train_car');
 }
 
 function setTrackLayout(on) {
+  if (localEdits.geom.size) { savePending('before the layout changed').then((ok) => { if (ok) setTrackLayout(on); }); return; }
   trackLayout = on;
   remember('trackLayout', trackLayout);
   applyTrackLayout();
@@ -2644,6 +2926,9 @@ async function loadGeometry(archive) {
       ccOutline(mesh);
     }
     worldGroup.visible = worldMode !== 'off';
+    if (localEdits.geom.size) poseGeom();
+    // (a machine's collision made again where the last Build put it: carried to its spot with its model, 2026-12-25)
+    if (typeof zmData !== 'undefined' && zmData && (zmPerks || []).length) zmDraw();
     worldInfo = g;
     updateHud();
     if (selected != null) syncSelectionUI(false);
@@ -2736,6 +3021,9 @@ async function loadCast(archive) {
         `/api/character.png?archive=${encodeURIComponent(archive)}&name=${encodeURIComponent(c.file)}&i=${i}`) });
     }
 
+    castByType = byType;
+    castPlayerType = r.player;
+    castRealSpawns();
     let placed = 0, spawns = 0;
     for (const n of level.nodes) {
       // Enemies name their actor; spawns are the player, whom levelflow.csv
@@ -2769,6 +3057,17 @@ async function loadCast(archive) {
   }
 }
 
+// Models whose object was taken out of a level of the user's own: the shape stays in the file, the game does not draw it.
+// Drawn here they looked real and could be dragged, but no save could write the move (2026-12-30: one crate stopped Save
+// Level, Play and Build). A level whose models mostly have no object (one just imported) and skies are left as they are.
+function withoutLeftovers(meshes) {
+  if (!level?.own) return meshes;
+  const over = meshes.filter((m) => uidForChunk(m.chunk) === undefined && !/sky/i.test(`${m.name || ''} ${m.texture_name || ''}`));
+  if (!over.length || over.length * 5 > meshes.length) return meshes;
+  const drop = new Set(over);
+  return meshes.filter((m) => !drop.has(m));
+}
+
 async function loadRenderGeometry(archive, attempt = 0) {
   clearRender();
   renderInfo = null;
@@ -2788,6 +3087,7 @@ async function loadRenderGeometry(archive, attempt = 0) {
       retry = true;
       return;
     }
+    g.meshes = withoutLeftovers(g.meshes);
     for (const m of g.meshes) {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(m.positions, 3));
@@ -2819,6 +3119,18 @@ async function loadRenderGeometry(archive, attempt = 0) {
     // renderGroup was still empty, so the chunk-to-car join and the outliner's
     // "unassigned surfaces" group had nothing to work with.
     if (levelEvents && !levelEvents.error) { assignFrames(); applyTrackLayout(); }
+    // the Zombies pieces' built models carried to their spots again (2026-12-25, the user: perk machines moved "all
+    // teleported back to where they were and are now not selectable" -- the models are made again here, where the last
+    // Build put them, and nothing moved them back to the machines' spots; the selection held the old ones)
+    if (typeof zmData !== 'undefined' && zmData) {
+      const key = zmSel ? zmKey(zmSel.userData.zm) : null;
+      zmDraw();
+      if (key) {
+        const g = zmGroup.children.find((c) => c.userData.zm && zmKey(c.userData.zm) === key);
+        if (g) { zmSel = g; zmBaked = zmBakedMeshes(zmBakedFor(g.userData.zm)); gizmo.attach(g); }
+        else { zmSel = null; zmBaked = []; gizmo.detach(); }
+      }
+    }
     renderObjectList();
     reframeFromGeometry();
     updateHud();
@@ -2858,8 +3170,22 @@ function setRenderMode(mode) {
     // Which variant this surface needs. `d.lit` is false when the mesh's
     // vertex colours are all zero, which is the game's way of saying "this
     // pass is not vertex lit" -- multiplying them in would render it black.
-    const variant = (d.second_pass ? '2p' : '')
-      + (hasVC && d.lit && bakedLight ? 'lit' : '');
+    // a dynamically lit model (zone_..._dynalite: the stagecoach, a cannon, a breakable) has no light in its vertices --
+    // they are all white -- the game lights it with the level's lights: drawn lit by the scene's here. With the baked
+    // light's colours and the ambient doubled on top it came out a strong yellow (2026-12-18, asked)
+    const dyn = !d.second_pass && /dynalite/i.test(d.name || '');
+    const variant = (d.second_pass ? '2p' : '') + (dyn ? 'dyn'
+      : (hasVC && d.lit && bakedLight ? 'lit' : ''));
+    // a shadow "gel" (the Mansion's zone_alpha_01_shadowGelFence, fenceGel, fountainGels): no texture, black
+    // vertices, see-through by its vertex alpha -- a shadow laid on the ground. It drew as a solid tan floor
+    // (2026-12-18, the user's gazebo picture)
+    const gel = !d.lit && !d.second_pass && d.alphas && d.alphas.length
+      && (d.groups || []).every((g) => g.texture == null) && d.texture == null;
+    if (gel && mode !== 'vertexcolor') {
+      m.material = gelMaterial(d.alphas.reduce((a, b) => a + b, 0) / d.alphas.length);
+      m.renderOrder = 1;
+      continue;
+    }
     if (mode === 'textured' && hasUV && multi) {
       // One material per group, in group order. A group with texture null is
       // genuinely untextured in the game data (resource 0) and draws plain.
@@ -2989,6 +3315,55 @@ function rankOf(rank) {
 // collision. Deliberately NOT persisted -- a session that boots with clicks
 // limited to collision reads as "selection is broken".
 let pickFilter = 'all';
+// which kinds a click may select (the Click selects box; kept between sessions)
+// (2026-12-26, the user: "Make sure click picks has all types of clickable objects available": every kind of its own,
+// in three groups, each with All / None -- it was six lumps)
+const SEL_KINDS = [
+  ['Level', [['models', 'Buildings & props (drawn)'], ['copies', 'Copies you placed'], ['cast', 'Characters (drawn)'], ['collision', 'Collision (drawn)']]],
+  ['Markers', [...Object.keys(KINDS).map((k) => ['m_' + k, KINDS[k].label + (k === 'zone' ? ' (markers)' : k === 'enemy' ? ' (markers)' : '')])]],
+  ['Zombies', [['z_window', 'Windows & barricades'], ['z_door', 'Doors & debris'], ['z_wall', 'Wall buys'], ['z_box', 'Mystery boxes'],
+               ['z_shieldtable', 'Shield build tables'], ['z_shieldpart', 'Shield parts'], ['z_trap', 'Gatling traps'], ['z_ending', 'Buyable ending'],
+               ['z_perk', 'Perk & Pack-a-Punch machines'], ['z_open', 'Zombie spawns'], ['z_spawn', 'Out-of-bounds spawns'],
+               ['z_climb', 'Climbs'], ['z_vault', 'Vaults'], ['z_ladder', 'Ladders'], ['z_amb', 'Ambience zones']]],
+];
+const selOn = (() => {
+  const on = Object.fromEntries(SEL_KINDS.flatMap(([, ks]) => ks.map(([k]) => [k, true])));
+  let was = {};
+  try { was = JSON.parse(localStorage.selFilter || '{}') || {}; } catch { was = {}; }
+  // the six lumps of before, unticked: every kind each one stood for
+  const lump = { markers: (k) => k.startsWith('m_'), zombies: (k) => k.startsWith('z_') && k !== 'z_open' && k !== 'z_spawn', zspawns: (k) => k === 'z_open' || k === 'z_spawn' };
+  for (const [l, f] of Object.entries(lump)) if (was[l] === false) for (const k of Object.keys(on)) if (f(k)) on[k] = false;
+  for (const k of Object.keys(on)) if (typeof was[k] === 'boolean') on[k] = was[k];
+  return on;
+})();
+const selKeep = () => { try { localStorage.selFilter = JSON.stringify(selOn); } catch { /* not kept */ } };
+function drawSelFilter() {
+  const box = document.getElementById('selFilter');
+  if (!box) return;
+  box.innerHTML = '';
+  for (const [title, kinds] of SEL_KINDS) {
+    const head = document.createElement('div');
+    head.style.cssText = 'flex:1 1 100%;display:flex;gap:6px;align-items:center;margin-top:3px';
+    const b = document.createElement('b'); b.textContent = title; head.append(b);
+    for (const [t, v] of [['All', true], ['None', false]]) {
+      const bt = document.createElement('button');
+      bt.textContent = t; bt.style.cssText = 'font-size:10px;padding:0 6px'; bt.title = `${v ? 'Tick' : 'Untick'} every kind here`;
+      bt.onclick = () => { for (const [k] of kinds) selOn[k] = v; selKeep(); drawSelFilter(); };
+      head.append(bt);
+    }
+    box.append(head);
+    for (const [k, label] of kinds) {
+      const l = document.createElement('label');
+      l.style.cssText = 'display:inline-flex;gap:4px;align-items:center;cursor:pointer';
+      const c = document.createElement('input');
+      c.type = 'checkbox'; c.checked = selOn[k] !== false; c.dataset.sel = k;
+      c.onchange = () => { selOn[k] = c.checked; selKeep(); };
+      l.append(c, document.createTextNode(label));
+      box.append(l);
+    }
+  }
+}
+setTimeout(drawSelFilter, 0);
 
 function setPickFilter(which) {
   pickFilter = which;
@@ -3044,29 +3419,32 @@ watchButtons(renderer.domElement, (kind, btn, e) => {
   // not honour it on its own, so a hidden AI room would still swallow clicks.
   if (pickFilter !== 'art')
     for (const [k, g] of Object.entries(groups))
-      if (g.visible) targets.push(...g.children.filter((o) => o.visible !== false));
+      if (g.visible && selOn['m_' + k] !== false) targets.push(...g.children.filter((o) => o.visible !== false));
   // The decoded collision itself is a click target. It never was: only its
   // node marker could be picked, the marker is an octahedron at the world
   // origin for every baked shell, and the layer holding it defaults off --
   // which is why moving collision felt impossible.
-  if (pickFilter !== 'art' && worldGroup.visible)
+  if (pickFilter !== 'art' && worldGroup.visible && selOn.collision !== false)
     targets.push(...worldGroup.children.filter((o) => o.visible !== false));
   // The drawn characters are click targets too. Without this you have to aim
   // at the marker cone hidden inside the actor, which is exactly backwards --
   // the thing you can see should be the thing you can select.
-  if (pickFilter !== 'collision' && castGroup.visible)
-    targets.push(...castGroup.children);
+  if (pickFilter !== 'collision' && castGroup.visible && selOn.cast !== false)
+    targets.push(...castGroup.children.filter((o) => o.visible !== false));
   // THE WORLD ITSELF is a click target. It was not, which made the whole
   // Shape feature unreachable: the Home card says "click a building, then use
   // Shape", and clicking a building hit nothing and deselected instead. The
   // only selectable things were marker cones, so the honest reading of the
   // old behaviour is that you could not select the level at all.
-  if (pickFilter !== 'collision' && renderGroup.visible)
-    targets.push(...renderGroup.children);
+  if (pickFilter !== 'collision' && renderGroup.visible && selOn.models !== false)
+    targets.push(...renderGroup.children.filter((o) => o.visible !== false));
   // Copies are clickable too. `instanceOf` carries the node that placed one,
   // so clicking a copy selects the copy rather than the original.
-  if (pickFilter !== 'collision' && renderGroup.visible)
-    targets.push(...instanceGroup.children);
+  if (pickFilter !== 'collision' && renderGroup.visible && selOn.copies !== false)
+    targets.push(...instanceGroup.children.filter((o) => o.visible !== false));
+  // the Zombies pieces (windows, doors, wall buys, boxes, perk machines) are click targets too (2026-12-23, the user:
+  // "placeholder models can't be moved or deleted")
+  if (zmGroup.visible) targets.push(...zmGroup.children.filter((o) => o.visible !== false && o.userData.zm && zmSelOn(o.userData.zm)));
   const hits = ray.intersectObjects(targets, true);
   const add = e.shiftKey || e.ctrlKey;
   if (!hits.length) return add ? null : select(null);
@@ -3083,17 +3461,33 @@ watchButtons(renderer.domElement, (kind, btn, e) => {
   // Ranking says: a cone or spline node you had to aim at beats a solid
   // surface, and a solid surface beats a see-through shell. Within a rank the
   // nearest still wins, so two overlapping boxes behave as you'd expect.
-  let pick = null, pickRank = 99, pickDist = Infinity;
+  let pick = null, pickRank = 99, pickDist = Infinity, solidAt = Infinity;
   for (const h of hits) {
     let o = h.object;
     while (o && o.userData.uid === undefined && o.userData.castFor === undefined
-           && o.userData.render === undefined
+           && o.userData.render === undefined && o.userData.zm === undefined
            && o.userData.world === undefined) o = o.parent;
     if (!o) continue;
+    if (o.userData.zm !== undefined && o.userData.zm.kind !== 'amb') {
+      // (behind the wall or the train that was clicked: not what was meant, 2026-12-27)
+      if (h.distance > solidAt + 1) continue;
+      pick = o; pickRank = rankOf(PICK_MARKER); break;
+    }
+    if (o.userData.render !== undefined) solidAt = Math.min(solidAt, h.distance);
+    // a machine / board built into the level, its kind unticked in Click selects: the click goes through it
+    const bakedUid = o.userData.uid !== undefined ? o.userData.uid : o.userData.render !== undefined ? uidForChunk(o.userData.render.chunk)
+                   : o.userData.world !== undefined ? o.userData.world?.uid : undefined;
+    if (bakedUid !== undefined && zmBakedOff(bakedUid)) continue;
     // Collision ranks with volumes: in the default view the drawn wall wins,
     // and the Collision pick filter (or hiding Art) reaches the shell.
-    const rank = rankOf(o.userData.pickRank
-              ?? (o.userData.world !== undefined ? PICK_VOLUME
+    // (the AI's nav paths rank with volumes: a generated network lies over the whole floor, and a click on a machine
+    // took the path line in front of it -- 2026-12-22, the user's video: the handle on line_navPath_auto_213, the
+    // machine never moved)
+    const navLine = o.userData.uid !== undefined && /^line_navpath/i.test(nodeOf(o.userData.uid)?.name || '');
+    const rank = navLine ? rankOf(PICK_VOLUME) : rankOf(o.userData.pickRank
+              ?? (o.userData.zm !== undefined ? PICK_VOLUME      // (an ambience zone: a see-through ball round half the map took
+                                                                 // every click inside it, 2026-12-27)
+                : o.userData.world !== undefined ? PICK_VOLUME
                 : o.userData.castFor !== undefined ? PICK_MARKER : PICK_SURFACE));
     if (rank < pickRank || (rank === pickRank && h.distance < pickDist)) {
       pick = o; pickRank = rank; pickDist = h.distance;
@@ -3101,6 +3495,10 @@ watchButtons(renderer.domElement, (kind, btn, e) => {
     if (pickRank === PICK_MARKER) break;   // nothing can beat this; stop early
   }
   if (!pick) return add ? null : select(null);
+  if (pick.userData.zm !== undefined) return zmSelect(pick);
+  // a machine / board the build baked into the level: the piece it was made from
+  if (pick.userData.uid !== undefined && zmBakedPick(pick.userData.uid)) return;
+  if (pick.userData.render !== undefined) { const bu = uidForChunk(pick.userData.render.chunk); if (bu !== undefined && zmBakedPick(bu)) return; }
 
   if (pick.userData.uid !== undefined || pick.userData.castFor !== undefined) {
     select(pick.userData.uid !== undefined ? pick.userData.uid
@@ -3165,29 +3563,11 @@ function meshForNode(uid) {
   return null;
 }
 
-// Should the gizmo drag the world instead of the node?
-//
-// Only when moving the node would visibly do nothing: it instances a drawn
-// surface, and its own transform is identity so there is no per-instance
-// placement to edit. Nodes that DO carry a real position keep the ordinary
-// behaviour -- this deliberately does not take over the whole gizmo.
-function worldTargetFor(uid) {
-  if (uid == null || !level || trackLayout) return null;
-  const n = nodeOf(uid);
-  if (!n) return null;
-  const p = n.pos || [0, 0, 0];
-  if (Math.hypot(p[0], p[1], p[2]) > 1e-6) return null;   // it has a real place
-  if (uidChunk === null) buildChunkJoin();
-  const chunk = uidChunk.get(uid);
-  if (chunk === undefined) return null;
-  return worldTargetForChunk(chunk, n.name);
-}
-
-// The same anchor, found by chunk rather than by node. Surfaces that NO node
+// The gizmo's anchor for a surface, by its number. Surfaces that NO node
 // references -- 49% of the triangles on TRAIN -- are reshapeable too, since
 // the edit patches the surface itself and never needed an instance.
 function worldTargetForChunk(chunk, fallbackName) {
-  if (chunk == null || !level || trackLayout) return null;
+  if (chunk == null || !level || layoutOn()) return null;
   // Drawn surface first, then collision. A `bound_` node has exactly the same
   // problem -- it sits at the origin too -- and collision is what you bump
   // into, so a building moved without it leaves an invisible wall behind.
@@ -3212,6 +3592,525 @@ function worldTargetForChunk(chunk, fallbackName) {
   };
 }
 
+// ------------------------------------------------------- moving models: sets, groups, all local until Save Level
+//
+// 2026-12-27, the user: "Moving objects is glitchy in the editor", "I need the option to group objects so when I move
+// them in the editor they all move together. The train carts should have their wheels attached". A model whose shape is
+// baked into the level used to be written (and the whole level read again) at the end of every drag, one piece at a time.
+// Now a drag of such models -- one, several, or a group with other objects in it -- turns them all about one middle,
+// stays here (localEdits.geom, by surface number) and is written by Save Level (route geom_moves).
+//
+// A change is p -> s R p + t in the world from how the surface stands in the file. R, any turn there is (2026-12-27, the
+// user: "I can't rotate the train in all directions"): a lean first -- tilt [x, z] degrees, about the level axis
+// (x, 0, z) by its length -- then rot degrees about Y (turn3.py on the server).
+const GEOM_ID = { s: 1, rot: 0, tilt: [0, 0], t: [0, 0, 0] };
+const leans = (P) => !!P.tilt && Math.hypot(...P.tilt) > 1e-6;
+function geomQuat(P) {
+  const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(P.rot));
+  if (!leans(P)) return q;
+  const a = Math.hypot(...P.tilt);
+  return q.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(P.tilt[0] / a, 0, P.tilt[1] / a), THREE.MathUtils.degToRad(a)));
+}
+function quatParts(q) {         // -> { rot, tilt } of any turn
+  const n = Math.hypot(q.y, q.w), c = n > 1e-9 ? q.w / n : 1, s = n > 1e-9 ? q.y / n : 0;
+  let w = c * q.w + s * q.y, x = c * q.x - s * q.z, z = c * q.z + s * q.x;
+  if (w < 0) { w = -w; x = -x; z = -z; }
+  const h = Math.hypot(x, z), k = h > 1e-9 ? THREE.MathUtils.radToDeg(2 * Math.atan2(h, w)) / h : 0;
+  return { rot: wrapDeg(THREE.MathUtils.radToDeg(2 * Math.atan2(s, c))), tilt: [x * k, z * k] };
+}
+function geomApply(P, p) {
+  if (leans(P)) {
+    const v = new THREE.Vector3(...p).applyQuaternion(geomQuat(P));
+    return [P.s * v.x + P.t[0], P.s * v.y + P.t[1], P.s * v.z + P.t[2]];
+  }
+  const a = THREE.MathUtils.degToRad(P.rot), c = Math.cos(a), s = Math.sin(a);
+  return [P.s * (p[0] * c + p[2] * s) + P.t[0], P.s * p[1] + P.t[1], P.s * (-p[0] * s + p[2] * c) + P.t[2]];
+}
+function geomThen(P, D) {       // P first, then D
+  const r = leans(P) || leans(D) ? quatParts(geomQuat(D).multiply(geomQuat(P))) : { rot: wrapDeg(P.rot + D.rot), tilt: [0, 0] };
+  return { s: P.s * D.s, ...r, t: geomApply(D, P.t) };
+}
+function geomIdent(P) {
+  return Math.abs(P.s - 1) < 1e-6 && Math.abs(P.rot) < 1e-5 && !(P.tilt && Math.hypot(...P.tilt) > 1e-5)
+    && P.t.every((v) => Math.abs(v) < 1e-5);
+}
+function geomMatrix(P) {
+  return new THREE.Matrix4().compose(new THREE.Vector3(...P.t), geomQuat(P), new THREE.Vector3(P.s, P.s, P.s));
+}
+function wrapDeg(d) { return ((d % 360) + 540) % 360 - 180; }
+// the turn about Y of something turned only about Y. (rotation.y is one of three angles and never leaves -90..90: a
+// drag past a quarter turn came back the other way)
+function yawOf(o) { return 2 * Math.atan2(o.quaternion.y, o.quaternion.w); }
+
+function chunkOfUid(uid) {
+  if (uidChunk === null) buildChunkJoin();
+  return uidChunk.get(uid);
+}
+
+// a model's own collision pieces, as the server knows them: bound_<name>, bound_<name>p1 ..., and its linked shell
+let shellJoin = null;      // { of: Map zone chunk -> [shell chunk], zone: Map shell chunk -> zone chunk, level }
+function shells() {
+  if (shellJoin && shellJoin.level === level) return shellJoin;
+  const of = new Map(), zone = new Map(), byStem = new Map();
+  for (const n of level.nodes) {
+    if (n.kind !== 'bound') continue;
+    const c = chunkOfUid(n.uid);
+    if (c === undefined) continue;
+    const stem = String(n.name).replace(/^bound_/, '');
+    for (const k of new Set([stem, stem.replace(/p\d+$/, '')])) {
+      if (!byStem.has(k)) byStem.set(k, []);
+      byStem.get(k).push(c);
+    }
+  }
+  for (const n of level.nodes) {
+    if (n.kind !== 'zone') continue;
+    const c = chunkOfUid(n.uid);
+    if (c === undefined || of.has(c)) continue;
+    const got = new Set(byStem.get(String(n.name).replace(/^zone_/, '')) || []);
+    if (n.linked != null) { const l = chunkOfUid(n.linked); if (l !== undefined) got.add(l); }
+    const free = [...got].filter((x) => !zone.has(x));
+    if (free.length) { of.set(c, free); for (const x of free) zone.set(x, c); }
+  }
+  shellJoin = { of, zone, level };
+  return shellJoin;
+}
+
+// `edits` with D done to the surfaces `chunks` (their collision goes along, unless it is edited on its own)
+function geomWith(edits, chunks, D) {
+  const out = new Map(edits);
+  const J = shells();
+  const split = (z) => {        // a model and its shells each with a change of their own from here on
+    const e = out.get(z);
+    if (e && e.alone) return;
+    for (const c of J.of.get(z) || []) if (e && !out.has(c)) out.set(c, { ...e, t: e.t.slice(), alone: true });
+    out.set(z, { ...(e || GEOM_ID), alone: true });
+  };
+  const put = (c, alone) => {
+    const e = out.get(c);
+    out.set(c, { ...geomThen(e || GEOM_ID, D), alone: !!(alone || (e && e.alone)) });
+  };
+  const set = new Set(chunks);
+  for (const c of set) {
+    const z = J.zone.get(c);
+    if (z !== undefined) {                                   // a shell
+      if (set.has(z) && !collisionAlone) continue;           // goes with its model
+      split(z);
+      put(c, true);
+      continue;
+    }
+    const mine = J.of.get(c) || [];
+    if (mine.length && (collisionAlone || mine.some((x) => out.has(x)) || out.get(c)?.alone)) {
+      split(c);
+      put(c, true);
+      if (!collisionAlone) for (const x of mine) put(x, true);
+    } else put(c, false);
+  }
+  for (const [c, e] of [...out]) if (geomIdent(e) && !e.alone) out.delete(c);
+  // (a model split from its shells, and everything back where it was: nothing left to write)
+  if ([...out.values()].every(geomIdent)) out.clear();
+  return out;
+}
+
+// what each surface's drawing is changed by: its own change, or its model's
+function geomShown(edits) {
+  const J = shells(), out = new Map();
+  for (const [c, e] of edits) {
+    out.set(c, e);
+    if (!e.alone) for (const x of J.of.get(c) || []) if (!edits.has(x)) out.set(x, e);
+  }
+  return out;
+}
+
+// the drawn surfaces put where `edits` has them (their place in the file kept on each, for taking it back)
+function poseGeom(edits) {
+  if (!level) return;
+  edits = edits || localEdits.geom;
+  const shown = edits.size ? geomShown(edits) : edits;
+  for (const g of [renderGroup, worldGroup])
+    for (const o of g.children) {
+      const c = o.userData.render ? o.userData.render.chunk : o.userData.world ? o.userData.world.resourceIndex : undefined;
+      if (c === undefined) continue;
+      const P = shown.get(c);
+      if (!P && !o.userData.geomBase) continue;
+      if (!o.userData.geomBase) { o.updateMatrix(); o.userData.geomBase = o.matrix.clone(); }
+      const m = P ? geomMatrix(P).multiply(o.userData.geomBase) : o.userData.geomBase;
+      m.decompose(o.position, o.quaternion, o.scale);
+      if (!P) o.userData.geomBase = undefined;
+      o.updateMatrixWorld(true);
+    }
+}
+
+// a placed model (a copy with a place of its own) and its collision drawn along with its marker: they stayed behind
+// until the level was read again
+function followNode(uid) {
+  const n = nodeOf(uid), o = meshes.get(uid);
+  if (n && o && n.kind === 'line') {        // the fire or smoke it gives off
+    for (const x of ptxSystems)
+      if (x.line === n.name && (n.verts || []).length) {
+        x.from.set(...n.verts[0]).add(o.position);
+        x.to.set(...n.verts[n.verts.length - 1]).add(o.position);
+      }
+    return;
+  }
+  if (!n || !o || (n.kind !== 'zone' && n.kind !== 'bound')) return;
+  const y = o.userData.yOffset || 0;
+  if (n.kind === 'zone') {
+    for (const g of [renderGroup, instanceGroup])
+      for (const m of g.children)
+        if (m.userData.instanceOf === uid && !m.userData.geomBase) m.position.set(o.position.x, o.position.y - y, o.position.z);
+  } else if (!trackLayout && n.pos0) {
+    for (const m of worldGroup.children)
+      if (m.userData.uid === uid && !m.userData.geomBase)
+        m.position.set(o.position.x - n.pos0[0], o.position.y - y - n.pos0[1], o.position.z - n.pos0[2]);
+  }
+}
+
+// What a drag of the selection moves as one: { chunks, nodes, box, name }, or null when the plain marker drag does it.
+// nodes: [{ uid, at: [its middle], can }] -- can: its model can be turned / scaled too (a copy no one else draws).
+function setOfSelection() {
+  if (!level || layoutOn() || !selection.size) return null;
+  const chunks = new Set(), nodes = [];
+  let left = 0;
+  for (const u of selection) {
+    const n = nodeOf(u);
+    if (!n) continue;
+    if (n.event) { if (spawnKeyOf(n)) nodes.push({ uid: u, event: true }); else left++; continue; }
+    const c = n.kind === 'zone' || n.kind === 'bound' ? chunkOfUid(u) : undefined;
+    const p = n.pos || [0, 0, 0];
+    const own = Math.hypot(p[0], p[1], p[2]) > 1e-6;
+    if (c !== undefined && (!own || localEdits.geom.has(c))) { chunks.add(c); continue; }
+    const rot = n.rot || [];
+    const plain = rot.length !== 9 || [0, 4, 8].every((k) => Math.abs(rot[k] - 1) < 1e-5);
+    const can = c !== undefined && plain && !localEdits.pending.has(u)
+      && level.nodes.filter((x) => (x.kind === 'zone' || x.kind === 'bound') && chunkOfUid(x.uid) === c).length === 1;
+    nodes.push({ uid: u, can, chunk: can ? c : undefined });
+  }
+  if (selection.size === 1 && !chunks.size) {
+    // a spline (a particle line: the wreck's fires) is taken by its own middle -- its place in the file is the level's
+    // middle, where its handle stood, far away from it; a placed model to turn or scale it
+    const n = nodeOf(selected);
+    if (!nodes.length || !n || n.readonly || !(n.kind === 'line' ? (n.verts || []).length : nodes[0].can && gizmo.mode !== 'translate')) return null;
+  } else if (!chunks.size && !groupSelected()) return null;
+  // the attached pieces of a shipped level's many-piece model (asked for when it was selected)
+  if (moveAsSet && !collisionAlone && setPieces.level === level)
+    for (const u of selection) for (const v of setPieces.of.get(u) || []) {
+      const c = chunkOfUid(v);
+      if (c !== undefined && !selection.has(v)) chunks.add(c);
+    }
+  const box = new THREE.Box3(), J = shells();
+  const drawn = [];
+  for (const o of [...renderGroup.children, ...worldGroup.children]) {
+    const c = o.userData.render ? o.userData.render.chunk : o.userData.world?.resourceIndex;
+    if (c === undefined || !chunks.has(c)) continue;
+    if (o.userData.world && chunks.has(J.zone.get(c))) continue;
+    drawn.push(o);
+    box.union(geomBoxOf(o));
+  }
+  if (!drawn.length && chunks.size) return null;
+  // the light glows inside a model are its lamps: they go with it (hidden or not)
+  if (drawn.length && !collisionAlone) {
+    const have = new Set(nodes.map((x) => x.uid));
+    const boxes = drawn.filter((o) => o.userData.render).map((o) => geomBoxOf(o).expandByScalar(0.3))
+      .filter((b) => { const v = b.getSize(new THREE.Vector3()); return v.x * v.y * v.z < 50000; });
+    for (const n of level.nodes)
+      if (n.kind === 'glow' && !have.has(n.uid) && spawnKeyOf(n) && boxes.some((b) => b.containsPoint(new THREE.Vector3(...n.pos))))
+        nodes.push({ uid: n.uid, event: true });
+  }
+  for (const x of nodes) {
+    x.at = middleOfNode(x.uid);
+    if (selection.has(x.uid)) box.expandByPoint(new THREE.Vector3(...x.at));
+  }
+  if (box.isEmpty()) return null;
+  const first = drawn[0];
+  const one = nodeOf(selected);
+  return { chunks: [...chunks], nodes, left, centre: box.getCenter(new THREE.Vector3()), drawn,
+           mesh: first || null, chunk: first ? (first.userData.render ? first.userData.render.chunk : first.userData.world.resourceIndex) : null,
+           name: selection.size > 1 ? (groupSelected()?.name || `${selection.size} objects`) : (one ? one.name : 'surface') };
+}
+function geomBoxOf(o) {
+  if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+  o.updateMatrixWorld(true);
+  return o.geometry.boundingBox.clone().applyMatrix4(o.matrixWorld);
+}
+// the middle a marker is turned about: a spline's own points (its place says nothing), else where it stands
+function middleOfNode(uid) {
+  const n = nodeOf(uid), p = (n && n.pos) || [0, 0, 0];
+  if (!n || n.kind !== 'line' || !(n.verts || []).length) return p.slice();
+  const m = [0, 0, 0];
+  for (const v of n.verts) for (let k = 0; k < 3; k++) m[k] += v[k] / n.verts.length;
+  return m.map((v, k) => v + p[k]);
+}
+
+const setPieces = { level: null, of: new Map() };   // a selected model's attached pieces (geom_set_query)
+function askSetPieces(uid) {
+  if (setPieces.level !== level) { setPieces.level = level; setPieces.of = new Map(); }
+  if (uid == null || !moveAsSet || setPieces.of.has(uid) || nodeOf(uid)?.kind !== 'zone' || chunkOfUid(uid) === undefined) return;
+  setPieces.of.set(uid, []);
+  const here = level;
+  post('geom_set_query', { archive: level.archive, manifest: level.manifest, area: level.area, uid }).then((r) => {
+    if (level === here && Array.isArray(r.uids)) setPieces.of.set(uid, r.uids.filter((u) => u !== uid));
+  }).catch(() => {});
+}
+
+// D done to a set: the models' changes kept, the markers moved, one step for Ctrl+Z
+function commitSet(set, D) {
+  const turned = Math.abs(D.rot) > 1e-4 || Math.abs(D.s - 1) > 1e-4 || (leans(D) && Math.hypot(...D.tilt) > 1e-4);
+  if (turned && !set.chunks.length && !set.nodes.some((x) => x.can || nodeOf(x.uid)?.angle != null)
+      && set.nodes.every((x) => { const q = geomApply(D, x.at); return Math.hypot(q[0] - x.at[0], q[1] - x.at[1], q[2] - x.at[2]) < 1e-3; })) {
+    toast(set.nodes.some((x) => nodeOf(x.uid)?.kind === 'line') ? 'A line has no turn or size of its own: Tab edits its points.'
+      : 'Nothing to turn here.');
+    poseGeom();
+    return false;
+  }
+  if (!turned && Math.hypot(...D.t) < 1e-4) { poseGeom(); return false; }
+  const base = localEdits.stack.length, before = localEdits.geom;
+  const label = (turned ? (Math.abs(D.s - 1) > 1e-4 ? 'scale ' : 'turn ') : 'move ') + set.name;
+  const chunks = set.chunks.slice(), changes = [];
+  let stuck = 0;
+  for (const x of set.nodes) {
+    const n = nodeOf(x.uid), o = meshes.get(x.uid);
+    if (!n) continue;
+    if (turned && x.can) { chunks.push(x.chunk); placeLocal(x.uid, new THREE.Vector3(...n.pos)); continue; }
+    if (turned && n.kind === 'zone') stuck++;
+    const q = geomApply(D, x.at), pos = n.pos.map((v, k) => v + q[k] - x.at[k]);
+    if (x.event) { queueSpawnMove(n, pos); continue; }
+    if (n.readonly) continue;
+    if (o) {
+      const y = o.userData.yOffset || 0;
+      // where it stood, for taking it back
+      homePos.set(x.uid, new THREE.Vector3(n.pos[0], n.pos[1] + y, n.pos[2]));
+      o.position.set(pos[0], pos[1] + y, pos[2]);
+    }
+    const ch = { uid: x.uid, pos };
+    if (n.angle != null && Math.abs(D.rot) > 1e-4) {
+      ch.angle = +(n.angle + D.rot).toFixed(4);
+      if (o) o.rotation.set(0, THREE.MathUtils.degToRad(ch.angle), 0);
+    }
+    changes.push(ch);
+  }
+  if (!localEdits.where) localEdits.where = { archive: level.archive, manifest: level.manifest, area: level.area };
+  if (changes.length) queueLocal(changes, label);
+  if (chunks.length) localEdits.geom = geomWith(before, chunks, D);
+  const made = localEdits.stack.splice(base);
+  const step = { label, snap: [], extra: [], markers: [], geom: before };
+  for (const e of made) for (const k of ['snap', 'extra', 'markers']) step[k].push(...(e[k] || []));
+  localEdits.stack.push(step);
+  poseGeom();
+  if (!localEdits.told) {
+    localEdits.told = true;
+    toast('Moved here only: Save Level (Ctrl+S) writes all your moves at once.', 'good');
+  }
+  if (stuck) toast(`${stuck} placed model(s) moved with the rest but could not be turned or scaled (another copy uses the `
+    + 'same model, or it has a move not saved yet).', 'warn');
+  updateSaveLevelBtn();
+  syncSelectionUI(false);
+  return true;
+}
+
+// the pending model moves as geom_moves takes them: surfaces with the same change together
+function geomPayload() {
+  const by = new Map();
+  noteEditNames();
+  for (const [c, e] of localEdits.geom) {
+    if (geomIdent(e)) continue;
+    const tilt = e.tilt || [0, 0];
+    const k = JSON.stringify([e.s.toFixed(7), e.rot.toFixed(6), tilt.map((v) => v.toFixed(6)), e.t.map((v) => v.toFixed(5)), !!e.alone]);
+    if (!by.has(k)) by.set(k, { chunks: [], names: [], s: e.s, rot: e.rot, tilt, t: e.t, alone: !!e.alone });
+    by.get(k).chunks.push(c);
+    by.get(k).names.push(editNames.get('g' + c)?.name || null);      // (a build gives the surfaces other numbers: found by name then)
+  }
+  return [...by.values()];
+}
+
+// the Shape boxes' total with the move not saved yet on top (the same middle the boxes are about, near enough)
+function shapeShown(chunk, more) {
+  const t = shapeOf(chunk);
+  let edits = localEdits.geom;
+  const P = more || (edits.size ? geomShown(edits).get(chunk) : null);
+  if (!P) return { ...t };
+  const o = [...renderGroup.children, ...worldGroup.children].find((m) =>
+    (m.userData.render ? m.userData.render.chunk : m.userData.world?.resourceIndex) === chunk);
+  if (!o) return { ...t };
+  if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+  const c = o.geometry.boundingBox.getCenter(new THREE.Vector3()).applyMatrix4(o.userData.geomBase || o.matrix).toArray();
+  const q = geomApply(P, c);
+  const r = quatParts(geomQuat(P).multiply(geomQuat({ rot: t.rot, tilt: [t.rx || 0, t.rz || 0] })));
+  return { tx: t.tx + q[0] - c[0], ty: t.ty + q[1] - c[1], tz: t.tz + q[2] - c[2], s: t.s * P.s, rot: r.rot, rx: r.tilt[0], rz: r.tilt[1] };
+}
+
+// ---- gold boxes round what is selected, when it is more than one thing (a surface shows no highlight of its own)
+const selBoxes = new THREE.Group();
+selBoxes.matrixAutoUpdate = false;
+scene.add(selBoxes);
+function drawSelBoxes() {
+  while (selBoxes.children.length) { const c = selBoxes.children.pop(); c.geometry.dispose(); c.material.dispose(); }
+  selBoxes.matrix.identity(); selBoxes.matrixWorldNeedsUpdate = true;
+  if (!worldSel || !worldSel.set || selection.size < 2) return;
+  for (const o of worldSel.set.drawn.slice(0, 200)) {
+    const h = new THREE.Box3Helper(geomBoxOf(o), 0xffc860);
+    h.raycast = () => {};
+    selBoxes.add(h);
+  }
+}
+
+// a model turns in every direction; what only has a heading (spawns, enemies) keeps the one ring about Y: the others
+// turned the picture and wrote nothing
+{
+  const set = gizmo.setMode.bind(gizmo);
+  let within = false;
+  gizmo.setMode = (m) => {
+    set(m);
+    // a placed copy moves by its own place and is turned / scaled as a model: the handle changes with the mode
+    if (!within && !zmSel && selection.size === 1 && level && !!setOfSelection() !== !!(worldSel && worldSel.set)) {
+      within = true;
+      try { syncSelectionUI(false); } finally { within = false; }
+    }
+    gizmoRings();
+  };
+}
+function gizmoRings() {
+  const s = worldSel && worldSel.set;
+  const only = gizmo.mode === 'rotate' && !zmSel && !(s && (s.chunks.length || s.nodes.some((x) => x.can)));
+  gizmo.showX = gizmo.showZ = !only;
+}
+
+// ---- groups of objects (routes object_groups / object_groups_query), by name: numbers shift with every edit
+const objGroups = { list: [], for: null, inside: false };
+const groupKeyOf = (n) => (n.kind === 'glow' ? `glow|${n.source}#${n.event?.data?.index ?? 0}` : `${n.kind}|${n.name}`);
+const canGroup = (n) => !!n && (!n.event || n.kind === 'glow');
+async function loadObjGroups() {
+  const here = level;
+  if (!here) return;
+  try {
+    const r = await post('object_groups_query', { archive: here.archive, area: here.area });
+    if (level !== here) return;
+    objGroups.auto = !!r.auto;
+    objGroups.list = r.groups || []; objGroups.for = `${here.archive}|${here.area || ''}`;
+    autoGroups();
+  } catch (e) { objGroups.list = []; console.warn('object groups', e); }
+  if (selected == null || groupOf(selected)) renderInspector();
+}
+// A map of the user's own with no groups yet: every train car or wagon with its own wheels (zone_wreck_boxer_01 and
+// zone_wreck_boxerWhA_01 ...) and the fires burning on it is a group already ("The train carts should have their wheels
+// attached"). They are written with the first change to the groups; Ungroup takes one apart for good.
+function autoGroups() {
+  if (!objGroups.auto || !level || !renderGroup.children.length || objGroups.for !== `${level.archive}|${level.area || ''}`) return;
+  const by = new Map(level.nodes.filter((n) => n.kind === 'zone').map((n) => [n.name.toLowerCase(), n])), cars = new Map();
+  for (const n of by.values()) {
+    const m = /^(zone_.+)Wh[A-Z]?(_\d+)$/i.exec(n.name);
+    const body = m && by.get((m[1] + m[2]).toLowerCase());
+    if (body) { if (!cars.has(body)) cars.set(body, [body]); cars.get(body).push(n); }
+  }
+  if (!cars.size) { objGroups.auto = false; return; }
+  const mesh = new Map(renderGroup.children.filter((o) => o.userData.render).map((o) => [o.userData.render.chunk, o]));
+  const fires = level.nodes.filter((n) => n.kind === 'line' && /ptx_line/i.test(n.name));
+  const taken = new Set(), list = [];
+  for (const [body, all] of cars) {
+    const o = mesh.get(chunkOfUid(body.uid));
+    const box = o && geomBoxOf(o).expandByVector(new THREE.Vector3(0.3, 1.5, 0.3));
+    if (box) for (const f of fires)
+      if (!taken.has(f) && box.containsPoint(new THREE.Vector3(...middleOfNode(f.uid)))) { taken.add(f); all.push(f); }
+    list.push({ name: body.name.replace(/^zone_(wreck_)?/i, '').replace(/_0*1$/, '').replace(/_/g, ' '), members: all.map(groupKeyOf) });
+  }
+  objGroups.list = list;
+  objGroups.auto = false;
+}
+function groupOf(uid) {
+  if (!level || objGroups.for !== `${level.archive}|${level.area || ''}` || !objGroups.list.length) return null;
+  const n = nodeOf(uid);
+  if (!canGroup(n)) return null;
+  const k = groupKeyOf(n);
+  return objGroups.list.find((g) => g.members.includes(k)) || null;
+}
+function groupUids(g) {
+  const want = new Set(g.members);
+  return level.nodes.filter((n) => canGroup(n) && want.has(groupKeyOf(n))).map((n) => n.uid);
+}
+// the group the selection is exactly, or null
+function groupSelected() {
+  if (selection.size < 2) return null;
+  const g = groupOf(selected);
+  if (!g) return null;
+  const u = groupUids(g);
+  return u.length === selection.size && u.every((x) => selection.has(x)) ? g : null;
+}
+async function saveObjGroups(list, label) {
+  const before = objGroups.list;
+  objGroups.list = list;
+  try {
+    const r = await post('object_groups', { archive: level.archive, area: level.area, groups: list });
+    if (r.ok === false) throw new Error(r.error_text || r.error || 'not saved');
+    objGroups.list = r.groups;
+  } catch (e) { objGroups.list = before; toast('The group was not saved: ' + e.message, 'bad'); return false; }
+  if (label) localEdits.stack.push({ label, snap: [], groups: before });
+  updateSaveLevelBtn();
+  syncSelectionUI(false);
+  return true;
+}
+async function groupSelection() {
+  const ns = [...selection].map(nodeOf).filter(canGroup);
+  if (ns.length < 2) return toast('Select two or more objects first (Shift+click, or Box select B), then Group.', 'warn');
+  const keys = [...new Set(ns.map(groupKeyOf))];
+  const list = objGroups.list.map((g) => ({ ...g, members: g.members.filter((m) => !keys.includes(m)) })).filter((g) => g.members.length > 1);
+  let i = 1;
+  while (list.some((g) => g.name === `Group ${i}`)) i++;
+  const all = [...selection].length;
+  if (await saveObjGroups([...list, { name: `Group ${i}`, members: keys }], 'group objects'))
+    toast(`${keys.length} objects grouped: a click on one takes them all.`
+      + (ns.length < all ? ` ${all - ns.length} marker(s) cannot be in a group.` : ''), 'good');
+}
+async function ungroupSelection() {
+  const gone = new Set([...selection].map(groupOf).filter(Boolean));
+  if (!gone.size) return toast('Nothing selected is in a group.', 'warn');
+  if (await saveObjGroups(objGroups.list.filter((g) => !gone.has(g)), 'ungroup')) toast('Ungrouped: each object moves by itself again.', 'good');
+}
+function renderGroupPanel(box, n) {
+  if (!level) return;
+  const small = (t) => { const d = el('div', 'muted', t); d.style.cssText = 'font-size:11px;line-height:1.5;margin:2px 0 5px'; return d; };
+  if (n == null) {
+    if (!objGroups.list.length || objGroups.for !== `${level.archive}|${level.area || ''}`) return;
+    box.append(el('h3', '', 'Groups'));
+    for (const g of objGroups.list) {
+      const b = el('button', 'ghost', `${g.name} (${g.members.length})`);
+      b.style.cssText = 'display:block;width:100%;text-align:left;margin:2px 0;font-size:12px';
+      b.onclick = () => { const u = groupUids(g); if (u.length) { selectMany(u); focusOn(u[0]); } else toast('None of its objects are in this level any more.', 'warn'); };
+      box.append(b);
+    }
+    return;
+  }
+  const g = groupOf(n.uid);
+  if (!g && selection.size < 2) return;
+  const sec = el('div'); sec.id = 'groupPanel';
+  sec.style.cssText = 'margin:8px 0;padding:7px 9px;border-left:2px solid var(--gold);background:var(--bg2)';
+  const row = el('div'); row.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center';
+  if (g) {
+    const nm = el('input'); nm.value = g.name; nm.title = 'The group\'s name'; nm.style.flex = '1'; nm.maxLength = 60;
+    nm.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') nm.blur(); };
+    nm.onchange = () => saveObjGroups(objGroups.list.map((x) => (x === g ? { ...g, name: nm.value.trim() || g.name } : x)));
+    row.append(el('span', 'muted', 'Group'), nm);
+  }
+  if (!g || !groupSelected()) {
+    const b = el('button', '', g ? 'Group these instead' : `Group ${selection.size} objects`);
+    b.title = 'Ctrl+G: from then on a click on one selects them all, and they move, turn, scale and are deleted together';
+    b.onclick = groupSelection;
+    if (selection.size > 1) row.append(b);
+  }
+  if (g) {
+    const b = el('button', 'ghost', 'Ungroup'); b.title = 'Ctrl+Shift+G'; b.onclick = ungroupSelection;
+    row.append(b);
+  }
+  sec.append(row);
+  if (g || objGroups.list.length) {
+    const l = el('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;font-size:11px;margin-top:5px;cursor:pointer';
+    const c = el('input'); c.type = 'checkbox'; c.checked = objGroups.inside;
+    c.onchange = () => { objGroups.inside = c.checked; };
+    l.append(c, document.createTextNode('Click single pieces inside groups'));
+    sec.append(l);
+  }
+  if (selection.size > 1) sec.append(small('They move, turn and scale about their shared middle; collision and lamps go along.'));
+  box.append(sec);
+}
+
 function select(uid, add = false) {
   // No separate collision entity: a shell that belongs to a model IS that
   // model. Clicking one (Collision pick filter, or the layer) selects the
@@ -3221,7 +4120,24 @@ function select(uid, add = false) {
     if (bn && bn.kind === 'bound' && bn.linked !== undefined && bn.linked !== null
         && nodeOf(bn.linked)) uid = bn.linked;
   }
+  // a perk machine's / box's / wall buy's built model picked in the list: the machine itself. Moved as a plain model it
+  // went the wrong way and stood back in its old place at the next Build (2026-12-27)
+  if (uid != null && !add && !zmSelecting && /^(zone|bound)_svperk_/i.test(nodeOf(uid)?.name || '') && zmBakedPick(uid)) return;
+  // one object of a group: the whole group (2026-12-27). Shift / Ctrl adds or takes away all of it
+  const grp = uid != null && !objGroups.inside ? groupOf(uid) : null;
+  if (grp) {
+    const us = groupUids(grp);
+    if (us.length > 1) {
+      if (zmSel && !zmSelecting) { zmSel = null; zmBaked = []; }
+      if (add && selection.has(uid) && us.length < selection.size) {
+        for (const u of us) { selection.delete(u); setHighlight(u, false); }
+        return selectMany([], true, [...selection][selection.size - 1]);
+      }
+      return selectMany(us, add, uid);
+    }
+  }
   chunkSel = null;      // any real selection supersedes a bare-surface one
+  if (zmSel && !zmSelecting) { zmSel = null; zmBaked = []; }
   if (uid == null) {
     for (const u of selection) setHighlight(u, false);
     selection.clear();
@@ -3252,17 +4168,20 @@ function select(uid, add = false) {
 function syncSelectionUI(scroll = true) {
   // a new selection starts on Move (G)
   if (selected !== window.__ccLastSel) { window.__ccLastSel = selected; gizmo.setMode('translate'); }
+  // the points of a spline are being edited: something else selected leaves that (the points stay, not saved yet)
+  if (window.__cc?.spline && (selected !== window.__cc.spline.uid || selection.size !== 1)) ccEndSpline(false);
   try { renderCollCreator(); } catch (e) { console.warn('collision creator', e); }
-  // A world surface gets the anchor at its own centre; everything else keeps
-  // the marker it always had. One selection can only be one of the two, and
-  // multi-select stays on the node path -- reshape ops are per chunk.
-  const wt = selection.size === 1 ? worldTargetFor(selected) : null;
-  worldSel = wt;
-  const obj = wt ? worldAnchor
-                 : (selected != null ? meshes.get(selected) : null);
-  if (wt) worldAnchor.position.copy(wt.centre);
-  // laid out along the track: objects move too (their layout shift taken off when saved); whole surfaces do not
-  if (obj && (!trackLayout || !wt)) gizmo.attach(obj); else gizmo.detach();
+  // Anything with a baked model in it (one, several, a group) gets the anchor at its middle and moves as one set;
+  // everything else keeps the marker it always had.
+  if (selection.size === 1) askSetPieces(selected);
+  const set = setOfSelection();
+  worldSel = set ? { chunk: set.chunk, mesh: set.mesh, name: set.name, centre: set.centre, set } : null;
+  const obj = set ? worldAnchor
+                  : (selected != null ? meshes.get(selected) : null);
+  if (set) { worldAnchor.position.copy(set.centre); worldAnchor.rotation.set(0, 0, 0); worldAnchor.scale.set(1, 1, 1); }
+  gizmoRings();
+  if (obj && !window.__cc?.spline) gizmo.attach(obj); else gizmo.detach();
+  drawSelBoxes();
   renderInspector();
   for (const row of document.querySelectorAll('#objList .row'))
     row.classList.toggle('sel', selection.has(+row.dataset.uid));
@@ -3299,33 +4218,29 @@ function selectAllVisible() {
 function nodeOf(uid) { return level?.nodes.find((n) => n.uid === uid); }
 
 gizmo.addEventListener('mouseDown', () => {
-  if (worldSel) {
-    // The surface is drawn from baked world-space vertices, so its own
-    // position/rotation/scale all start at identity and are free to carry the
-    // live preview. Rotation and scale have to happen about the anchor rather
-    // than about the object's origin -- which is the world origin here -- so
-    // the mesh is temporarily parented to the anchor for the duration of the
-    // drag. That makes the preview pivot exactly where the written ops do.
-    worldDrag = {
-      chunk: worldSel.chunk,
-      name: worldSel.name,
-      mesh: worldSel.mesh,
-      kind: worldSel.kind,
-      home: worldSel.mesh.parent,
-      from: worldAnchor.position.clone(),
-    };
-    worldAnchor.attach(worldSel.mesh);   // keeps world transform, reparents
+  if (worldSel && worldSel.set && gizmo.object === worldAnchor) {
+    // (the attached pieces of a shipped level's model may have been told since it was selected)
+    const set = (selection.size && setOfSelection()) || worldSel.set;
+    worldAnchor.rotation.set(0, 0, 0);
+    worldAnchor.scale.set(1, 1, 1);
+    worldDrag = { set, from: worldAnchor.position.toArray(), turn: gizmo.mode !== 'translate', edits: localEdits.geom,
+                  D: GEOM_ID };
     return;
   }
   // Snapshot every selected object so the whole set can move by one delta.
   dragFrom = new Map();
   for (const u of selection) {
     const o = meshes.get(u);
-    if (o) dragFrom.set(u, [o.position.x, o.position.y, o.position.z]);
+    if (o) {
+      const f = [o.position.x, o.position.y, o.position.z];
+      f.quat = o.quaternion.clone(); f.size = o.scale.clone();
+      dragFrom.set(u, f);
+    }
   }
 });
 
 function onGizmoDrag() {
+  if (zmSel) return zmDragMove();
   if (worldDrag) return onWorldDrag();
   if (selected == null || !dragFrom) return;
   const anchor = meshes.get(selected);
@@ -3356,7 +4271,11 @@ function onGizmoDrag() {
       if (f && !homePos.has(u)) homePos.set(u, new THREE.Vector3(f[0], f[1], f[2]));
       const lo = frameOffsetOf(u);
       dirty.set(u, [o.position.x - lo[0], o.position.y - off - lo[1], o.position.z - lo[2]]);
+      followNode(u);
       if (trackLayout) o.userData.base = [o.position.x - lo[0], o.position.y - lo[1], o.position.z - lo[2]];
+      // its character model (View settings > Characters) goes along
+      for (const c of castGroup.children)
+        if (c.userData.castFor === u) c.position.set(o.position.x, o.position.y - off, o.position.z);
     }
   }
 
@@ -3366,8 +4285,8 @@ function onGizmoDrag() {
       const o = meshes.get(u);
       const n = nodeOf(u);
       if (!o || !n || n.angle == null) continue;
-      const deg = THREE.MathUtils.radToDeg(o.rotation.y);
-      if (Math.abs(deg - n.angle) > 1e-4) dirtyAngle.set(u, deg);
+      const by = wrapDeg(THREE.MathUtils.radToDeg(yawOf(o)) - n.angle);
+      if (Math.abs(by) > 1e-4) dirtyAngle.set(u, n.angle + by); else dirtyAngle.delete(u);
     }
   }
   // Update the live numbers WITHOUT rebuilding the panel.
@@ -3380,34 +4299,57 @@ function onGizmoDrag() {
   refreshInspectorPosition();
 }
 
-// Live feedback while a world surface is being dragged. The mesh itself needs
-// no work -- it is parented to the anchor, so it already follows. This only
-// keeps the Shape boxes honest, showing the total that WOULD be written,
-// which is the accumulated shape plus what this gesture has added so far.
+// A set of models (and what is grouped with them) while it is dragged: the change from where the drag began, about the
+// anchor, drawn on every piece with exactly what will be kept.
 function onWorldDrag() {
-  const t = shapeOf(worldDrag.chunk);
-  const d = worldAnchor.position.clone().sub(worldDrag.from);
-  const live = {
-    tx: t.tx + d.x, ty: t.ty + d.y, tz: t.tz + d.z,
-    rot: t.rot + THREE.MathUtils.radToDeg(worldAnchor.rotation.y),
-    s: t.s * worldAnchor.scale.x,
-  };
-  for (const [key, val] of Object.entries(live)) {
-    const inp = document.querySelector(`#inspector input[data-shape="${key}"]`);
-    if (inp && document.activeElement !== inp)
-      inp.value = key === 's' ? val.toFixed(3) : val.toFixed(2);
+  const w = worldDrag, to = worldAnchor.position.toArray();
+  let s = 1, rot = 0, tilt = [0, 0];
+  if (gizmo.mode === 'rotate') {
+    ({ rot, tilt } = quatParts(worldAnchor.quaternion));
+    if (Math.hypot(...tilt) < 1e-4) tilt = [0, 0];
   }
-  // Written straight to the HUD's first line rather than through updateHud(),
-  // which rebuilds the whole line from level stats -- not something to do per
-  // frame. It must be the LINE, not #hud itself: #hud now owns the telemetry
-  // fold and its toggle, and writing textContent on the parent would delete
-  // both of them mid-drag.
+  if (gizmo.mode === 'scale') {      // one size for all three directions: the handle pulled furthest
+    for (const v of worldAnchor.scale.toArray()) if (Math.abs(Math.abs(v) - 1) > Math.abs(s - 1)) s = Math.abs(v);
+    s = Math.min(100, Math.max(0.02, s));
+  }
+  const back = geomApply({ s, rot, tilt, t: [0, 0, 0] }, w.from);
+  w.D = { s, rot, tilt, t: to.map((v, k) => v - back[k]) };
+  drawSet(w.set, w.D, w.turn);
+  const d = to.map((v, k) => v - w.from[k]);
+  if (w.set.chunks.length === 1 && selection.size <= 1) {
+    const live = shapeShown(w.set.chunk, geomThen(geomShown(localEdits.geom).get(w.set.chunk) || GEOM_ID, w.D));
+    for (const [key, val] of Object.entries(live)) {
+      const inp = document.querySelector(`#inspector input[data-shape="${key}"]`);
+      if (inp && document.activeElement !== inp) inp.value = key === 's' ? val.toFixed(3) : val.toFixed(2);
+    }
+  }
+  // Written straight to the HUD's first line rather than through updateHud(), which rebuilds the whole line from level
+  // stats. It must be the LINE, not #hud itself: #hud owns the telemetry fold and its toggle.
   ($('#hudMain') || $('#hud')).textContent =
-    `${worldDrag.name} — move ${live.tx.toFixed(1)}, ${live.ty.toFixed(1)}, `
-    + `${live.tz.toFixed(1)} m`
-    + (Math.abs(live.rot) > 1e-4 ? `, turn ${live.rot.toFixed(1)}°` : '')
-    + (Math.abs(live.s - 1) > 1e-4 ? `, scale ${live.s.toFixed(3)}×` : '')
-    + '   — release to write, Ctrl+Z to undo';
+    `${w.set.name} — move ${d.map((v) => v.toFixed(1)).join(', ')} m`
+    + (Math.abs(rot) > 1e-4 || leans(w.D) ? `, turn ${rot.toFixed(1)}°` : '')
+    + (leans(w.D) ? `, lean ${Math.hypot(...tilt).toFixed(1)}°` : '')
+    + (Math.abs(s - 1) > 1e-4 ? `, scale ${s.toFixed(3)}×` : '')
+    + '   — Save Level (Ctrl+S) writes it, Ctrl+Z takes it back';
+}
+
+// a set drawn with D done to it (nothing kept)
+function drawSet(set, D, turn) {
+  const chunks = set.chunks.slice();
+  if (turn) for (const x of set.nodes) if (x.can) chunks.push(x.chunk);
+  poseGeom(geomWith(localEdits.geom, chunks, D));
+  for (const x of set.nodes) {
+    const n = nodeOf(x.uid), o = meshes.get(x.uid);
+    if (!n || !o) continue;
+    const q = geomApply(D, x.at), y = o.userData.yOffset || 0;
+    o.position.set(n.pos[0] + q[0] - x.at[0], n.pos[1] + y + q[1] - x.at[1], n.pos[2] + q[2] - x.at[2]);
+    if (n.angle != null) o.rotation.set(0, THREE.MathUtils.degToRad(n.angle + D.rot), 0);
+    if (!(turn && x.can)) followNode(x.uid);
+    for (const c of castGroup.children)
+      if (c.userData.castFor === x.uid) c.position.set(o.position.x, o.position.y - y, o.position.z);
+  }
+  selBoxes.matrix.copy(geomMatrix(D));
+  selBoxes.matrixWorldNeedsUpdate = true;
 }
 
 // Did we just move the art away from its collision?
@@ -3419,76 +4361,55 @@ function onWorldDrag() {
 // a shared volume covering much of the level.
 //
 // So this does NOT offer to move collision with it -- moving that group would
-// drag every other object's collision along. It says what happened, at the
+// drag every other object's collision along. It says what happens, at the
 // moment it happens, instead of leaving you to find the invisible wall by
 // walking into it in game.
+// (2026-12-27: said only when it is so. It asked whether any shell's BOX reached the model's box, at the place the model
+// was dragged TO -- a prop put down by a house "left" the house's collision behind. Now: faces of a shared shell that
+// lie wholly inside the model, where the model stands in the file. A shipped level's save takes those along and tells
+// what it did; a level of the user's own moves only the model's own shells, so there they do stay.)
 function collisionLeftBehind(mesh) {
-  if (!worldInfo?.meshes?.length || !worldGroup.children.length) return null;
-  const box = new THREE.Box3().setFromObject(mesh);
+  if (!level?.own || !worldInfo?.meshes?.length || !worldGroup.children.length) return null;
+  if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+  const box = mesh.geometry.boundingBox.clone().applyMatrix4(mesh.userData.geomBase || mesh.matrixWorld).expandByScalar(0.06);
   let hit = null;
+  const p = new THREE.Vector3();
   for (const o of worldGroup.children) {
-    if (!o.userData.world) continue;
-    const b = new THREE.Box3().setFromObject(o);
-    if (b.intersectsBox(box)) {
-      const s = b.getSize(new THREE.Vector3());
-      const covers = s.x * s.y * s.z;
-      if (!hit || covers > hit.covers)
-        hit = { name: o.userData.world.name || 'a collision mesh', covers };
+    const w = o.userData.world;
+    if (!w || /skydome|sky_|ground|floor/i.test(w.name || '') || shells().zone.has(w.resourceIndex)) continue;
+    const m = o.userData.geomBase || o.matrixWorld;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    if (!o.geometry.boundingBox.clone().applyMatrix4(m).intersectsBox(box)) continue;
+    const a = o.geometry.attributes.position, ix = o.geometry.index;
+    const n = ix ? ix.count : a.count;
+    let faces = 0;
+    for (let i = 0; i + 2 < n; i += 3) {
+      let all = true;
+      for (let k = 0; k < 3 && all; k++) all = box.containsPoint(p.fromBufferAttribute(a, ix ? ix.getX(i + k) : i + k).applyMatrix4(m));
+      if (all) faces++;
     }
+    if (faces > 1 && (!hit || faces > hit.faces)) hit = { name: w.name || 'a collision mesh', faces };
   }
   if (!hit) return null;
-  return `Moved the art, not what you bump into.\n`
-    + `${hit.name} still covers where this was. It is a shared collision `
-    + `volume (~${Math.round(hit.covers).toLocaleString()} m³), not this `
-    + `object's own hitbox, so moving it would move collision for everything `
-    + `else inside it too — select it under Collision shells if that is what `
-    + `you want.`;
+  const key = (mesh.userData?.render?.chunk ?? '') + '|' + hit.name;   // (once an object, this session)
+  if (collisionLeftBehind.told.has(key)) return null;
+  collisionLeftBehind.told.add(key);
+  return `${hit.faces} collision faces here belong to ${hit.name}, which other objects share: they stay where they were. `
+    + 'Collision creator > Select faces moves them.';
 }
+collisionLeftBehind.told = new Set();
 
-// Fold the finished gesture into the chunk's shape and write it.
-//
-// The shape state holds TOTALS against the vanilla geometry rather than a
-// running sum of deltas, and this preserves that: the gesture is added to the
-// stored total once, then `applyShape` rebuilds the whole op list from
-// vanilla. Reloading the level throws away the preview transform, so the mesh
-// is restored to the scene first -- otherwise a failed write would leave the
-// building parented to the anchor and it would follow the next drag.
-async function commitWorldDrag() {
+// The finished drag kept (Save Level writes it).
+function commitWorldDrag() {
   const w = worldDrag;
   worldDrag = null;
-  const d = worldAnchor.position.clone().sub(w.from);
-  const dRot = THREE.MathUtils.radToDeg(worldAnchor.rotation.y);
-  const dScale = worldAnchor.scale.x;
-
-  w.home.attach(w.mesh);               // hand it back, keeping its world pose
   worldAnchor.rotation.set(0, 0, 0);
   worldAnchor.scale.set(1, 1, 1);
-
-  const moved = d.length() > 1e-4 || Math.abs(dRot) > 1e-4
-    || Math.abs(dScale - 1) > 1e-4;
-  if (!moved) { updateHud(); return; }
-
-  // Read what is actually on the disc before adding this gesture to it, so
-  // the total is right after an undo or a page reload rather than whatever
-  // this tab happened to remember.
-  const cur = await currentShape(w.chunk);
-  if (cur.shape && cur.exact === false) {
-    // The op list is applied to VANILLA, so writing one would throw away a
-    // reshape that no move/turn/scale can express -- an OBJ import, say.
-    // Refusing is the only honest option: there is no total that preserves it.
-    toast(`Not moved: ${cur.why}.\nDragging rewrites this surface from the `
-      + `original, which would discard that. Undo the reshape first, or move `
-      + `it in your modelling tool.`, 'bad');
-    await reloadLevel(true, true);
-    return;
-  }
-
-  const t = shapeOf(w.chunk);
-  t.tx += d.x; t.ty += d.y; t.tz += d.z;
-  t.rot += dRot;
-  t.s *= dScale;
-  const stranded = w.kind === 'render' ? collisionLeftBehind(w.mesh) : null;
-  await applyShape(w.chunk, w.name);   // reload restores the true geometry
+  const art = w.set.chunks.length === 1 && w.set.mesh && w.set.mesh.userData.render && !collisionAlone
+    && !(shells().of.get(w.set.chunk) || []).length ? w.set.mesh : null;
+  const stranded = art && !geomIdent(w.D) ? collisionLeftBehind(art) : null;
+  if (!commitSet(w.set, w.D)) { drawSet(w.set, GEOM_ID, false); worldAnchor.position.fromArray(w.from); }
+  updateHud();
   if (stranded) toast(stranded, 'warn');
 }
 
@@ -3513,7 +4434,9 @@ function refreshInspectorPosition() {
 }
 
 async function commitGizmo() {
+  if (zmSel) return zmDragDone();
   if (worldDrag) return commitWorldDrag();
+  const began = dragFrom || new Map();
   dragFrom = null;
   const changes = [];
   // A door marker dragged: its place in the .sub is written (it used to move on screen only and jump back on the
@@ -3540,6 +4463,11 @@ async function commitGizmo() {
     }
     refreshHistory();
   }
+  // a real spawn or an AI spawn point dragged: kept here until Save Level (2026-12-17)
+  for (const u of selection) {
+    const n = nodeOf(u);
+    if (n && spawnKeyOf(n) && dirty.has(u)) { queueSpawnMove(n, dirty.get(u)); dirty.delete(u); }
+  }
   for (const u of selection) {
     const n = nodeOf(u);
     if (n && n.readonly) continue;   // other event markers: display-only, no write
@@ -3556,12 +4484,14 @@ async function commitGizmo() {
     // The half-size building that snaps to full size on reload is this.
     for (const u of selection) {
       const o = meshes.get(u);
-      if (o) { o.scale.set(1, 1, 1); o.rotation.set(0, 0, 0); }
+      const f = began.get(u);            // (as it stood: a turned volume lost its own turn here)
+      if (o && f) { o.scale.copy(f.size); o.quaternion.copy(f.quat); }
     }
     if (gizmo.mode === 'scale')
       toast('Size is edited in the Inspector, not with this handle.');
     else if (gizmo.mode === 'rotate')
       toast('Nothing to save — these objects have no editable heading.');
+    syncSelectionUI(false);
     return;
   }
   await pushChanges(changes);
@@ -3606,6 +4536,128 @@ let linkCollision = false;  // literal kept = settings DEFAULTS; forced true at 
 // selected and moved by itself, and moving a model leaves its shell where it
 // is. It stays on until unticked.
 let collisionAlone = false;
+
+// each selected model moved onto its own collision shell (2026-12-24, the user: "an option to sync a model to its
+// collision/trigger (like the perk machines)" -- after moving every shell into place with a box selection): its box's
+// middle over the shell's, its bottom on the shell's bottom, as one undo step; the shells stay where they are
+// the selected level model made a zombie door, bought open (2026-12-24, the user: "select a model and make it into a
+// buyable door that will open when bought"): its triangles and pictures as the door's own model (as Model... on a door,
+// sd_perk_model door_<map>_<n>), the door at its place sized to its box, the model itself then deleted from the level
+function meshPayloadOf(obj) {
+  const positions = [], uvs = [], normals = [], groups = [], materials = [];
+  const pics = new Map();
+  const picOf = (mat) => {
+    const tex = mat && mat.map;
+    const key = tex || mat;
+    if (pics.has(key)) return pics.get(key);
+    const p2 = (n) => { let k = 16; while (k < n && k < 256) k *= 2; return k; };
+    let w = 16, h = 16, rgba;
+    const img = tex && tex.image;
+    try {
+      if (img && (img.width || (img.data && img.width))) {
+        w = p2(img.width); h = p2(img.height);
+        const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+        const cx = cv.getContext('2d');
+        if (img.data) {   // (a DataTexture: its pixels)
+          const src = document.createElement('canvas'); src.width = img.width; src.height = img.height;
+          src.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(img.data.buffer ? img.data : img.data), img.width, img.height), 0, 0);
+          cx.drawImage(src, 0, 0, w, h);
+        } else cx.drawImage(img, 0, 0, w, h);
+        rgba = cx.getImageData(0, 0, w, h).data;
+      }
+    } catch { rgba = null; }
+    if (!rgba) {
+      const c = (mat && mat.color) ? mat.color : new THREE.Color(0.7, 0.7, 0.7);
+      rgba = new Uint8ClampedArray(16 * 16 * 4);
+      for (let i = 0; i < 256; i++) rgba.set([c.r * 255, c.g * 255, c.b * 255, 255], i * 4);
+      w = h = 16;
+    }
+    let bin = '';
+    for (let i = 0; i < rgba.length; i += 0x8000) bin += String.fromCharCode.apply(null, rgba.subarray(i, i + 0x8000));
+    const got = { w, h, rgba: btoa(bin) };
+    pics.set(key, got);
+    return got;
+  };
+  obj.updateMatrixWorld(true);
+  obj.traverse((m) => {
+    if (!m.isMesh || !m.geometry || !m.geometry.attributes.position) return;
+    const g = m.geometry, pos = g.attributes.position, uv = g.attributes.uv, nr = g.attributes.normal;
+    const idx = g.index ? g.index.array : null;
+    const nm = new THREE.Matrix3().getNormalMatrix(m.matrixWorld);
+    const mats = Array.isArray(m.material) ? m.material : [m.material];
+    const ranges = g.groups && g.groups.length ? g.groups : [{ start: 0, count: idx ? idx.length : pos.count, materialIndex: 0 }];
+    const v = new THREE.Vector3(), n = new THREE.Vector3();
+    for (const r of ranges) {
+      const mat = mats[r.materialIndex || 0] || mats[0];
+      const start = positions.length / 3;
+      for (let k = r.start; k < r.start + r.count; k++) {
+        const i = idx ? idx[k] : k;
+        v.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld);
+        positions.push(v.x, v.y, v.z);
+        uvs.push(uv ? uv.getX(i) : 0, uv ? uv.getY(i) : 0);
+        if (nr) { n.fromBufferAttribute(nr, i).applyMatrix3(nm).normalize(); normals.push(n.x, n.y, n.z); } else normals.push(0, 1, 0);
+      }
+      const count = positions.length / 3 - start;
+      if (count) { groups.push({ start, count, material: materials.length }); materials.push({ name: (mat && mat.name) || 'm' + materials.length, tex: picOf(mat) }); }
+    }
+  });
+  return { positions, uvs, normals, indices: [...Array(positions.length / 3).keys()], groups, materials };
+}
+async function modelToDoor() {
+  if (selected == null) { toast('Select the model first', 'warn'); return; }
+  const n = nodeOf(selected), obj = meshes.get(selected);
+  if (!n || n.kind !== 'zone' || !obj) { toast('Select a model (not a collision shell or a zombie piece)', 'warn'); return; }
+  await zmLoad();
+  if (!zmData) { toast('Zombie doors are for Showdown maps (open a level of lvls_m2 / lvls_m4)', 'warn'); return; }
+  if (zmData.doors.length >= ZM_MAX_DOORS) { toast(`At most ${ZM_MAX_DOORS} doors / debris a map`, 'warn'); return; }
+  const box = new THREE.Box3().setFromObject(obj), size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
+  const mesh = meshPayloadOf(obj);
+  if (!mesh.positions.length) { toast('That model has no triangles drawn here', 'bad'); return; }
+  if (mesh.positions.length / 9 > 100000) { toast('Too many triangles for a door (100,000 at most)', 'bad'); return; }
+  await zmFlush();   // (a door just taken out: the others' models moved down first)
+  const i = zmData.doors.length, map = zmMapOf(level.archive);
+  try {
+    const r = await post('sd_perk_model', { kind: `door_${map}_${i}`, file: n.name, payload: { mesh } });
+    if (r.ok === false) throw new Error(r.error_text);
+  } catch (e) { toast('Door model not saved: ' + e.message, 'bad'); return; }
+  zmData.doors.push({ at: [c.x, box.min.y, c.z].map((v) => +v.toFixed(3)), turn: 0, kind: 'door',
+    width: +Math.max(0.3, size.x).toFixed(2), height: +Math.max(0.3, size.y).toFixed(2), depth: +Math.max(0.1, size.z).toFixed(2), price: 1000 });
+  zmSave();
+  toast(`${n.name} is door ${i + 1} ($1000 to open; its price and what it is below). The model itself goes next -- Delete asks.`, 'good');
+  await deleteSelected();
+}
+
+async function syncModelsToCollision() {
+  const uids = [...(selection && selection.size ? selection : (selected != null ? [selected] : []))];
+  const changes = [];
+  let none = 0;
+  for (const u of uids) {
+    const n = nodeOf(u);
+    if (!n) continue;
+    const model = n.kind === 'bound' ? (n.linked != null ? n.linked : null) : u;
+    const shell = n.kind === 'bound' ? u : n.linked;
+    if (model == null || shell == null || shell === undefined || changes.some((c) => c.uid === model)) { none++; continue; }
+    const mo = meshes.get(model), so = meshes.get(shell);
+    if (!mo || !so) { none++; continue; }
+    const mb = new THREE.Box3().setFromObject(mo), sb = new THREE.Box3().setFromObject(so);
+    if (mb.isEmpty() || sb.isEmpty()) { none++; continue; }
+    const mc = mb.getCenter(new THREE.Vector3()), sc = sb.getCenter(new THREE.Vector3());
+    const d = new THREE.Vector3(sc.x - mc.x, sb.min.y - mb.min.y, sc.z - mc.z);
+    if (d.lengthSq() < 1e-6) continue;
+    if (!homePos.has(model)) homePos.set(model, mo.position.clone());
+    const p = mo.position.clone().add(d);
+    mo.position.copy(p);
+    changes.push({ uid: model, pos: [p.x, p.y, p.z] });
+  }
+  if (!changes.length) {
+    toast(none ? 'No model with its own collision shell selected' : 'Already on their collision', none ? 'warn' : 'good');
+    return;
+  }
+  const was = collisionAlone;
+  collisionAlone = true;   // (the shells are where they should be: they do not move)
+  try { await pushChanges(changes, `Sync ${changes.length} model(s) to their collision`); } finally { collisionAlone = was; }
+  toast(`${changes.length} model(s) moved onto their collision — Ctrl+Z undoes it`, 'good');
+}
 
 function withLinkedCollision(changes) {
   if (!linkCollision || !level || collisionAlone) return changes;
@@ -3655,6 +4707,16 @@ async function pushChanges(changes, label) {
   label = label || (changes.length === 1
     ? `move ${nodeOf(changes[0].uid)?.name || 'object'}`
     : `move ${changes.length} objects`);
+  // moves and turns stay in the app until Save Level; anything else (a size) writes now, the pending moves first
+  // (a model with a move of its shape waiting: that first, the two do not add up in any order)
+  if (localEdits.geom.size && changes.some((c) => c.pos && localEdits.geom.has(chunkOfUid(c.uid)))
+      && !(await savePending('before ' + label))) return false;
+  if (changes.every((c) => Object.keys(c).every((k) => k === 'uid' || k === 'pos' || k === 'angle')))
+    return queueLocal(changes, label);
+  if (localCount() && !(await savePending('before ' + label))) {
+    changes.forEach((c) => revert(c.uid));
+    return false;
+  }
   // Every move in the editor funnels through here, which is the one place
   // world coordinates can be turned back into the tile-local ones the file
   // actually stores. A tile is a reusable piece: its `.znes` says where a
@@ -3711,6 +4773,483 @@ async function pushChanges(changes, label) {
     return false;
   }
 }
+
+function localKey(w) { return w ? `${String(w.archive).toUpperCase()}|${w.manifest || ''}|${w.area || ''}` : ''; }
+
+// where an object is drawn for a node position (the layout's shift and the marker's lift added)
+function placeLocal(uid, v, rotY) {
+  const o = meshes.get(uid);
+  if (!o) return;
+  if (v) {
+    o.position.copy(v);
+    if (trackLayout) {
+      const lo = frameOffsetOf(uid);
+      o.userData.base = [v.x - lo[0], v.y - lo[1], v.z - lo[2]];
+    }
+  }
+  if (rotY != null) o.rotation.set(0, rotY, 0);
+  followNode(uid);
+}
+
+function queueLocal(changes, label) {
+  const here = { archive: level.archive, manifest: level.manifest, area: level.area };
+  if (localEdits.where && localKey(localEdits.where) !== localKey(here)) {
+    // moves of another level still waiting (should not happen: opening a level saves them)
+    savePending('before editing another level');
+  }
+  localEdits.where = here;
+  // what each touched object (and its welded collision) was before this edit, for Ctrl+Z
+  const uids = new Set(changes.map((c) => c.uid));
+  if (linkCollision && !collisionAlone)
+    for (const c of changes) { const ln = nodeOf(c.uid)?.linked; if (ln !== undefined && ln !== null) uids.add(ln); }
+  const snap = [];
+  for (const u of uids) {
+    const n = nodeOf(u);
+    const o = meshes.get(u);
+    const sh = localEdits.shown.get(u);
+    const moved = changes.some((c) => c.uid === u);
+    snap.push([u, {
+      pend: localEdits.pending.has(u) ? { ...localEdits.pending.get(u) } : null,
+      shown: sh ? { pos: sh.pos.clone(), rotY: sh.rotY } : null,
+      npos: n && n.pos ? n.pos.slice() : null,
+      nang: n ? n.angle : undefined,
+      // the object itself is already drawn at its new place (the gizmo moved it): its old place is the last one
+      // drawn here, else where it stood before any edit
+      meshPos: sh ? sh.pos.clone() : (moved ? (homePos.get(u) || (o && o.position.clone())) : (o && o.position.clone())),
+      rotY: n && n.angle != null ? (sh ? sh.rotY : THREE.MathUtils.degToRad(n.angle)) : null,
+    }]);
+  }
+  const all = withLinkedCollision(changes);
+  for (const c of all) {
+    const fileC = c.pos ? { ...c, pos: unoffset(c.uid, c.pos) } : { ...c };
+    localEdits.pending.set(c.uid, { ...(localEdits.pending.get(c.uid) || { uid: c.uid }), ...fileC });
+    const n = nodeOf(c.uid);
+    if (n && changes.includes(c)) {
+      if (c.pos) n.pos = c.pos.slice();
+      if (c.angle !== undefined) n.angle = c.angle;
+    }
+    const o = meshes.get(c.uid);
+    if (o) { localEdits.shown.set(c.uid, { pos: o.position.clone(), rotY: yawOf(o) }); followNode(c.uid); }
+    dirty.delete(c.uid);
+    dirtyAngle.delete(c.uid);
+  }
+  localEdits.stack.push({ label, snap });
+  updateSaveLevelBtn();
+  if (!localEdits.told) {
+    localEdits.told = true;
+    toast('Moved here only: Save Level (Ctrl+S) writes all your moves at once.', 'good');
+  }
+  return true;
+}
+
+// a spline drawn with other points (the file's own numbers)
+function setLineVerts(uid, pts) {
+  const n = nodeOf(uid), o = meshes.get(uid);
+  if (!n) return;
+  n.verts = pts.map((p) => p.slice());
+  if (!o) return;
+  const old = o.geometry;
+  if (o.isLine) {
+    o.geometry = new THREE.BufferGeometry().setFromPoints(pts.map((p) => new THREE.Vector3(...p)));
+    for (const c of o.children) if (c.isPoints) c.geometry = o.geometry;
+  } else o.geometry = new THREE.ConeGeometry(0.3, 1.2, 6).translate(pts[0][0], pts[0][1] + 0.6, pts[0][2]);
+  old.dispose();
+  followNode(uid);
+}
+
+// a spline's new points kept here until Save Level (route verts_set)
+function queueLineVerts(n, pts) {
+  const key = `verts|${n.source}|${n.name}|${n.uid}`;
+  if (!localEdits.pending.size && !localEdits.extra.size && !localEdits.geom.size)
+    localEdits.where = { archive: level.archive, manifest: level.manifest, area: level.area };
+  const label = `points of ${n.name}`;
+  localEdits.stack.push({ label, snap: [], extra: [[key, localEdits.extra.get(key) || null]], markers: [],
+                          verts: [[n.uid, n.verts.map((v) => v.slice())]] });
+  localEdits.extra.set(key, { route: 'verts_set', label, body: { ...localEdits.where, uid: n.uid, name: n.name, points: pts,
+                                                                 grow: allowGrow } });
+  setLineVerts(n.uid, pts);
+  updateSaveLevelBtn();
+}
+
+function undoLocal() {
+  const e = localEdits.stack.pop();
+  if (!e) return false;
+  if (e.geom) { localEdits.geom = e.geom; poseGeom(); }
+  for (const [u, was] of e.verts || []) setLineVerts(u, was);
+  if (e.groups) saveObjGroups(e.groups);
+  for (const [u, b] of e.snap) {
+    if (b.pend) localEdits.pending.set(u, b.pend); else localEdits.pending.delete(u);
+    if (b.shown) localEdits.shown.set(u, b.shown); else localEdits.shown.delete(u);
+    const n = nodeOf(u);
+    if (n) { if (b.npos) n.pos = b.npos; n.angle = b.nang; }
+    placeLocal(u, b.meshPos, b.rotY);
+  }
+  for (const [k, prev] of e.extra || []) { if (prev) localEdits.extra.set(k, prev); else localEdits.extra.delete(k); }
+  for (const [u, prev] of (e.markers || []).slice().reverse()) placeSpawnMarker(nodeOf(u), prev);
+  if (!localCount()) localEdits.where = null;
+  updateSaveLevelBtn();
+  if (selected != null) { syncSelectionUI(false); renderInspector(); }
+  toast(`Took back: ${e.label}` + (e.groups ? '' : ' (not saved yet)'), 'good');
+  return true;
+}
+
+// Every pending move written: one move call, one journal group (one Ctrl+Z after it), one reload.
+// Save Level pressed while a build runs: the project is being read, so nothing may be written now. It is kept and saved by
+// itself when the build is done (2026-12-27, the user: "The Save level button specifically" did not save -- the refusal
+// came back as "it did not fit")
+let saveAfterBuild = false;
+// what each waiting move is of, by name, taken when it was made: its number may be another object's after a build
+const editNames = new Map();
+function noteEditNames() {
+  if (!localCount()) return editNames.clear();
+  if (!level || (localEdits.where && localKey(localEdits.where) !== localKey(level))) return;
+  const put = (k, uid) => { const n = editNames.has(k) ? null : nodeOf(uid); if (n?.name) editNames.set(k, { name: n.name, kind: n.kind }); };
+  for (const u of localEdits.pending.keys()) put('u' + u, u);
+  for (const c of localEdits.geom.keys()) { const u = uidForChunk(c); if (u !== undefined) put('g' + c, u); }
+}
+const buildRuns = () => document.body.classList.contains('building');
+async function afterBuild(built) {
+  const want = saveAfterBuild; saveAfterBuild = false;
+  if (!level) return;
+  // the build takes the zombie pieces out and puts them in again: the level's objects have other numbers now
+  if (want && localCount()) await savePending('kept while the build ran');
+  else if (built || want) await reloadLevel(true, true);
+  updateSaveLevelBtn();
+}
+{
+  let was = false;
+  new MutationObserver(() => {
+    const now = buildRuns();
+    if (was && !now) setTimeout(() => { if (!buildRuns()) afterBuild(Date.now() - (window.__lastBuildAt || 0) < 60000).catch((e) => toast(e.message, 'bad')); }, 300);
+    if (was !== now) { was = now; updateSaveLevelBtn(); }
+  }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+}
+// the button and Ctrl+S: always an answer
+function saveLevelPressed() {
+  if (localEdits.saving) return toast('Saving already: one moment.', 'good');
+  if (!localCount()) return toast('Everything is saved. (Perk machines, the box, wall buys, doors and zombie spawns save themselves the '
+    + 'moment you move them.)', 'good');
+  return savePending();
+}
+
+async function savePending(why) {
+  if (localEdits.saving) return localEdits.saving;
+  if (buildRuns() && localCount()) {
+    if (!saveAfterBuild) toast(`A build is running. Your ${localCount()} change(s) are kept and saved by themselves as soon as it is done.`, 'warn');
+    saveAfterBuild = true; updateSaveLevelBtn();
+    return false;
+  }
+  if (window.__cc?.spline) ccEndSpline();          // points being edited: part of what is saved
+  if (!localCount()) return true;
+  localEdits.busy = true;
+  const run = (async () => {
+    const w = localEdits.where;
+    noteEditNames();
+    const changes = [...localEdits.pending.values()].map((c) => ({ ...c, ...(editNames.get('u' + c.uid) || {}) }));
+    const total = localCount();
+    const models = geomPayload();
+    const join = `save-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;   // all of it one Ctrl+Z
+    const label = localEdits.stack.length === 1 ? localEdits.stack[0].label
+      : `edit ${total} objects`;
+    const btn = $('#btnSaveLevel');
+    if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+    try {
+      // spawn points and action positions first: each is its own small text write
+      let spawnsDone = 0;
+      const refused = [];        // one that is refused does not hold the others back (2026-12-27)
+      for (const [k, x] of [...localEdits.extra]) {
+        const r = await post(x.route, { ...x.body, join });
+        if (!r || r.ok === false) {
+          refused.push(`${x.label}: ${r?.error_text || r?.problem?.message || r?.error || 'refused'}`);
+          continue;
+        }
+        localEdits.extra.delete(k);
+        spawnsDone++;
+      }
+      if (refused.length) toast(`Not saved, kept here: ${refused.slice(0, 4).join('; ')}`, 'bad');
+      if (spawnsDone) { eventsFor = null; realSpawns.key = null; }
+      if (!changes.length && !localEdits.geom.size) {
+        if (refused.length) { if (spawnsDone) refreshHistory(); return false; }
+        localEdits.stack.length = 0; localEdits.where = null;
+        toast(`Saved ${spawnsDone} change(s)` + (why ? ` (${why})` : '') + '.', 'good');
+        if (level && localKey(level) === localKey(w)) await reloadLevel(true, false);
+        refreshHistory();
+        return true;
+      }
+      let res = { written: [] };
+      if (changes.length) {
+        res = await post('move', { archive: w.archive, manifest: w.manifest, area: w.area, changes, label, join,
+                                   grow: allowGrow, set: moveAsSet && !collisionAlone, alone: collisionAlone });
+        if (!res.applied) {
+          const bad = Object.entries(res.report || {}).filter(([, r]) => !r.fits);
+          toast(bad.length
+            ? `Not saved: ${bad[0][0]} needs ${bad[0][1].stored} bytes, its slot is ${bad[0][1].slot}. Tick "allow `
+              + 'files to grow" and Save Level again. Your moves are kept here.'
+            : 'Not saved: ' + (res.error || res.error_text || 'it did not fit') + '. Your moves are kept here.', 'bad');
+          return false;
+        }
+        for (const u of localEdits.pending.keys()) { homePos.delete(u); dirty.delete(u); }
+        localEdits.pending.clear();
+      }
+      // the models after the objects: collision made again may give the objects new numbers
+      let geo = null;
+      if (models.length) {
+        geo = await post('geom_moves', { archive: w.archive, manifest: w.manifest, area: w.area, label, join, moves: models });
+        if (geo.ok === false || geo.error) {
+          // what is left waiting is the models' moves: Ctrl+Z takes those back (with nothing to take back here it undid the
+          // last SAVED edit instead, and the refused move could not be got rid of)
+          localEdits.stack.length = 0;
+          localEdits.stack.push({ label: 'the model moves that could not be saved', snap: [], extra: [], markers: [], geom: new Map() });
+          toast(`Not saved: ${geo.error || geo.error_text || (geo.failed || []).slice(0, 3).join('; ') || 'the models could not be moved'}. `
+            + 'The model moves are kept here. Ctrl+Z takes them back.', 'bad');
+          return false;
+        }
+      }
+      localEdits.geom = new Map();
+      localEdits.stack.length = 0; localEdits.shown.clear(); if (!localEdits.extra.size) localEdits.where = null;
+      toast(`Saved ${[changes.length ? `${changes.length} object(s)` : '', geo && geo.models ? `${geo.models} model(s)` : '',
+        spawnsDone ? `${spawnsDone} marker(s)` : ''].filter(Boolean).join(', ') || 'your moves'}` + (why ? ` (${why})` : '')
+        + '. One Ctrl+Z takes it all back.', 'good');
+      if (geo && geo.left && geo.left.length)
+        toast(`${geo.left.length} moved piece(s) are leftovers of objects no longer in this level: the game does not show them, `
+          + 'so there was nothing to save for them.', 'warn');
+      if (geo && geo.failed && geo.failed.length)
+        toast(`${geo.failed.length} could not be moved: ${geo.failed.slice(0, 4).join('; ')}`, 'bad');
+      if (geo && geo.collision_note) toast(geo.collision_note, /not moved|not made|could not/i.test(geo.collision_note) ? 'warn' : 'good');
+      if (res.collision_note) toast(res.collision_note, /NOT moved|stayed/.test(res.collision_note) ? 'warn' : 'good');
+      if (level && localKey(level) === localKey(w)) await reloadLevel(true, !!res.reload || !!geo);
+      refreshHistory();
+      return true;
+    } catch (err) {
+      toast('Not saved: ' + err.message + '. Your moves are kept here.', 'bad');
+      return false;
+    } finally {
+      localEdits.saving = null;
+      localEdits.busy = false;
+      updateSaveLevelBtn();
+    }
+  })();
+  localEdits.saving = run;
+  updateSaveLevelBtn();
+  return run;
+}
+
+function updateSaveLevelBtn() {
+  noteEditNames();
+  const b = $('#btnSaveLevel');
+  const n = localCount();
+  if (b && !localEdits.saving) {
+    b.disabled = false;
+    b.textContent = n && saveAfterBuild ? `Saves after the build (${n})` : n ? `Save Level (${n})` : 'Save Level';
+    b.classList.toggle('primary', !!n);
+    b.title = n ? `${n} moved object(s) not written yet. Ctrl+S` : 'Nothing to save: every move is written. Ctrl+S';
+  }
+  const ub = $('#btnUndo');
+  if (ub && localEdits.stack.length) ub.disabled = false;
+  if (window.rdrRenderBuild && buildWaiting) window.rdrRenderBuild();   // (something not saved yet: Build can be pressed, it saves first)
+  const sv = $('#vpSaveLevel');
+  if (sv) {
+    sv.disabled = !!localEdits.saving;
+    sv.textContent = localEdits.saving ? 'Saving…' : n && saveAfterBuild ? `Saves after the build (${n})` : n ? `Save level (${n})` : 'Save level';
+    sv.style.color = n ? '#1a1206' : 'var(--fg-dim, #888)';
+    sv.style.background = n ? 'var(--gold)' : 'var(--sheet-a)';
+    sv.style.cursor = n ? 'pointer' : 'default';
+    sv.title = n ? `${n} change(s) kept in the app, not written yet: one save writes them all (Ctrl+S)`
+      : 'Nothing waiting: moves are kept in the app until you save (Ctrl+S)';
+  }
+}
+
+// ---- spawn points moved in the editor (Real spawns, AI spawn points): kept here too until Save Level
+function spawnKeyOf(n) {
+  const ev = n && n.event;
+  if (!ev) return null;
+  const d = ev.data || {};
+  if (ev.kind === 'real_spawn')
+    return d.kind === 'actb' ? `actb|${d.archive}|${d.file}|${d.action}|${d.cmd}`.toLowerCase()
+      : `aisp|${d.source}|${d.group}|${d.index}`.toLowerCase();
+  if (ev.kind === 'glow' && d.index != null) return `glow|${ev.source}|${d.index}`.toLowerCase();
+  if (ev.kind === 'spawn_point') return `aisp|${ev.source}|${ev.group}|${d.index}`.toLowerCase();
+  return null;
+}
+
+// a spawn marker (and its lines from the enemies it brings) drawn at a point
+function placeSpawnMarker(n, p) {
+  if (!n || !p) return;
+  n.pos = p.slice();
+  if (n.event?.data) n.event.data.pos = p.slice();
+  const o = meshes.get(n.uid);
+  // `p` is the file's number (a train car's own, on Railroaded): drawn with the layout's shift on top, like every
+  // other marker. Without it a dragged spawn dropped to the car-local spot near the world's middle (2026-12-18)
+  const lo = frameOffsetOf(n.uid);
+  if (o) {
+    o.position.set(p[0] + lo[0], p[1] + (o.userData.yOffset || 0) + lo[1], p[2] + lo[2]);
+    if (trackLayout) o.userData.base = [p[0], p[1] + (o.userData.yOffset || 0), p[2]];
+  }
+  for (const c of castGroup.children)
+    if (c.userData.castFor === n.uid) c.position.set(p[0] + lo[0], p[1] + lo[1], p[2] + lo[2]);
+  for (const l of n.event?.lines || []) {
+    const a = l.geometry.attributes.position;
+    a.setXYZ(1, p[0] + lo[0], p[1] + 0.05 + lo[1], p[2] + lo[2]);
+    a.needsUpdate = true;
+    l.geometry.computeBoundingSphere();
+    l.computeLineDistances();
+  }
+}
+
+function queueSpawnMove(n, pos) {
+  const key = spawnKeyOf(n);
+  if (!key || !level) return false;
+  const ev = n.event, d = ev.data || {};
+  let req;
+  if (ev.kind === 'real_spawn' && d.kind === 'actb') {
+    req = { route: 'spawn_position', body: { archive: level.archive, from: d.archive, file: d.file, action: d.action,
+                                             cmd: d.cmd, pos } };
+  } else {
+    const group = ev.kind === 'real_spawn' ? d.group : ev.group;
+    const source = ev.kind === 'real_spawn' ? d.source : ev.source;
+    req = { route: 'event_edit', body: { archive: level.archive, manifest: level.manifest, area: level.area,
+                                         kind: ev.kind === 'glow' ? 'glow' : 'aispt', op: 'move', source, group,
+                                         index: d.index, pos } };
+  }
+  const here = { archive: level.archive, manifest: level.manifest, area: level.area };
+  if (!localCount()) localEdits.where = here;
+  const sharing = level.nodes.filter((x) => x.event && spawnKeyOf(x) === key);
+  const label = `move ${n.name}`;
+  localEdits.stack.push({ label, snap: [],
+                          extra: [[key, localEdits.extra.get(key) || null]],
+                          markers: sharing.map((x) => [x.uid, (x.event.data?.pos || x.pos).slice()]) });
+  localEdits.extra.set(key, { ...req, label });
+  for (const x of sharing) placeSpawnMarker(x, pos);
+  updateSaveLevelBtn();
+  if (d.shared) toast('That action file is shared by every level (SWAT.DAT): Save Level changes it for all of them.', 'warn');
+  return true;
+}
+
+// ---- Real spawns: where the level's enemies really appear (route real_spawns, realspawn.py)
+const realSpawns = { key: null, data: null };
+
+async function loadRealSpawns(archive, gen) {
+  const key = archive;
+  try {
+    if (realSpawns.key !== key || !realSpawns.data) {
+      realSpawns.data = await api('real_spawns?archive=' + encodeURIComponent(archive));
+      realSpawns.key = key;
+    }
+    if (!level || level.archive !== archive || gen !== loadGen) return;
+    buildRealSpawns(realSpawns.data);
+    applyHidden();
+    renderObjectList();
+    renderLayers();
+  } catch (e) {
+    console.warn('real spawns:', e);
+  }
+}
+
+function buildRealSpawns(r) {
+  clearGroup(groups.realspawn);
+  level.nodes = level.nodes.filter((x) => !(x.event && x.event.kind === 'real_spawn'));
+  const marks = new Map();
+  const add = (key, data, en) => {
+    const m = marks.get(key) || { data, enemies: [] };
+    if (!m.enemies.includes(en)) m.enemies.push(en);
+    marks.set(key, m);
+  };
+  // who a table's spawns are for: its enemies, or for the player's own brain (t.player) the level's player spawns
+  const players = level.nodes.filter((x) => x.kind === 'spawn');
+  const owners = [];
+  for (const en of level.nodes)
+    if (en.kind === 'enemy') {
+      const t = (r.tables || {})[String(en.props?.Table || '').toLowerCase()];
+      if (t && !t.player) owners.push([en, t]);
+    }
+  for (const t of Object.values(r.tables || {}))
+    if (t.player) for (const sp of players) owners.push([sp, t]);
+  for (const [en, t] of owners) {
+    const nm = en.kind === 'spawn' ? 'Player' : (en.props?.Name || en.name);
+    for (const sp of t.spawns || []) {
+      if (sp.only && !sp.only.includes(nm)) continue;
+      for (const p of sp.points || [])
+        add(`aisp|${sp.source}|${sp.group}|${p.index}`.toLowerCase(),
+            { kind: 'aisp', source: sp.source, group: sp.group, index: p.index, pos: p.pos.slice(), heading: p.heading,
+              owner: p.owner, okind: p.kind, via: sp.via, points: sp.points.length }, en);
+    }
+    for (const mv of t.moves || [])
+      add(`actb|${mv.archive}|${mv.file}|${mv.action}|${mv.cmd}`.toLowerCase(), { kind: 'actb', ...mv, pos: mv.pos.slice() }, en);
+  }
+  // duel spots (realspawn._duels): the opponent on D<number>, the player on PlayerDuel
+  for (const du of r.duels || []) {
+    const who = du.player ? players
+      : level.nodes.filter((x) => x.kind === 'enemy' && String(x.props?.Name || x.name).toLowerCase() === String(du.opponent).toLowerCase());
+    for (const en of who)
+      for (const p of du.points || [])
+        add(`aisp|${du.source}|${du.group}|${p.index}`.toLowerCase(),
+            { kind: 'aisp', duel: du.number, source: du.source, group: du.group, index: p.index, pos: p.pos.slice(),
+              heading: p.heading, owner: p.owner, okind: p.kind, setup: du.setup, points: du.points.length }, en);
+  }
+  const mat = new THREE.MeshStandardMaterial({ color: KINDS.realspawn.color, roughness: 0.5, emissive: 0x401008 });
+  const lineMat = new THREE.LineDashedMaterial({ color: KINDS.realspawn.color, dashSize: 0.4, gapSize: 0.3,
+                                                transparent: true, opacity: 0.7 });
+  for (const [key, m] of marks) {
+    const d = m.data;
+    const names = [...new Set(m.enemies.map((e) => e.kind === 'spawn' ? 'Player' : (e.props?.Name || e.name)))];
+    const types = [...new Set(m.enemies.map((e) => e.kind === 'spawn' ? '@player'
+      : String(e.props?.Type || '').trim().toLowerCase()).filter(Boolean))];
+    const what = d.duel != null ? `duel ${d.duel} (${d.group})`
+      : d.kind === 'aisp'
+      ? `${d.group}${d.points > 1 ? ' #' + (d.index + 1) : ''}`
+      : `${d.name || 'action ' + (d.action + 1)} (${d.teleport ? 'teleport' : 'position'})`;
+    const n = addEventNode('realspawn', `${names.slice(0, 3).join(', ')}${names.length > 3 ? ` +${names.length - 3}` : ''} → ${what}`,
+      d.pos.slice(), { source: d.kind === 'aisp' ? d.source : d.file, kind: 'real_spawn', data: d, key,
+                       enemies: names, types, lines: [] });
+    if (d.kind === 'aisp') n.frame = frameOfOwner(d.owner, d.okind);
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(0.32, 1.1, 6), mat);
+    cone.rotation.x = Math.PI;                  // points down at the spot
+    cone.userData.yOffset = 0.6;
+    cone.position.set(d.pos[0], d.pos[1] + 0.6, d.pos[2]);
+    tagEvent(cone, n, PICK_MARKER);
+    groups.realspawn.add(cone);
+    for (const en of m.enemies) {
+      const from = meshes.get(en.uid);
+      if (!from) continue;
+      const a = from.position;
+      if (Math.hypot(a.x - d.pos[0], a.z - d.pos[2]) < 0.75) continue;
+      const g = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(a.x, a.y, a.z),
+        new THREE.Vector3(d.pos[0], d.pos[1] + 0.05, d.pos[2])]);
+      const l = new THREE.Line(g, lineMat);
+      l.computeLineDistances();
+      l.userData.noPick = true;
+      groups.realspawn.add(l);
+      n.event.lines.push(l);
+    }
+  }
+  castRealSpawns();
+  if (levelEvents?.frames?.length && !levelEvents.error) applyTrackLayout();
+}
+
+// the characters drawn where they really appear too (View settings > Characters; 2026-12-18, asked): the cast's
+// models (loadCast keeps them by type), the first character of each real spawn standing on it
+let castByType = null, castPlayerType = null;
+function castRealSpawns() {
+  for (const m of [...castGroup.children]) if (m.userData.castReal) castGroup.remove(m);
+  if (!castGroup.visible || !castByType || !level) return;
+  for (const n of level.nodes) {
+    if (!(n.event && n.event.kind === 'real_spawn') || !n.pos) continue;
+    const t = (n.event.types || [])[0];
+    const hit = castByType.get(t === '@player' ? castPlayerType : t);
+    if (!hit) continue;
+    const m = new THREE.Mesh(hit.geo, hit.mat);
+    m.position.set(n.pos[0], n.pos[1], n.pos[2]);
+    const h = n.event.data?.heading;
+    if (h != null) m.rotation.y = THREE.MathUtils.degToRad(+h);
+    m.userData.castFor = n.uid;
+    m.userData.castReal = true;
+    castGroup.add(m);
+  }
+}
+
+addEventListener('beforeunload', (e) => {
+  if (localCount()) { e.preventDefault(); e.returnValue = ''; }
+});
 
 // A model made of several drawn pieces (a water tower: legs, tank, trough,
 // water) moves as ONE thing: the server adds the pieces that sit inside the
@@ -3822,7 +5361,21 @@ function renderLayers() {
     + 'undo step. Shared shells (bound_bound_grp_*) are left alone.';
   lk.append(lkbox, lklab);
   vbox.append(lk);
+  vbox.append(zmToolButtons());
   const gr = el('label');
+  if (0) {
+  const syncB = el('button', 'ghost', 'Sync models to their collision');
+  syncB.title = 'Moves each selected model onto its own collision shell (its middle over the shell\'s, bottoms level) -- '
+    + 'after moving the shells into place. The shells stay; one Ctrl+Z undoes it.';
+  syncB.style.cssText = 'font-size:11px;margin-top:3px';
+  syncB.onclick = () => syncModelsToCollision();
+  const doorB = el('button', 'ghost', 'Make it a zombie door…');
+  doorB.title = 'The selected model becomes a door the player buys open in the Zombies modes ($1000; set its price below): '
+    + 'its own model, at its place and size, swinging open when bought -- the model itself is taken out of the level.';
+  doorB.style.cssText = 'font-size:11px;margin-top:3px;margin-left:4px';
+  doorB.onclick = () => modelToDoor();
+  vbox.append(syncB, doorB);
+  }
   gr.style.cssText = 'display:flex;align-items:center;gap:5px;margin-top:3px';
   const grbox = el('input');
   grbox.type = 'checkbox';
@@ -3848,6 +5401,17 @@ function renderLayers() {
   nsel.style.flex = '1';
   nav.append(nsel);
   vbox.append(nav);
+  // Fly speed: one factor for this view, Level > Cutscenes and the Animations tab (flycam.js reads it too)
+  const sp = el('div', 'field');
+  sp.append(el('label', null, 'Fly speed'));
+  const spr = el('input');
+  spr.type = 'range'; spr.min = '0.25'; spr.max = '4'; spr.step = '0.25'; spr.style.flex = '1';
+  spr.value = String(flySpeed());
+  const spv = el('span', 'muted', flySpeed() + '×');
+  spr.oninput = () => { try { localStorage.setItem('rdr.flySpeed', spr.value); } catch {} spv.textContent = spr.value + '×'; };
+  sp.title = 'How fast W A S D, Q and E move the camera here, in Cutscenes and in Animations';
+  sp.append(spr, spv);
+  vbox.append(sp);
   vbox.append(el('div', 'muted',
     'WASD moves · Q/E down/up · Shift faster · drag to look'));
 
@@ -3944,6 +5508,27 @@ function renderLayers() {
     tl.prepend(tcb);
     tw.append(tl);
     vbox.append(tw);
+    if (frames.some((f) => f.kind === 'train_car' || f.kind === 'vehicle')) {
+      const vw = el('div', 'field');
+      vw.style.marginTop = '6px';
+      const vs = document.createElement('select');
+      for (const [v, t] of [['all', 'Everything'], ['map', 'Map edit view (no train)'],
+                            ['train', 'Train edit view (the train only)']]) {
+        const o = document.createElement('option'); o.value = v; o.textContent = t; vs.append(o);
+      }
+      vs.value = trackView;
+      vs.onchange = () => setTrackView(vs.value);
+      vs.title = 'Show and click only the map, or only the train and what rides it';
+      vw.append(el('label', null, 'Show'), vs);
+      vbox.append(vw);
+    }
+    if (levelEvents.track) {
+      const tb = el('button', null, 'Track…');
+      tb.title = 'The order this level lays its pieces in, its sets, how fast it moves, and copies of a piece to make your own';
+      tb.style.marginTop = '6px';
+      tb.onclick = () => openTrackWindow();
+      vbox.append(tb);
+    }
     const note = el('div', 'muted');
     note.style.cssText = 'font-size:11px;margin-top:3px;line-height:1.55';
     note.textContent =
@@ -4260,6 +5845,150 @@ function applyHidden() {
     o.visible = byPass && !hiddenChunks.has(d.chunk)
                 && !deletedChunks.has(d.chunk);
   }
+  applyTrackView();
+}
+
+// Train edit view / Map edit view: hide the other side (after the eyes and switches, so it only ever hides more)
+function riderFrames() {
+  return new Set((levelEvents?.frames || []).filter((f) => f.kind === 'train_car' || f.kind === 'vehicle')
+    .map((f) => f.id));
+}
+function applyTrackView() {
+  const riders = riderFrames();
+  const view = riders.size ? trackView : 'all';
+  const out = (frame) => view === 'map' ? riders.has(frame) : view === 'train' ? !riders.has(frame) : false;
+  for (const [uid, obj] of meshes) { const n = nodeOf(uid); if (n && out(n.frame)) obj.visible = false; }
+  for (const o of [...renderGroup.children, ...instanceGroup.children]) if (out(o.userData.frame)) o.visible = false;
+  // groups no one else hides: hidden here and shown again here
+  for (const o of [...standInGroup.children, ...vehiclePartGroup.children, ...castGroup.children]) {
+    let frame = o.userData.frame;
+    if (o.userData.castFor != null) { const n = nodeOf(o.userData.castFor); frame = n ? n.frame : null; }
+    if (out(frame)) { if (!o.userData.tvHid) { o.userData.tvHid = true; o.userData.tvWas = o.visible; } o.visible = false; }
+    else if (o.userData.tvHid) { o.visible = o.userData.tvWas; o.userData.tvHid = false; }
+  }
+}
+// Track… (2026-12-19): a track level's .til and .znv -- its sets (entry piece, the pieces that loop, exit piece), each
+// set's order, and the speed. Action command 1527 ("next set") in a script moves the level on to the next set.
+function openTrackWindow() {
+  const tr = levelEvents && levelEvents.track;
+  if (!tr) return;
+  const arc = level.archive, short = (n) => n.split('_tile_').pop();
+  const sets = tr.sets.map((x) => ({ random: x.random, pieces: x.pieces.slice() })), speeds = { ...tr.speeds };
+  let scripted = null, speedsOpen = false;
+  const back = el('div');
+  back.style.cssText = 'position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+  const box = el('div');
+  box.id = 'trackWin';
+  box.style.cssText = 'background:var(--panel,#1c2128);border:1px solid #444;border-radius:8px;padding:14px;width:820px;max-width:94vw;max-height:88vh;overflow:auto';
+  back.append(box); document.body.append(back);
+  const close = () => back.remove();
+  back.onmousedown = (e) => { if (e.target === back) close(); };
+  const draw = () => {
+    box.innerHTML = '';
+    box.append(el('h3', null, 'Track: ' + tr.file));
+    const p = el('p', 'muted', 'The level keeps five pieces laid out and adds one ahead each time you pass a seam. In a set, '
+      + 'the first piece is laid once on the way in and the last once on the way out; the ones between repeat. The last piece of a '
+      + 'set is the first of the next. A script moves on to the next set with action command 1527 (Logic › AI Action).');
+    p.style.marginTop = '0'; box.append(p);
+    const pick = (cur, on) => {
+      const sl = el('select');
+      for (const t of tr.tiles) { const o = el('option', null, short(t)); o.value = t; sl.append(o); }
+      sl.value = tr.tiles.find((t) => t.toLowerCase() === cur.toLowerCase()) || cur; sl.onchange = () => on(sl.value); return sl;
+    };
+    sets.forEach((st, k) => {
+      const sec = el('div'); sec.style.cssText = 'border:1px solid #3a3f47;border-radius:6px;padding:8px;margin-bottom:8px';
+      const head = el('div'); head.style.cssText = 'display:flex;gap:8px;align-items:center;margin-bottom:6px';
+      const rs = el('select');
+      for (const [v, t] of [[0, 'in this order'], [1, 'at random'], [2, 'at random, no repeats close together']]) { const o = el('option', null, t); o.value = v; rs.append(o); }
+      rs.value = st.random; rs.onchange = () => { st.random = +rs.value; };
+      const del = el('button', null, 'Remove set'); del.disabled = sets.length < 2;
+      del.onclick = () => { sets.splice(k, 1); if (k && sets[k]) sets[k].pieces[0] = sets[k - 1].pieces.at(-1); draw(); };
+      head.append(el('b', null, `Set ${k + 1}`), el('span', 'dim', 'the pieces between come'), rs, del); sec.append(head);
+      const row = el('div'); row.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center';
+      st.pieces.forEach((pc, i) => {
+        const first = i === 0, last = i === st.pieces.length - 1;
+        const c = el('span'); c.style.cssText = 'display:inline-flex;align-items:center;gap:3px;padding:3px 5px;border-radius:4px;background:' + (first || last ? '#4a3a20' : '#2a3038');
+        const sl = pick(pc, (v) => { st.pieces[i] = v; if (last && sets[k + 1]) sets[k + 1].pieces[0] = v; if (first && k) sets[k - 1].pieces[sets[k - 1].pieces.length - 1] = v; draw(); });
+        c.append(el('span', 'dim', first ? 'in' : last ? 'out' : String(i)), sl);
+        if (!first && !last) {
+          const b = (t, title, fn, off) => { const x = el('button', null, t); x.title = title; x.style.padding = '0 5px'; x.disabled = !!off; x.onclick = () => { fn(); draw(); }; return x; };
+          c.append(b('◀', 'Earlier', () => { [st.pieces[i - 1], st.pieces[i]] = [st.pieces[i], st.pieces[i - 1]]; }, i === 1),
+            b('▶', 'Later', () => { [st.pieces[i + 1], st.pieces[i]] = [st.pieces[i], st.pieces[i + 1]]; }, i === st.pieces.length - 2),
+            b('✕', 'Take it out', () => st.pieces.splice(i, 1), st.pieces.length < 4));
+        }
+        row.append(c);
+      });
+      const add = el('button', null, '+ piece'); add.title = 'Another piece before the exit'; add.onclick = () => { st.pieces.splice(st.pieces.length - 1, 0, st.pieces[Math.max(0, st.pieces.length - 2)]); draw(); };
+      row.append(add); sec.append(row); box.append(sec);
+    });
+    const ad = el('button', null, '+ Add a set'); ad.onclick = () => { const l = sets.at(-1); sets.push({ random: l.random, pieces: [l.pieces.at(-1), ...l.pieces.slice(1)] }); draw(); };
+    box.append(ad);
+    const sp = el('div'); sp.style.cssText = 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0';
+    const names = { Velocity0: 'Speed (m/s)', Velocity1: 'Second speed (m/s)', VelApproachRate: 'How quickly it changes speed' };
+    for (const key of Object.keys(speeds)) {
+      const inp = el('input'); inp.type = 'number'; inp.step = '0.5'; inp.min = 0; inp.max = 60; inp.style.width = '70px'; inp.value = speeds[key]; inp.dataset.k = key;
+      inp.oninput = () => { const v = parseFloat(inp.value); if (Number.isFinite(v)) speeds[key] = v; };
+      const l = el('label', null, (names[key] || key) + ' '); l.append(inp); sp.append(l);
+    }
+    if (!Object.keys(speeds).length) sp.append(el('span', 'dim', 'The speed of this level comes from its stagecoach, not the track.'));
+    box.append(sp);
+    if (scripted && scripted.length) {
+      const d = el('details'); d.open = speedsOpen; d.ontoggle = () => { speedsOpen = d.open; };
+      d.append(el('summary', null, `Speeds its scripts set (${scripted.length}): these win over the numbers above`));
+      const all = el('div'); all.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0';
+      const k = el('input'); k.type = 'number'; k.step = '0.1'; k.min = '0.1'; k.value = 1; k.style.width = '60px';
+      const ap = el('button', null, 'Multiply them all'); ap.onclick = () => { const f = parseFloat(k.value); if (f > 0) { for (const x of scripted) x.speed = +(x.speed * f).toFixed(3); draw(); } };
+      all.append(k, ap); d.append(all);
+      const tb = el('div'); tb.style.cssText = 'display:grid;grid-template-columns:1fr auto auto auto;gap:3px 10px;align-items:center;font-size:12px';
+      for (const x of scripted) {
+        const i = el('input'); i.type = 'number'; i.step = '0.5'; i.min = 0; i.max = 120; i.value = x.speed; i.style.width = '70px';
+        i.oninput = () => { const v = parseFloat(i.value); if (Number.isFinite(v)) x.speed = v; };
+        tb.append(el('span', null, x.file.replace(/\.actb$/i, '')), el('span', 'dim', 'train ' + (x.train + 1)), el('span', 'dim', x.how), i);
+      }
+      d.append(tb); d.style.marginBottom = '12px'; box.append(d);
+    }
+    const cp = el('div'); cp.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px';
+    let from = tr.tiles[0]; const nm = el('input'); nm.placeholder = 'new name (mine01)'; nm.maxLength = 8; nm.style.width = '130px';
+    const go = el('button', null, 'Copy'); go.title = 'A piece of your own with the same seams, rails and collision: change its scenery in the 3D editor, then put it in a set';
+    go.onclick = async () => {
+      const r = await post('track_copy', { archive: arc, area: level.area || null, piece: from, name: nm.value.trim() }).catch((e) => ({ error_text: e.message }));
+      if (!r.ok) return toast(r.error_text, 'bad');
+      toast(`${nm.value.trim()} is in this level's pieces now. Pick it in a set to use it.`, 'good'); tr.tiles.push(from.replace(/_tile_.*/i, '_tile_' + nm.value.trim())); trackDirty = true; draw();
+    };
+    cp.append(el('span', null, 'Copy the piece'), pick(from, (v) => { from = v; }), el('span', null, 'as'), nm, go); box.append(cp);
+    const foot = el('div'); foot.style.cssText = 'display:flex;gap:8px;justify-content:flex-end';
+    const no = el('button', null, 'Close'); no.onclick = () => { close(); if (trackDirty) { eventsFor = null; reloadLevel(true, false); } };
+    const ok = el('button', 'primary', 'Save track');
+    ok.onclick = async () => {
+      const r = await post('track_set', { archive: arc, area: level.area || null, sets, speeds,
+        script_speeds: (scripted || []).filter((x) => x.speed !== x.was).map((x) => ({ file: x.file, n: x.n, speed: x.speed })) }).catch((e) => ({ error_text: e.message }));
+      if (!r.ok) return toast(r.error_text, 'bad');
+      toast(r.written.length ? 'Track saved: ' + r.written.join(', ') : 'Nothing changed.', 'good');
+      close(); eventsFor = null; refreshHistory(); reloadLevel(true, false);
+    };
+    foot.append(no, ok); box.append(foot);
+  };
+  let trackDirty = false;
+  draw();
+  api('track_speeds?archive=' + encodeURIComponent(arc)).then((r) => {
+    scripted = (r.speeds || []).map((x) => ({ ...x, was: x.speed })); if (back.isConnected) draw();
+  }).catch(() => {});
+}
+function setTrackView(v) {
+  trackView = v || 'all';
+  try { localStorage.setItem('rdr.trackView', trackView); } catch {}
+  applyHidden();
+  if (selected != null) { const n = nodeOf(selected); if (n && meshes.get(selected) && !meshes.get(selected).visible) select(null); }
+  // look at what is left: the train's lane or the track
+  const riders = riderFrames();
+  if (trackView !== 'all' && riders.size) {
+    const box = new THREE.Box3();
+    for (const o of renderGroup.children) {
+      if (!o.visible || BACKDROP.test(o.userData.render?.name || '')) continue;
+      if ((trackView === 'train') === riders.has(o.userData.frame)) box.expandByObject(o);
+    }
+    if (!box.isEmpty()) frameLevel({ min: box.min.toArray(), max: box.max.toArray() });
+  }
 }
 
 // Surfaces whose last placement node you deleted.
@@ -4338,7 +6067,7 @@ function outlinerGroups(filter) {
   };
 
   for (const n of (level?.nodes || [])) {
-    if (!groups[n.kind]?.visible) continue;
+    if (!groups[n.kind]?.visible && n.uid !== listAlso) continue;
     if (!match(n)) continue;
     if (outMode === 'file') {
       add(n.source || '(no file)', { label: n.source || '(no file)',
@@ -4388,6 +6117,35 @@ function outlinerGroups(filter) {
     return a.label.localeCompare(b.label);
   });
   return arr;
+}
+
+// the selected thing's row in the Objects list, or null
+function listRow() {
+  const list = $('#objList');
+  if (zmSel) return list.querySelector(`.row[data-zm="${zmKey(zmSel.userData.zm)}"]`);
+  if (selected != null) return list.querySelector(`.row[data-uid="${selected}"]`);
+  return chunkSel != null ? list.querySelector(`.row[data-chunk="${chunkSel}"]`) : null;
+}
+let listAlso = null;        // an object listed although its layer is off (its model was clicked: revealInList)
+function revealInList() {
+  if (!zmSel && selected == null && chunkSel == null) { toast('Select an object first.', 'warn'); return; }
+  let row = listRow();
+  if (!row) {
+    listAlso = selected;
+    const open = () => {
+      const g = outlinerGroups($('#objFilter').value.trim().toLowerCase())
+        .find((x) => x.nodes.some((n) => n.uid === selected) || (selected == null && x.chunks.some((m) => m.chunk === chunkSel)));
+      collapsedSources.delete(zmSel ? '__zombies' : g ? g.key : '');
+      renderObjectList();
+      return listRow();
+    };
+    row = open();
+    if (!row && $('#objFilter').value) { $('#objFilter').value = ''; row = open(); }
+  }
+  if (!row) { toast('It has no row in the Objects list.', 'warn'); return; }
+  row.scrollIntoView({ block: 'center' });
+  row.animate([{ background: 'rgba(224,160,64,0.75)' }, { background: 'rgba(224,160,64,0.75)', offset: 0.4 }, { background: 'rgba(224,160,64,0)' }],
+    { duration: 1400 });
 }
 
 function eyeButton(hidden, onToggle) {
@@ -4456,6 +6214,7 @@ function renderObjectList() {
         ? 'Grouped by module.'
         : 'Grouped by file.';
 
+  zmObjectRows(box, filter);
   if (!gs.length) {
     // "Nothing matches" is the wrong answer when the thing IS there but its
     // layer is off -- so check before saying it.
@@ -4537,7 +6296,8 @@ function renderObjectList() {
     }
 
     for (const m of g.chunks) {
-      const row = el('div', 'row child');
+      const row = el('div', 'row child' + (selected == null && chunkSel === m.chunk ? ' sel' : ''));
+      row.dataset.chunk = m.chunk;
       const d = el('span', 'dot');
       d.style.background = '#9a9a9a';
       row.append(d, el('span', 'nm', m.name || `chunk ${m.chunk}`),
@@ -4552,6 +6312,73 @@ function renderObjectList() {
       row.ondblclick = () => focusChunk(m.chunk);
       box.append(row);
     }
+  }
+}
+
+// The Zombies map's pieces in the Objects list (2026-12-24, the user: "Zombie related objects currently don't show in
+// the Objects list"): windows, spawns, doors / debris, wall buys, mystery boxes, perk machines, ambience zones and the
+// open-ground spawns, as drawn in the view. Click selects one as a click on it in the view does (its handle on it);
+// double click looks at it; the eye hides it (and keeps clicks off it); Delete takes the selected one away.
+function zmObjectRows(box, filter) {
+  if (!zmShowdown() || !zmData) return;
+  const order = ['window', 'spawn', 'door', 'wall', 'box', 'shieldtable', 'shieldpart', 'trap', 'ending', 'boss', 'perk', 'amb', 'climb', 'ladder', 'open'];
+  // (a climb: one row, its bottom end selected by it -- its top is clicked in the view or picked in the Zombies section)
+  const items = zmGroup.children.filter((c) => c.userData.zm && !(c.userData.zm.kind === 'climb' && c.userData.zm.end))
+    .map((c) => ({ g: c, z: c.userData.zm, name: zmName(c.userData.zm) }))
+    .filter((it) => !filter || it.name.toLowerCase().includes(filter) || 'zombies'.includes(filter))
+    .sort((a, b) => (order.indexOf(a.z.kind) - order.indexOf(b.z.kind)) || (a.z.i - b.z.i) || ((a.z.k || 0) - (b.z.k || 0)));
+  if (!items.length) return;
+  const KEY = '__zombies';
+  const open = !collapsedSources.has(KEY);
+  const head = el('div', 'row srchead');
+  const allHidden = items.every((it) => zmHidden.has(zmKey(it.z)));
+  head.append(el('span', 'chev', open ? '▾' : '▸'));
+  const dot = el('span', 'dot');
+  dot.style.background = '#55dd77';
+  head.append(dot, el('span', 'nm', 'Zombies map'), el('span', 'tag', String(items.length)));
+  head.append(eyeButton(allHidden, () => {
+    for (const it of items) allHidden ? zmHidden.delete(zmKey(it.z)) : zmHidden.add(zmKey(it.z));
+    zmDraw();
+  }));
+  head.title = 'This map\'s Zombies pieces (both player counts share them). Edit them in the Zombies section.';
+  head.onclick = () => {
+    if (open) collapsedSources.add(KEY); else collapsedSources.delete(KEY);
+    renderObjectList();
+  };
+  box.append(head);
+  if (!open) return;
+  const col = { window: '#ffb347', spawn: '#55dd77', door: '#6b4423', wall: '#e8e2c8', box: '#3a2a1a', shieldtable: '#8890a0', shieldpart: '#c0c8d8', trap: '#d8b030', ending: '#ffd24a', boss: '#b04030', amb: '#40a0e0',
+                climb: '#ffa040', ladder: '#ffe060', open: '#3fbf5f' };
+  for (const it of items) {
+    const key = zmKey(it.z);
+    const row = el('div', 'row child' + (zmSel && zmKey(zmSel.userData.zm) === key ? ' sel' : ''));
+    row.dataset.zm = key;
+    const d = el('span', 'dot');
+    d.style.background = it.z.kind === 'perk' ? '#' + (ZM_PERK_COL[it.z.perk.kind] || 0xcccccc).toString(16).padStart(6, '0')
+      : (col[it.z.kind] || '#888');
+    row.append(d, el('span', 'nm', it.name), el('span', 'tag', it.z.kind === 'perk' ? 'perk machine' : 'zombies'));
+    row.append(eyeButton(zmHidden.has(key), () => {
+      zmHidden.has(key) ? zmHidden.delete(key) : zmHidden.add(key);
+      if (zmHidden.has(key) && zmSel && zmKey(zmSel.userData.zm) === key) { zmSel = null; zmBaked = []; gizmo.detach(); }
+      zmDraw();
+    }));
+    row.onclick = () => {
+      const g = zmGroup.children.find((c) => c.userData.zm && zmKey(c.userData.zm) === key);
+      if (!g) return;
+      if (g.visible === false) { toast('It is hidden: click its eye to show it first', 'warn'); return; }
+      zmSelect(g);
+    };
+    row.ondblclick = () => {
+      const g = zmGroup.children.find((c) => c.userData.zm && zmKey(c.userData.zm) === key);
+      if (!g) return;
+      const p = g.getWorldPosition(new THREE.Vector3());
+      const dir = camera.position.clone().sub(controls.target).normalize();
+      if (dir.lengthSq() < 1e-6) dir.set(0.6, 0.5, 0.6).normalize();
+      controls.target.set(p.x, p.y + 1, p.z);
+      camera.position.copy(controls.target).add(dir.multiplyScalar(8));
+      controls.update();
+    };
+    box.append(row);
   }
 }
 
@@ -4716,6 +6543,9 @@ function showInspectorChunk(chunk) {
   chunkSel = chunk;
   worldSel = worldTargetForChunk(chunk);
   if (worldSel) {
+    worldSel.set = { chunks: [chunk], nodes: [], left: 0, centre: worldSel.centre, drawn: [worldSel.mesh], mesh: worldSel.mesh,
+                     chunk, name: worldSel.name };
+    gizmoRings();
     worldAnchor.position.copy(worldSel.centre);
     gizmo.attach(worldAnchor);
   }
@@ -4735,6 +6565,7 @@ function showInspectorChunk(chunk) {
   why.textContent =
     'Unassigned surface. Move, turn, scale and recolour only.';
   box.append(why);
+  if (/^zone_/i.test(rec.name || '')) renderSkybox(box, { kind: 'zone', name: rec.name });   // (Apply skybox here too)
 
   const bar = el('div');
   bar.style.cssText = 'display:flex;gap:6px;margin-bottom:4px';
@@ -4764,7 +6595,7 @@ function shapeKey(chunk) {
 function shapeOf(chunk) {
   const k = shapeKey(chunk);
   if (!shapeState.has(k))
-    shapeState.set(k, { tx: 0, ty: 0, tz: 0, s: 1, rot: 0 });
+    shapeState.set(k, { tx: 0, ty: 0, tz: 0, s: 1, rot: 0, rx: 0, rz: 0 });
   return shapeState.get(k);
 }
 
@@ -4794,6 +6625,7 @@ async function applyShape(chunk, label) {
   const t = shapeOf(chunk);
   const ops = [];
   if (t.s !== 1) ops.push({ op: 'scale', x: t.s });
+  if (t.rx || t.rz) ops.push({ op: 'tilt', x: t.rx || 0, z: t.rz || 0 });
   if (t.rot) ops.push({ op: 'rotate_y', deg: t.rot });
   if (t.tx || t.ty || t.tz)
     ops.push({ op: 'translate', x: t.tx, y: t.ty, z: t.tz });
@@ -5112,7 +6944,14 @@ function cc() {
   scene.add(g);
   const giz = new TransformControls(camera, renderer.domElement);
   giz.setSize(0.9);
-  giz.addEventListener('dragging-changed', (e) => { controls.enabled = !e.value; });
+  giz.addEventListener('dragging-changed', (e) => {
+    controls.enabled = !e.value;
+    const sp = window.__cc.spline;
+    if (!sp) return;
+    if (e.value) ccSplineStep();                       // one Ctrl+Z a drag
+    else if (sp.undo.length && ccSamePoints(sp.undo[sp.undo.length - 1], sp.verts)) sp.undo.pop();
+    if (!e.value) { updateSaveLevelBtn(); renderCollCreator(); }
+  });
   giz.addEventListener('objectChange', () => ccGizmoMoved());
   scene.add(giz);
   window.__cc = {
@@ -5359,8 +7198,12 @@ function ccGizmoMoved() {
     s.shellVerts[i].copy(o.position);
     ccShellPreview();
   } else if (o.userData.ccOf === 'spline' && s.spline) {
-    s.spline.verts[i].copy(o.position);
-    s.spline.moved.add(i);
+    const sp = s.spline, d = o.position.clone().sub(sp.verts[i]);
+    for (const k of new Set([...sp.sel, i])) {         // every picked point goes along
+      sp.verts[k].add(d);
+      s.handles[k].copy(sp.verts[k]);
+      ccCloudMoved(k);
+    }
     ccSplinePreview();
   }
 }
@@ -5618,6 +7461,14 @@ function ccClick(e) {
   }
   if (s.handles.length) {
     const i = ccPickHandle(e);
+    if (s.spline) {
+      if (i >= 0) { ccSplinePick(i, e.shiftKey || e.ctrlKey); return true; }
+      if (e.shiftKey) { ccSplineAdd(e); return true; }
+      if (ccOnSpline(e) >= 0) return true;
+      // anywhere else: out of the points, and the click selects what it hit
+      ccEndSpline();
+      return false;
+    }
     if (i >= 0) { ccActivateHandle(i); return true; }
     return s.tool === 'corners';
   }
@@ -5895,9 +7746,12 @@ function ccAddPointClick(e) {
 
 // ----------------------------------------------------- spline points
 //
-// T on a selected spline: a handle on each point, dragged with the arrows,
-// written with Save points (route vertex_move -> Level.set_vertex; Ctrl+Z).
+// Tab (or T) on a selected spline: a handle on each point. Click one (Shift: several), drag its arrows, Shift+click beside
+// them adds one, Del or X takes
+// the picked ones out, Ctrl+Z takes the last of it back. Tab, Esc or a click on anything else leaves: the new points are
+// kept in the editor until Save Level (route verts_set); Cancel drops them. (2026-12-27, the user's.)
 // A spline's points are world positions offset by its node's position.
+var CC_PICKED_MAT = new THREE.PointsMaterial({ color: 0xff4040, size: 13, sizeAttenuation: false, depthTest: false });
 var CC_SPLINE_MAT = new THREE.LineBasicMaterial({ color: 0xffb040, depthTest: false });
 
 function ccSplinePoints() {
@@ -5907,16 +7761,111 @@ function ccSplinePoints() {
   if (n.readonly) { toast(n.name + ' cannot be edited here.', 'bad'); return true; }
   ccClearDraft();
   ccEndShell(false);
-  const base = n.pos || [0, 0, 0];
-  s.spline = { uid: n.uid, name: n.name, base: [...base],
-    verts: n.verts.map((v) => new THREE.Vector3(v[0] + base[0], v[1] + base[1], v[2] + base[2])),
-    moved: new Set(), line: null };
+  const p = n.pos || [0, 0, 0], lo = frameOffsetOf(n.uid), base = p.map((v, k) => v + (lo[k] || 0));
+  const verts = n.verts.map((v) => new THREE.Vector3(v[0] + base[0], v[1] + base[1], v[2] + base[2]));
+  s.spline = { uid: n.uid, name: n.name, base, verts, was: verts.map((v) => v.clone()), sel: new Set(), undo: [], line: null, marks: null };
   ccMakeHandles(s.spline.verts, 'spline');
   s.tool = 'corners';
+  gizmo.detach();
   ccSplinePreview();
-  toast(`Click a point of ${n.name}, then drag its arrows. Save points writes the spline.`, 'good');
+  toast(`${n.name}: click a point (Shift: several), drag it, or Del to take it out. Shift+click beside them adds one. Tab or a click elsewhere: done.`, 'good');
   renderCollCreator();
   return true;
+}
+const ccSamePoints = (a, b) => a.length === b.length && a.every((v, i) => v.distanceToSquared(b[i]) < 1e-10);
+function ccSplineChanged() { const sp = window.__cc?.spline; return !!sp && !ccSamePoints(sp.was, sp.verts); }
+function ccSplineStep() { const sp = cc().spline; sp.undo.push(sp.verts.map((v) => v.clone())); }
+function ccSplineRedraw() {
+  const s = cc();
+  ccMakeHandles(s.spline.verts, 'spline');
+  ccSplinePreview();
+  updateSaveLevelBtn();
+  renderCollCreator();
+}
+function ccSplinePick(i, more) {
+  const s = cc(), sp = s.spline;
+  if (more && sp.sel.has(i)) sp.sel.delete(i);
+  else { if (!more) sp.sel.clear(); sp.sel.add(i); }
+  const on = sp.sel.has(i) ? i : [...sp.sel][sp.sel.size - 1];
+  if (on === undefined) { if (s.activeHandle) { s.group.remove(s.activeHandle); s.activeHandle = null; } s.giz.detach(); }
+  else ccActivateHandle(on);
+  ccSplinePreview();
+  renderCollCreator();
+}
+function ccSplineDelete() {
+  const s = cc(), sp = s.spline;
+  if (!sp.sel.size) { toast('Click a point of the spline first (Shift+click: several).', 'warn'); return; }
+  const least = Math.min(2, sp.was.length);
+  if (sp.verts.length - sp.sel.size < least) {
+    toast(least === 2 ? 'A spline needs two points at least.' : 'This spline has only the one point.', 'warn');
+    return;
+  }
+  ccSplineStep();
+  const n = sp.sel.size;
+  sp.verts = sp.verts.filter((_v, i) => !sp.sel.has(i));
+  sp.sel.clear();
+  ccSplineRedraw();
+  toast(`${n} point(s) taken out, ${sp.verts.length} left. Ctrl+Z puts ${n === 1 ? 'it' : 'them'} back.`, 'good');
+}
+function ccSplineUndo() {       // -> false: nothing here to take back
+  const sp = cc().spline;
+  if (!sp.undo.length) return false;
+  sp.verts = sp.undo.pop();
+  sp.sel.clear();
+  ccSplineRedraw();
+  return true;
+}
+// Shift+click (2026-12-27, the user: "With the spline editor, add the option of in edit mode, Shift Click to add a new spline
+// point"): on the line, a point right there; on the level, a point where it was clicked -- on from the end that is picked,
+// else into the leg nearest to it, or on from the end if that is nearest. The new one is picked, so the next goes on from it.
+function ccSplineAdd(e) {
+  const s = cc(), sp = s.spline;
+  let p, at = -1;                               // (at: its place in the row)
+  const leg = ccOnSpline(e);
+  if (leg >= 0) {
+    const r = renderer.domElement.getBoundingClientRect();
+    ptr.x = ((e.clientX - r.left) / r.width) * 2 - 1;
+    ptr.y = -((e.clientY - r.top) / r.height) * 2 + 1;
+    ray.setFromCamera(ptr, camera);
+    p = new THREE.Vector3();
+    ray.ray.distanceSqToSegment(sp.verts[leg], sp.verts[leg + 1], null, p);
+    at = leg + 1;
+  } else {
+    const hit = surfacePoint(e, true);
+    if (!hit) { toast('Aim at a surface or at the line: the new point goes where you click.'); return; }
+    p = hit.clone ? hit.clone() : new THREE.Vector3(...hit);
+    const n = sp.verts.length, one = sp.sel.size === 1 ? [...sp.sel][0] : -1;
+    if (n === 1 || one === n - 1) at = n;
+    else if (one === 0) at = 0;
+    else {
+      let best = Infinity;
+      const q = new THREE.Vector3(), l = new THREE.Line3();
+      for (let i = 1; i < n; i++) {
+        l.set(sp.verts[i - 1], sp.verts[i]);
+        const t = l.closestPointToPointParameter(p, true), d = l.at(t, q).distanceToSquared(p);
+        if (d < best) { best = d; at = i === 1 && t <= 0 ? 0 : i === n - 1 && t >= 1 ? n : i; }
+      }
+    }
+  }
+  ccSplineStep();
+  sp.verts = [...sp.verts.slice(0, at), p, ...sp.verts.slice(at)];
+  sp.sel.clear();
+  ccSplineRedraw();
+  ccSplinePick(at, false);
+  toast(`Point ${at + 1} added, ${sp.verts.length} now. Ctrl+Z takes it back.`, 'good');
+}
+// the leg of the spline the click is on (within 8 px; -1: none). Then it is not a click on something else
+function ccOnSpline(e) {
+  const r = renderer.domElement.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const at = cc().spline.verts.map((v) => { const q = v.clone().project(camera);
+    return { x: (q.x + 1) / 2 * r.width, y: (1 - q.y) / 2 * r.height, in: q.z > -1 && q.z < 1 }; });
+  for (let i = 1; i < at.length; i++) {
+    const a = at[i - 1], b = at[i];
+    if (!a.in || !b.in) continue;
+    const dx = b.x - a.x, dy = b.y - a.y, t = Math.min(1, Math.max(0, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+    if (Math.hypot(a.x + dx * t - x, a.y + dy * t - y) < 8) return i - 1;
+  }
+  return -1;
 }
 
 function ccSplinePreview() {
@@ -5926,33 +7875,32 @@ function ccSplinePreview() {
   sp.line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(sp.verts), CC_SPLINE_MAT);
   sp.line.renderOrder = 9;
   s.group.add(sp.line);
+  if (sp.marks) { s.group.remove(sp.marks); sp.marks.geometry.dispose(); sp.marks = null; }
+  if (sp.sel.size) {
+    sp.marks = new THREE.Points(new THREE.BufferGeometry().setFromPoints([...sp.sel].map((i) => sp.verts[i])), CC_PICKED_MAT);
+    sp.marks.renderOrder = 11;
+    sp.marks.raycast = () => {};
+    s.group.add(sp.marks);
+  }
 }
 
-function ccEndSpline(redraw = true) {
-  const s = cc();
-  if (!s.spline) return;
-  if (s.spline.line) { s.group.remove(s.spline.line); s.spline.line.geometry.dispose(); }
+// out of the points: what was changed is kept (Save Level writes it), unless `drop`
+function ccEndSpline(redraw = true, drop = false) {
+  const s = cc(), sp = s.spline;
+  if (!sp) return;
+  const changed = ccSplineChanged();
+  for (const o of [sp.line, sp.marks]) if (o) { s.group.remove(o); o.geometry.dispose(); }
   s.spline = null;
   ccClearHandles();
   if (s.tool === 'corners' && !s.draft && !s.target) s.tool = null;
-  if (redraw) renderCollCreator();
-}
-
-async function ccSaveSpline() {
-  const s = cc(), sp = s.spline;
-  if (!sp) return;
-  if (!sp.moved.size) { ccEndSpline(); return; }
-  const changes = [...sp.moved].map((i) => ({ index: i,
-    xyz: [0, 1, 2].map((k) => +(sp.verts[i].getComponent(k) - sp.base[k]).toFixed(4)) }));
-  try {
-    const r = await post('vertex_move', { archive: level.archive, manifest: level.manifest, area: level.area,
-                                          uid: sp.uid, changes });
-    if (!r.applied) throw new Error(r.error || 'not written');
-    toast(`${sp.name}: ${changes.length} point(s) moved. Ctrl+Z undoes it.`, 'good');
-    ccEndSpline();
-    await reloadLevel(true);
-    refreshHistory();
-  } catch (err) { toast('Could not save the points: ' + err.message, 'bad'); }
+  const n = nodeOf(sp.uid);
+  if (changed && !drop && n && n.name === sp.name) {
+    queueLineVerts(n, sp.verts.map((v) => [0, 1, 2].map((k) => +(v.getComponent(k) - sp.base[k]).toFixed(6))));
+    toast(`${sp.name}: ${sp.verts.length} point(s) kept. Save Level (Ctrl+S) writes them, Ctrl+Z takes them back.`, 'good');
+  }
+  updateSaveLevelBtn();
+  setTimeout(ccModeBox, 0);
+  if (redraw) { renderCollCreator(); if (selected === sp.uid) syncSelectionUI(false); }
 }
 
 // The level editor's keys (2026-11-18, the user's): G move, R rotate,
@@ -6060,6 +8008,8 @@ async function ccSelectAdded(before, pos) {
 async function ccAddComponent(p, keep) {
   const s = cc(), a = s.add;
   if (!a || !level) return;
+  if (['zopen', 'zwindow', 'zspawn', 'zdoor', 'zwall', 'zbox', 'zamb', 'zclimb', 'zvault', 'zladder', 'zshieldtable', 'zshieldpart', 'ztrap', 'zending'].includes(a.kind)) { await zmAdd(a.kind, p, a.sub); return; }
+  if (a.kind === 'zperk') { await zmPerkPlace(a.sub, p); return; }
   const pos = [p.x, p.y, p.z].map((v) => +v.toFixed(4));
   const before = new Set((level.nodes || []).map(ccNodeKey));
   const base = { archive: level.archive, manifest: level.manifest, area: level.area };
@@ -6111,7 +8061,1639 @@ async function ccAddComponent(p, keep) {
   renderAddPanel();
 }
 
+// ---------------------------------------------------------------- Showdown levels: the Zombies map
+// (2026-12-21, the user: "a map where they spawn in their own out of bounds areas and the zombies break down rebuildable
+// barricades"; "barricades ... only in windows that zombies crawl through once all the boards are on the ground").
+// Per Showdown map (both player counts): windows with boards and the zombie spawns out of bounds, each spawn sending its
+// zombies to one window -- data_editor/zombie_maps.json (routes zmap_get / zmap_set, rdrstudio/survival.py). The Build
+// puts every window's boards in for the Zombies modes (two-state cracks: the plank up, the plank on the ground).
+const zmGroup = new THREE.Group();
+scene.add(zmGroup);
+let zmData = null, zmArchive = null, zmSaving = null, zmPerks = [];
+let zmClimbFrom = null;   // a climb being placed: its bottom clicked, its top still to click (2026-12-24)
+let zmOwn = new Set();   // the doors / wall buys with a model of the user's own ("door_<map>_<n>", "wall_<map>_<n>")
+// the own-model list read again until `key` is in it (want true) or out of it -- a model is read in a popup, so up to
+// two minutes; only the list (the map's pieces being edited are left as they are)
+async function zmOwnWatch(key, want) {
+  for (let k = 0; k < 40; k++) {
+    if (k) await new Promise((r) => setTimeout(r, 3000));
+    if (!level || !zmArchive) return;
+    try {
+      const r = await post('zmap_get', { archive: zmArchive });
+      const now = new Set(r.own || []);
+      if (now.has(key) === want) { zmOwn = now; zmDraw(); renderAddPanel(); return; }
+    } catch { return; }
+  }
+}
+const ZM_PERK_COL = { juggernog: 0xd03030, doubletap: 0xe0b020, quickrevive: 0x4090ff, staminup: 0xff8c20,
+  speedcola: 0x40d040, packapunch: 0x9050e0, phdflopper: 0xe050b0, deadshot: 0x707070, mulekick: 0x60a040,
+  widowswine: 0x8030a0, phdslider: 0xe070c0 };
+const zmShowdown = () => !!(level && /^LVLS_M[24]\//i.test(level.archive || ''));
+const zmMapOf = (a) => (/^LVLS_M[24]\/(\w+?)[24]\.DAT$/i.exec(a || '') || [])[1];
+// The shield's models (route sd_shield_shown: the built-in ones or the user's own, as the next Build puts them in), read
+// once a shield piece is on the map and again after one is changed -> one of them to put in the view, or null
+let zmShield = null;   // {models, own} | 'reading'
+async function zmShieldRead() {
+  zmShield = zmShield || 'reading';   // (read again: the ones shown stay till the new ones are here)
+  try {
+    const r = await post('sd_shield_shown', {});
+    if (r.ok === false) throw new Error(r.error_text);
+    for (const n of r.notes || []) toast(n, 'warn');
+    zmShield = { models: r.models || {}, own: new Set(r.own || []), made: {} };
+  } catch { zmShield = { models: {}, own: new Set(), made: {} }; }
+  zmDraw(); renderAddPanel();
+}
+window.rdrShieldModels = () => { if (zmShield) zmShieldRead(); };
+function zmShieldLook(kind) {
+  if (!zmShield) zmShieldRead();
+  if (!zmShield || zmShield === 'reading') return null;
+  if (!zmShield.made[kind]) {
+    const parts = (zmShield.models[kind] || []).map((p) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(p.positions, 3));
+      geo.setAttribute('normal', new THREE.Float32BufferAttribute(p.normals, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(p.uvs, 2));
+      const mat = new THREE.MeshBasicMaterial({ color: p.picture ? 0xffffff : 0x96928e, side: THREE.DoubleSide, alphaTest: 0.3 });
+      if (p.picture) {
+        const tx = new THREE.TextureLoader().load(p.picture);
+        tx.flipY = false; tx.wrapS = tx.wrapT = THREE.RepeatWrapping; tx.colorSpace = THREE.SRGBColorSpace;
+        mat.map = tx;
+      }
+      return [geo, mat];
+    });
+    zmShield.made[kind] = parts;
+  }
+  if (!zmShield.made[kind].length) return null;
+  const g = new THREE.Group();
+  for (const [geo, mat] of zmShield.made[kind]) g.add(new THREE.Mesh(geo, mat));
+  return g;
+}
+// Another level opened: its own zombie pieces at once, whichever tab is shown (2026-12-27, the user: "I switched to the
+// mansold level and all of the objects from manstomb came over to that level" -- they were read again only when the
+// Zombies tab was drawn). What was edited last goes out first, under the level it was made in.
+function zmLevelChanged() {
+  if (!zmData && !zmShowdown()) return;
+  if (zmData && zmMapOf(zmArchive) === zmMapOf(level.archive)) { zmArchive = level.archive; return; }
+  if (zmSaving && zmData) { clearTimeout(zmSaving); zmSend(); }
+  zmData = null; zmArchive = null; zmPerks = []; zmOwn = new Set(); zmClimbFrom = null; zmMoved.clear();
+  zmSel = null; zmBaked = [];
+  zmDraw();
+  zmLoad();
+}
+let zmLoads = 0, zmLoading = null;   // (a map answered late, after another was opened, is dropped) | {map, run} the one being read
+// the buyable ending (2026-12-28, the user: "pay $250,000 to escape and win the game"): one a map, as a list of none or one
+const zmEnding = () => (zmData?.ending?.at ? [zmData.ending] : []);
+// the boss fight before the escape (2026-12-28, the user: "add a dead Pig Josh model by the train, and when you buy the ending I want
+// it to trigger a bossfight"): on unless unticked; its body in front of the ending's sign till it is moved (the server's boss_of)
+function zmBossOf(q) {
+  const b = q.boss = q.boss || { on: true };
+  if (!b.at) {
+    const a = THREE.MathUtils.degToRad(q.turn || 0);
+    b.at = [+(q.at[0] + 4.5 * Math.sin(a)).toFixed(3), q.at[1], +(q.at[2] + 4.5 * Math.cos(a)).toFixed(3)];
+    b.turn = ((q.turn || 0) + 90) % 360;
+  }
+  return b;
+}
+const zmBoss = () => zmEnding().map(zmBossOf).filter((b) => b.on !== false);
+const ZM_SHIELD = ['shield_tables', 'shield_parts', 'traps'];   // the shield's build tables (4 at most) and its three parts (2026-12-27)
+function zmLoad(force) {
+  // asked again while it is being read (the panels do): the same answer
+  if (!force && zmLoading && level && zmLoading.map === zmMapOf(level.archive)) return zmLoading.run;
+  const me = { map: zmMapOf(level?.archive), run: null };
+  me.run = zmLoadNow(force).finally(() => { if (zmLoading === me) zmLoading = null; });
+  if (zmShowdown()) zmLoading = me;
+  return me.run;
+}
+async function zmLoadNow(force) {
+  if (!zmShowdown()) { if (zmData) { zmData = null; zmArchive = null; zmDraw(); } return; }
+  // the map, not the player count: the 2- and 4-player levels share one
+  if (!force && zmData && zmMapOf(zmArchive) === zmMapOf(level.archive)) { if (zmArchive !== level.archive) zmArchive = level.archive; return; }
+  // read whole, then put in together: the pieces and the level they are of never differ, so a save can't mix two maps
+  const arc = level.archive, mine = ++zmLoads;
+  let map = null, own = new Set(), perks = [];
+  try { const r = await post('zmap_get', { archive: arc }); if (r.ok === false) throw new Error(r.error_text); map = r.map || {}; own = new Set(r.own || []); }
+  catch (e) { if (mine === zmLoads) toast('The zombie objects of this map could not be read: ' + e.message, 'bad'); return; }
+  // the Zombies modes' perk machines on this map (2026-12-23: Show in 3D Editor; a machine's spot placed by clicking)
+  try { const r = await post('sd_perk_spots', { archive: arc }); perks = r.perks || []; }
+  catch { perks = []; }
+  if (mine !== zmLoads || !level || level.archive !== arc) return;
+  zmData = map; zmOwn = own; zmPerks = perks;
+  for (const k of ['barricades', 'spawns', 'doors', 'walls', 'boxes', 'ambience', 'open_spawns', 'climbs', 'ladders', ...ZM_SHIELD]) zmData[k] = zmData[k] || [];
+  zmClimbFrom = null;
+  if (zmArchive !== level.archive || window.__zmBuiltSeen !== window.__lastBuildAt) {
+    zmMoved.clear();   // (another level, or a Build since: the built models stand where the spots are)
+    window.__zmBuiltSeen = window.__lastBuildAt;
+  }
+  zmArchive = arc;
+  zmDraw(); renderAddPanel();
+}
+// (doors 12 until 2026-12-26, the user: "Most doors will be buyable") -- the server's ZMAX_DOORS
+const ZM_MAX_DOORS = 32, ZM_MAX_WALLS = 32, ZM_MAX_BOXES = 16, ZM_MAX_CLIMBS = 128;   // (the server's ZMAX_*)
+const ZM_MAX_OPEN = 128;   // (the server's OPEN_SPAWNS_MAX)
+let zmGone = [];   // the doors / wall buys taken out since the last save, [kind, number]: their own models are numbered too
+async function zmSend() {
+  const gone = zmGone, arc = zmArchive;
+  zmGone = []; zmSaving = null;
+  if (!zmData || !arc) return;
+  try {
+    const r = await post('zmap_set', { archive: arc, map: zmData, gone });
+    if (r.ok === false) throw new Error(r.error_text);
+    if (zmMapOf(zmArchive) !== zmMapOf(arc)) return;   // (another level is open by now: its own pieces stay)
+    zmData = r.map; zmData.climbs = zmData.climbs || []; for (const k of ['ladders', ...ZM_SHIELD]) zmData[k] = zmData[k] || []; if (r.own) zmOwn = new Set(r.own);
+    zmDraw(); renderAddPanel(); zmInspectAgain();
+  } catch (e) { if (zmMapOf(zmArchive) === zmMapOf(arc)) zmGone = gone.concat(zmGone); toast('Zombies map not saved: ' + e.message, 'bad'); }
+}
+function zmSave() {
+  clearTimeout(zmSaving);
+  zmDraw();
+  zmSaving = setTimeout(zmSend, 350);
+}
+// the pieces taken out saved at once (before a model is given to a door by its number)
+async function zmFlush() {
+  if (!zmGone.length) return;
+  clearTimeout(zmSaving);
+  await zmSend();
+}
+// a door / debris taken out: the windows, spawns and models that go by the doors' numbers follow (its links are the doors' own)
+function zmDoorOut(i) {
+  zmData.doors.splice(i, 1);
+  for (const b of zmData.barricades) b.door = b.door === i ? -1 : b.door > i ? b.door - 1 : b.door;
+  for (const q of zmData.open_spawns || []) if (q.length > 4) { if (q[4] === i) { if (q.length > 5) q[4] = -1; else q.length = 4; } else if (q[4] > i) q[4]--; }
+  const en = zmData.ending;
+  if (en?.doors) { en.doors = en.doors.filter((d) => d !== i).map((d) => (d > i ? d - 1 : d)); if (!en.doors.length) delete en.doors; }
+  zmGone.push(['door', i]);
+}
+// linked doors (2026-12-26, the user: "a single purchase on any 2 or more doors to also open a linked debris ... or vise
+// versa"): `link` on each door is its group's number; ticking door j in door i's list joins their two groups
+function zmLinkSet(doors, i, j, on) {
+  if (i === j || !doors[i] || !doors[j]) return;
+  if (on) {
+    const a = doors[i].link, b = doors[j].link;
+    const g = a || b || Math.max(0, ...doors.map((d) => d.link || 0)) + 1;
+    if (a && b && a !== b) { for (const d of doors) if (d.link === b) d.link = a; }
+    doors[i].link = doors[j].link = g;
+  } else {
+    const g = doors[j].link;
+    delete doors[j].link;
+    const left = doors.filter((d) => d.link && d.link === g);
+    if (left.length === 1) delete left[0].link;
+  }
+}
+const zmLinked = (doors, i) => doors.map((_d, j) => j).filter((j) => j !== i && doors[i] && doors[i].link && doors[j].link === doors[i].link);
+const zmDoorTitle = (i) => `${zmData.doors[i].kind === 'debris' ? 'Debris' : 'Door'} ${i + 1}`;
+// the "Linked with" ticks of door i (the door list and the Inspector)
+function zmLinkPick(i, again) {
+  const w = el('div');
+  w.style.cssText = 'display:flex;gap:4px 10px;align-items:center;flex-wrap:wrap';
+  w.title = 'One purchase of any of the linked doors / debris opens them all (each keeps its own price: the one bought is paid)';
+  const on = new Set(zmLinked(zmData.doors, i));
+  zmData.doors.forEach((_d, j) => {
+    if (j === i) return;
+    const l = el('label'), c = el('input');
+    l.style.cssText = 'display:inline-flex;gap:3px;align-items:center';
+    c.type = 'checkbox'; c.checked = on.has(j);
+    c.onchange = () => { zmLinkSet(zmData.doors, i, j, c.checked); zmSave(); again(); };
+    l.append(c, document.createTextNode(zmDoorTitle(j)));
+    w.append(l);
+  });
+  if (zmData.doors.length < 2) w.append(el('span', 'muted', 'This map has no other door / debris yet.'));
+  return w;
+}
+const zmLinkOpen = new Set();   // the door list's "linked" rows shown open (by door number)
+function zmDraw() {
+  const selKey = zmSel ? zmKey(zmSel.userData.zm) : null;   // (re-picked below: the handles are made again)
+  zmDrawInner();
+  if (selKey && zmSel && !zmGroup.children.includes(zmSel)) {
+    const g = zmGroup.children.find((c) => c.userData.zm && zmKey(c.userData.zm) === selKey);
+    if (g) { zmSel = g; zmBaked = zmBakedMeshes(zmBakedFor(g.userData.zm)); if (gizmo.object) gizmo.attach(g); }
+    else { zmSel = null; zmBaked = []; gizmo.detach(); }
+  }
+}
+function zmDrawInner() {
+  while (zmGroup.children.length) {
+    const c = zmGroup.children.pop();
+    c.traverse((o) => { o.geometry?.dispose?.(); o.material?.dispose?.(); });
+  }
+  if (!zmData) return;
+  const wood = new THREE.MeshBasicMaterial({ color: 0x8a5a2b, transparent: true, opacity: 0.85 });
+  // the open-ground zombie spawns (Spread zombie spawns): small green posts
+  const green = new THREE.MeshBasicMaterial({ color: 0x3fbf5f, transparent: true, opacity: 0.8 });
+  // (2026-12-24, the user: "when I press it, it does nothing on the 3D editor" -- 0.25 m posts were lost on a 400 m
+  // map: tall bright posts with a ring at their feet, numbered in their tooltip order)
+  const ring = new THREE.MeshBasicMaterial({ color: 0x3fff7f, transparent: true, opacity: 0.55, side: THREE.DoubleSide });
+  // (2026-12-24, the user: "the posts aren't selectable"): each post a zombie piece -- drag it, Delete takes it away
+  const gated = new THREE.MeshBasicMaterial({ color: 0xffa040 });   // (behind a door: orange)
+  (zmData.open_spawns || []).forEach((q, i) => {
+    const g = new THREE.Group();
+    g.position.set(q[0], q[1], q[2]);
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 4, 8), q.length > 4 && q[4] >= 0 ? gated : green);
+    m.position.y = 2;
+    g.add(m);
+    const r = new THREE.Mesh(new THREE.RingGeometry(0.9, 1.4, 24), ring);
+    r.rotation.x = -Math.PI / 2;
+    r.position.y = 0.08;
+    g.add(r);
+    // the way a zombie faces as it climbs out / plays its clip there (only then does it matter); a blue ring: not a pop in
+    g.rotation.y = THREE.MathUtils.degToRad(q[3] || 0);
+    if (zmWay(q)) {
+      const a = new THREE.Mesh(new THREE.ConeGeometry(0.35, 1.1, 10), new THREE.MeshBasicMaterial({ color: 0x5fc8ff }));
+      a.rotation.x = -Math.PI / 2; a.position.set(0, 0.35, -1.9);
+      g.add(a);
+      r.material = new THREE.MeshBasicMaterial({ color: 0x5fc8ff, transparent: true, opacity: 0.7, side: THREE.DoubleSide });
+    }
+    g.userData.zm = { kind: 'open', i };
+    zmGroup.add(g);
+  });
+  zmData.barricades.forEach((b, i) => {
+    const g = new THREE.Group();
+    g.position.set(b.at[0], b.at[1], b.at[2]);
+    g.rotation.y = THREE.MathUtils.degToRad(b.turn || 0);
+    // the opening's own size when it is known (low / high over the floor): its boards fill it, as the build makes them
+    const fits = b.low != null && b.high != null && b.high - b.low >= 0.3;
+    const lo = fits ? b.low : 0.3, hi = fits ? b.high : 1.6, each = fits ? (hi - lo) / b.boards : 0.24;
+    const ph = fits ? Math.max(0.12, Math.min(0.26, each * 0.78)) : 0.16, over = b.over != null ? b.over : 0.12;
+    const frame = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(b.width, hi - lo, 0.1)),
+                                         new THREE.LineBasicMaterial({ color: 0xffb347 }));
+    frame.position.set(0, (lo + hi) / 2, b.out || 0);
+    g.add(frame);
+    for (let k = 0; k < b.boards; k++) {
+      const wd = fits ? b.width + 2 * over : b.width + 0.2, pl = new THREE.Mesh(new THREE.BoxGeometry(wd, ph, 0.04), wood);
+      pl.position.set(0, fits ? lo + each * (k + 0.5) : (b.window ? 1 : 0.35) + k * 0.24, (b.out || 0) + 0.012 * (k % 2));
+      const t = [0.12, -0.1, 0.09, -0.14, 0.1, -0.09, 0.14, -0.12][k % 8], most = Math.atan2(Math.max(0.02, each - ph) + 0.05, wd / 2);
+      pl.rotation.z = fits ? Math.max(-most, Math.min(most, t * 0.6)) : t;
+      g.add(pl);
+    }
+    // the outside: where zombies come from (an arrow on the ground)
+    const arrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0.05, 0.1), 1.4, 0xff5533, 0.35, 0.25);
+    g.add(arrow);
+    g.userData.zm = { kind: 'window', i };
+    zmGroup.add(g);
+  });
+  const piece = (at, turn, w, h, d, y, color) => {
+    const g = new THREE.Group();
+    g.position.set(at[0], at[1], at[2]);
+    g.rotation.y = THREE.MathUtils.degToRad(turn || 0);
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.7 }));
+    m.position.y = y;
+    g.add(m);
+    zmGroup.add(g);
+    return g;
+  };
+  (zmData.doors || []).forEach((dr, i) => {   // a door / debris: in the way until bought open
+    piece(dr.at, dr.turn, dr.width, dr.height, dr.kind === 'debris' ? 0.8 : 0.1, dr.height / 2, dr.kind === 'debris' ? 0x9a7b55 : 0x6b4423)
+      .userData.zm = { kind: 'door', i };
+  });
+  (zmData.doors || []).forEach((dr, i) => {   // linked doors: a gold line from each to the next of its group (not clickable)
+    const j = zmData.doors.findIndex((d, k) => k > i && dr.link && d.link === dr.link);
+    if (j < 0) return;
+    const b = zmData.doors[j], v = (d) => new THREE.Vector3(d.at[0], d.at[1] + d.height + 0.3, d.at[2]);
+    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([v(dr), v(b)]), new THREE.LineBasicMaterial({ color: 0xffd24a }));
+    line.userData.zmLine = `link:${i}`;
+    line.raycast = () => {};
+    zmGroup.add(line);
+  });
+  (zmData.walls || []).forEach((wb, i) => zmWallDraw(wb, i));   // a wall buy: the chalk board (or the user's own model)
+  // the mystery boxes: the box itself where a match can begin with it, else the look of a place it is not at (box_models.py)
+  const started = (zmData.boxes || []).some((b) => b.start);
+  (zmData.boxes || []).forEach((bx, i) => {
+    const g = piece(bx.at, bx.turn, 1.3, 0.64, 0.6, 0.32, 0x3a2a1a), there = !started || bx.start;
+    const o = zmShieldLook(there ? 'box' : 'box_off'), lid = there ? zmShieldLook('box_lid') : null;
+    if (o) {
+      g.clear(); g.add(o);
+      if (lid) { lid.position.set(0, 0.62, -0.32); g.add(lid); }
+    }
+    g.userData.zm = { kind: 'box', i };
+  });
+  // the shield's build table and its parts: their models as the game draws them (plain boxes until those are read)
+  const look = (g, kind) => {
+    const o = zmShieldLook(kind);
+    if (!o) return g;
+    g.clear();
+    g.add(o);
+    return g;
+  };
+  (zmData.shield_tables || []).forEach((q, i) => { look(piece(q.at, q.turn, 1.6, 0.9, 0.8, 0.45, 0x8890a0), 'shield_table').userData.zm = { kind: 'shieldtable', i }; });
+  (zmData.shield_parts || []).forEach((q, i) => { look(piece(q.at, q.turn, 0.5, 0.6, 0.2, 0.3, 0xc0c8d8), `shield_p${i + 1}`).userData.zm = { kind: 'shieldpart', i }; });
+  // the gatling traps (2026-12-28, the user: "place a gatling gun on the balcony ... a "Trap""): the gun as the game draws it
+  // (it looks down its own -z), and on the ground the slice it can shoot into (at most 12 m of it drawn)
+  (zmData.traps || []).forEach((q, i) => {
+    const g = piece(q.at, q.turn, 0.6, 1.5, 1.4, 0.95, 0xd8b030);
+    const whole = [zmShieldLook('trap'), zmShieldLook('trap_gun'), zmShieldLook('trap_barrel')];
+    if (whole.every((o) => o)) {
+      g.clear();
+      whole[1].position.y = whole[2].position.y = 1.3;
+      g.add(...whole);
+    }
+    const arc = THREE.MathUtils.degToRad(Math.min(180, q.arc ?? 80));
+    const fan = new THREE.Mesh(new THREE.RingGeometry(0.9, Math.min(12, q.range ?? 45), 40, 1, Math.PI / 2 - arc, 2 * arc),
+      new THREE.MeshBasicMaterial({ color: 0xff7030, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false }));
+    fan.rotation.x = -Math.PI / 2;
+    fan.position.y = 0.08;
+    fan.raycast = () => {};
+    g.add(fan);
+    g.userData.zm = { kind: 'trap', i };
+  });
+  zmEnding().forEach((q, i) => {   // the buyable ending: a gold sign, and round it how near a player must be
+    const g = piece(q.at, q.turn, 1.1, 0.5, 0.12, 1.75, 0xffd24a);
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.5, 0.12), new THREE.MeshBasicMaterial({ color: 0x8a6a20 }));
+    post.position.y = 0.75;
+    const near = new THREE.Mesh(new THREE.RingGeometry(Math.max(0.1, (q.reach ?? 3.5) - 0.15), q.reach ?? 3.5, 48),
+      new THREE.MeshBasicMaterial({ color: 0xffd24a, transparent: true, opacity: 0.6, side: THREE.DoubleSide, depthWrite: false }));
+    near.rotation.x = -Math.PI / 2;
+    near.position.y = 0.08;
+    near.raycast = () => {};
+    g.add(post, near);
+    g.userData.zm = { kind: 'ending', i };
+  });
+  zmBoss().forEach((b, i) => {   // the boss's body, lying there till the ending is bought (its head where the small end is)
+    const g = piece(b.at, b.turn, 0.75, 0.35, 1.35, 0.2, 0xb04030);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.17, 12, 8), new THREE.MeshBasicMaterial({ color: 0xd08060 }));
+    head.position.set(0, 0.2, -0.85);
+    g.add(head);
+    if (b.ammo !== false) {   // the machine under him: he lies on its top
+      for (const c of g.children) c.position.y += 0.6;
+      const mach = new THREE.Mesh(new THREE.BoxGeometry(1, 0.6, 2), new THREE.MeshBasicMaterial({ color: 0x7a1c16, transparent: true, opacity: 0.8 }));
+      mach.position.y = 0.3;
+      g.add(mach);
+    }
+    g.userData.zm = { kind: 'boss', i };
+  });
+  (zmData.ambience || []).forEach((az, i) => {   // an ambience zone: a see-through ball of its radius
+    let g;
+    if (az.shape === 'box') {   // (2026-12-24, the user: "make them be cubes"): a see-through box, its middle on the spot
+      const sz = zmAmbSize(az);
+      g = new THREE.Group();
+      g.rotation.y = THREE.MathUtils.degToRad(az.turn || 0);
+      const geo = new THREE.BoxGeometry(sz[0], sz[1], sz[2]);
+      g.add(new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0x40a0e0, transparent: true, opacity: 0.06, depthWrite: false })),
+            new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0x40a0e0, transparent: true, opacity: 0.7 })));
+    } else {
+      g = new THREE.Mesh(new THREE.SphereGeometry(Math.max(0.5, +az.radius || 8), 20, 12),
+        new THREE.MeshBasicMaterial({ color: 0x40a0e0, transparent: true, opacity: 0.12, depthWrite: false, wireframe: true }));
+    }
+    g.position.set(az.at[0], az.at[1], az.at[2]);
+    g.userData.zm = { kind: 'amb', i };
+    zmGroup.add(g);
+  });
+  // the climbs (2026-12-24): the bottom end (orange) and the top end (blue), each dragged on its own, the jump between
+  (zmData.climbs || []).forEach((cl, i) => {
+    zmGroup.add(zmClimbArc(cl.at, cl.to, i));
+    for (const end of [0, 1]) zmGroup.add(zmClimbEnd(end ? cl.to : cl.at, end, { kind: 'climb', i, end }));
+  });
+  // the ladders (2026-12-27): a yellow post at each spot, blue at the top one (the last), its arrow the way the player
+  // faces there; a line from each lower spot up to the top
+  (zmData.ladders || []).forEach((ld, i) => ld.spots.forEach((q, k) => {
+    const top = k === ld.spots.length - 1, g = zmClimbEnd(q.at, top ? 1 : 0, { kind: 'ladder', i, k });
+    if (!top) g.children.forEach((c) => c.material.color.setHex(0xffe060));
+    g.rotation.y = THREE.MathUtils.degToRad(q.turn || 0);
+    g.add(new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0.9, 0), 1.1, top ? 0x60c0ff : 0xffe060, 0.3, 0.2));
+    zmGroup.add(g);
+    if (top) return;
+    const t = ld.spots[ld.spots.length - 1].at;
+    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(q.at[0], q.at[1] + 0.6, q.at[2]),
+      new THREE.Vector3(t[0], t[1] + 0.6, t[2])]), new THREE.LineDashedMaterial({ color: 0xffe060, dashSize: 0.4, gapSize: 0.25 }));
+    line.computeLineDistances(); line.raycast = () => {}; line.userData.zmLine = `ladder:${i}:${k}`;
+    zmGroup.add(line);
+  }));
+  if (zmClimbFrom) zmGroup.add(zmClimbEnd(zmClimbFrom, 0, null));   // (placing: the bottom clicked, waiting for the top)
+  for (const pk of zmPerks || []) {   // a perk machine: a tall coloured box where it stands (its own spot: solid)
+    if (!pk.at) continue;
+    // its model baked in by the last Build drawn instead: then only an outline here (2026-12-23, the user: "shows the
+    // placeholder models even though they've been replaced with new models")
+    const bakedUids = zmBakedFor({ kind: 'perk', perk: pk });
+    const baked = bakedUids.length > 0;
+    // its built model carried from where the last Build put it to the spot and turn as they are now (2026-12-23, the
+    // user: "When I rotate the machine, it doesn't change the model, make sure they stay connected")
+    if (baked && pk.baked) zmPlaceBaked(zmBakedMeshes(bakedUids), pk.baked, pk.at, pk.turn || 0);
+    const g = piece(pk.at, pk.turn || 0, 0.9, 2.0, 0.7, 1.0, ZM_PERK_COL[pk.kind] || 0xcccccc);
+    // (a machine with a model: no box over it -- the box stays, unseen, to be clicked; 2026-12-23, the user: "it still
+    // shows their placeholder models in the 3D editor over top of the machines")
+    g.children[0].material.opacity = baked ? 0.0 : pk.own ? 0.8 : 0.45;
+    g.children[0].material.depthWrite = !baked;
+    g.userData.zm = { kind: 'perk', perk: pk, mode: pk.mode, i: pk.i };
+  }
+  zmData.spawns.forEach((sp, j) => {
+    // (2026-12-24: a zombie piece too -- selected, dragged, deleted and listed in Objects like the rest)
+    const g = new THREE.Group();
+    g.position.set(sp.at[0], sp.at[1], sp.at[2]);
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 2, 12),
+                             new THREE.MeshBasicMaterial({ color: 0x55dd77, transparent: true, opacity: 0.6 }));
+    m.position.y = 1;
+    g.add(m);
+    g.userData.zm = { kind: 'spawn', i: j };
+    zmGroup.add(g);
+    const w = zmData.barricades[sp.window];
+    if (w) {
+      const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(sp.at[0], sp.at[1] + 0.2, sp.at[2]),
+                                                            new THREE.Vector3(w.at[0], w.at[1] + 0.2, w.at[2])]);
+      zmGroup.add(new THREE.Line(geo, new THREE.LineDashedMaterial({ color: 0x55dd77, dashSize: 0.5, gapSize: 0.3 })));
+      zmGroup.children[zmGroup.children.length - 1].computeLineDistances();
+    }
+  });
+  for (const c of zmGroup.children) {
+    if (c.userData.zm && zmHidden.has(zmKey(c.userData.zm))) c.visible = false;
+    if (c.userData.zmLine !== undefined && zmHidden.has(c.userData.zmLine)) c.visible = false;   // (a climb's jump)
+  }
+  if (zmSel) {   // drawn again: the same piece selected, the handle on it
+    const same = zmGroup.children.find((c) => zmSame(c.userData.zm, zmSel.userData.zm));
+    if (same) { zmSel = same; gizmo.attach(same); } else { zmSel = null; gizmo.detach(); }
+  }
+  try { renderObjectList(); } catch { /* the list not there yet */ }
+}
+// A wall buy as the build makes it (survival._zpiece_boxes "wall"): the Zombie Test map's chalk board -- a dark board
+// with a chalk frame and a gun drawn on it, width x height (1.1 x 0.55 m unless set), its middle on the spot, its front
+// (+z) out of the wall. Built into the level by the last Build (zone_svperk_zw<i>): that is drawn already, so only a
+// gold outline here (an unseen board stays to be clicked). A model of the user's own: the board drawn with a gold edge.
+let zmChalkTex = null;
+function zmChalk() {
+  if (zmChalkTex) return zmChalkTex;
+  const W = 64, H = 64, px = new Uint8Array(W * H * 4);
+  for (let yy = 0; yy < H; yy++) for (let xx = 0; xx < W; xx++) {
+    const edge = xx < 3 || xx >= W - 3 || yy < 3 || yy >= H - 3;
+    const gun = (yy >= 26 && yy <= 31 && xx >= 10 && xx <= 52) || (yy >= 31 && yy <= 44 && xx >= 12 && xx <= 19);
+    const line = gun && ([26, 31, 44].includes(yy) || [10, 52, 12, 19].includes(xx));
+    const c = edge || line ? [225, 225, 215] : [40, 38, 34];
+    const k = ((H - 1 - yy) * W + xx) * 4;   // (row 0 of the build's picture at the top)
+    px[k] = c[0]; px[k + 1] = c[1]; px[k + 2] = c[2]; px[k + 3] = 255;
+  }
+  zmChalkTex = new THREE.DataTexture(px, W, H, THREE.RGBAFormat);
+  zmChalkTex.magFilter = THREE.NearestFilter;
+  zmChalkTex.needsUpdate = true;
+  return zmChalkTex;
+}
+function zmWallDraw(wb, i) {
+  const g = new THREE.Group();
+  g.position.set(wb.at[0], wb.at[1], wb.at[2]);
+  g.rotation.y = THREE.MathUtils.degToRad(wb.turn || 0);
+  const w = +wb.width || 1.1, h = +wb.height || 0.55;
+  const baked = zmBakedFor({ kind: 'wall', i }).length > 0;
+  const own = zmOwn.has(`wall_${String(zmMapOf(zmArchive) || '').toLowerCase()}_${i}`);
+  const geo = new THREE.BoxGeometry(w, h, 0.03);
+  const side = new THREE.MeshBasicMaterial({ color: 0x28261f, transparent: baked, opacity: baked ? 0 : 1, depthWrite: !baked });
+  const front = new THREE.MeshBasicMaterial({ map: zmChalk(), transparent: baked, opacity: baked ? 0 : 1, depthWrite: !baked });
+  const m = new THREE.Mesh(geo, [side, side, side, side, front, side]);   // (+x, -x, +y, -y, +z the front, -z)
+  m.position.z = 0.02;
+  g.add(m);
+  if (baked || own) {
+    const edge = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0xffd27a }));
+    edge.position.z = 0.02;
+    g.add(edge);
+  }
+  g.userData.zm = { kind: 'wall', i };
+  zmGroup.add(g);
+}
+// a box ambience zone's full sizes x, y, z in metres (a ball made a box: a cube as wide as the ball)
+const zmAmbSize = (az) => (Array.isArray(az.size) && az.size.length === 3 ? az.size
+  : [0, 0, 0].map(() => Math.min(400, Math.max(0.5, 2 * (+az.radius || 8)))));
+// A climb's jump drawn from its bottom `a` up to its top `b`: an arc over the top's edge with an arrow at the top
+// (not clicked -- its two ends are)
+function zmClimbArc(a, b, i) {
+  const A = new THREE.Vector3(a[0], a[1] + 0.1, a[2]), B = new THREE.Vector3(b[0], b[1] + 0.1, b[2]);
+  const ctrl = new THREE.Vector3((A.x + B.x) / 2, Math.max(A.y, B.y) + 1.2, (A.z + B.z) / 2);
+  const curve = new THREE.QuadraticBezierCurve3(A, ctrl, B);
+  const g = new THREE.Group();
+  g.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(curve.getPoints(24)),
+                       new THREE.LineBasicMaterial({ color: 0xffa040 })));
+  const o = curve.getPoint(0.8), len = o.distanceTo(B);
+  if (len > 1e-3) g.add(new THREE.ArrowHelper(B.clone().sub(o).normalize(), o, len, 0x60c0ff, Math.min(0.6, len * 0.9), 0.35));
+  if (i !== undefined) g.userData.zmLine = `climb:${i}`;
+  return g;
+}
+// one end of a climb: the bottom an orange post, the top a blue one with a ring (zm null: the bottom being placed)
+function zmClimbEnd(at, end, zm) {
+  const g = new THREE.Group();
+  g.position.set(at[0], at[1], at[2]);
+  const col = end ? 0x60c0ff : 0xffa040;
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 1.2, 10),
+                           new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: zm ? 0.8 : 0.45 }));
+  m.position.y = 0.6;
+  g.add(m);
+  const r = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.7, 20),
+                           new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.6, side: THREE.DoubleSide }));
+  r.rotation.x = -Math.PI / 2;
+  r.position.y = 0.06;
+  g.add(r);
+  if (zm) g.userData.zm = zm;
+  return g;
+}
+// a new window or spawn where the level was clicked: a window faces away from the camera (its outside, where the zombies
+// come from, beyond it -- Flip turns it); a spawn sends its zombies to the nearest window
+async function zmAdd(kind, p, sub) {
+  await zmLoad();
+  if (!zmData) return;
+  const at = [p.x, p.y, p.z].map((v) => +v.toFixed(3));
+  const facing = +(((THREE.MathUtils.radToDeg(Math.atan2(p.x - camera.position.x, p.z - camera.position.z))) + 360) % 360).toFixed(1);
+  if (kind === 'zopen') {   // (2026-12-27, the user: "There's no button for Zombie Spawns in the Zombies tab": one of the green posts)
+    if (zmData.open_spawns.length >= ZM_MAX_OPEN) { toast(`At most ${ZM_MAX_OPEN} zombie spawns a map`, 'warn'); return; }
+    zmData.open_spawns.push([...at, 0]);
+    toast(`Zombie spawn ${zmData.open_spawns.length} (its green post: drag it, Delete takes it away). The next Build puts it in.`, 'good');
+  } else if (kind === 'zwindow') {
+    zmData.barricades.push({ at, turn: facing, width: 1.6, boards: 5, door: -1 });
+    toast(`Window ${zmData.barricades.length}: 5 boards (its outside is the arrow's side)`, 'good');
+  } else if (kind === 'zdoor') {
+    if (zmData.doors.length >= ZM_MAX_DOORS) { toast(`At most ${ZM_MAX_DOORS} doors / debris a map`, 'warn'); return; }
+    zmData.doors.push({ at, turn: facing, kind: 'door', width: 2, height: 2.4, price: 750 });
+    toast(`Door ${zmData.doors.length}: $750 to open (set what it is and its price below)`, 'good');
+  } else if (kind === 'zwall') {
+    if (zmData.walls.length >= ZM_MAX_WALLS) { toast(`At most ${ZM_MAX_WALLS} wall buys a map`, 'warn'); return; }
+    // on the wall, facing the camera (the chalk board's front)
+    zmData.walls.push({ at, turn: (facing + 180) % 360, weapon: 'six_shooter', price: 500, ammo: 250, cartridges: 40 });
+    toast(`Wall buy ${zmData.walls.length}: pick its weapon below`, 'good');
+  } else if (kind === 'zamb') {   // (2026-12-24, the user: "ambiance to be zone based ... when you enter areas you hear different sounds")
+    if (zmData.ambience.length >= 16) { toast('At most 16 ambience zones a map', 'warn'); return; }
+    zmData.ambience.push({ at, radius: 8, sound: '' });
+    toast(`Ambience zone ${zmData.ambience.length}: pick its sound below (Find…)`, 'good');
+  } else if (kind === 'zvault') {   // (2026-12-25, the user: "Like the jump trigger, I want a vault trigger for zombies
+    // for when they spawn outside the map, they can find their way in"): two clicks, its outside then its inside -- a
+    // climb marked a vault (drawn, dragged and deleted as one), hopped over toward the players
+    zmData.climbs = zmData.climbs || [];
+    if (!zmClimbFrom) {
+      if (zmData.climbs.length >= ZM_MAX_CLIMBS) { toast(`At most ${ZM_MAX_CLIMBS} climbs and vaults a map`, 'warn'); return; }
+      zmClimbFrom = at;
+      zmDraw();
+      toast('Vault: now click its inside -- the other side of the wall or fence, where the zombies land (Esc stops)');
+      return;
+    }
+    const a = zmClimbFrom, b = at;
+    zmClimbFrom = null;
+    if (Math.hypot(b[0] - a[0], b[2] - a[2]) < 0.3) { zmDraw(); toast('Both sides are one spot: click the outside again, then the inside', 'warn'); return; }
+    zmData.climbs.push({ at: a, to: b, vault: true });
+    toast(`Vault ${zmData.climbs.length}: a zombie outside that can't get nearer to a player runs to its outside (orange) `
+      + 'and hops over to its inside (blue). Click again for another.', 'good');
+  } else if (kind === 'zclimb') {   // (2026-12-24, the user: zombies under a player "just stand there": a jump up to them)
+    // two clicks: the bottom on the lower floor, then the top on the floor or platform the zombies jump up to
+    zmData.climbs = zmData.climbs || [];
+    if (!zmClimbFrom) {
+      if (zmData.climbs.length >= ZM_MAX_CLIMBS) { toast(`At most ${ZM_MAX_CLIMBS} climbs and vaults a map`, 'warn'); return; }
+      zmClimbFrom = at;
+      zmDraw();
+      toast('Climb: now click its top -- on the upper floor or platform the zombies jump up to (Esc stops)');
+      return;
+    }
+    let a = zmClimbFrom, b = at;
+    zmClimbFrom = null;
+    if (Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) < 0.3) { zmDraw(); toast('The top is the bottom: click the bottom again, then the top somewhere else', 'warn'); return; }
+    if (b[1] < a[1]) [a, b] = [b, a];   // (the lower end is the bottom)
+    zmData.climbs.push({ at: a, to: b });
+    toast(`Climb ${zmData.climbs.length}: ${(b[1] - a[1]).toFixed(1)} m up. A zombie that can't reach a player up there `
+      + 'runs to the bottom (orange) and jumps to the top (blue). Click again for another climb.', 'good');
+  } else if (kind === 'zladder') {   // two clicks: a spot at its foot, then the roof; more feet from its row (+ Spot)
+    const more = sub === '' || sub == null ? null : zmData.ladders[+sub];
+    if (more) {
+      if (more.spots.length >= 8) { toast('At most 8 spots a ladder', 'warn'); return; }
+      more.spots.splice(more.spots.length - 1, 0, { at, turn: facing });
+      toast(`${more.name}: another way up added (spot ${more.spots.length - 1})`, 'good');
+    } else {
+      if (!zmClimbFrom) {
+        if (zmData.ladders.length >= 8) { toast('At most 8 ladders a map', 'warn'); return; }
+        zmClimbFrom = at; zmClimbFrom.turn = facing;
+        zmDraw();
+        toast('Ladder: now click where it leads -- the roof (Esc stops)');
+        return;
+      }
+      const a = zmClimbFrom, b = at;
+      zmClimbFrom = null;
+      if (Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) < 0.3) { zmDraw(); toast('Both ends are one spot: click its foot again, then the top', 'warn'); return; }
+      zmData.ladders.push({ name: 'the roof', price: 500, spots: [{ at: a.slice(0, 3), turn: a.turn || 0 }, { at: b, turn: facing }] });
+      toast(`Ladder ${zmData.ladders.length}: $500 puts the player at its top at once, and from the top back at its foot. `
+        + 'The arrows are the way they face; its price, name and more ways up are in its row below.', 'good');
+    }
+  } else if (kind === 'zshieldtable') {
+    if (zmData.shield_tables.length >= 4) { toast('At most 4 shield tables a map', 'warn'); return; }
+    zmData.shield_tables.push({ at, turn: facing });
+    toast(zmData.shield_parts.length < 3 ? 'Shield table added: now place its three parts (Shield part)' : 'Shield table added', 'good');
+  } else if (kind === 'zshieldpart') {
+    if (zmData.shield_parts.length >= 3) { toast('The shield has three parts, all of them placed: drag one to move it', 'warn'); return; }
+    zmData.shield_parts.push({ at, turn: facing });
+    toast(`Shield part ${zmData.shield_parts.length} of 3 placed` + (zmData.shield_tables.length ? '' : ' -- the map needs a shield table too'), 'good');
+  } else if (kind === 'ztrap') {   // (it looks the way the camera does)
+    if (zmData.traps.length >= 4) { toast('At most 4 traps a map', 'warn'); return; }
+    zmData.traps.push({ at, turn: (facing + 180) % 360, price: 1000, secs: 60, cool: 120, range: 45, arc: 80, hits: 8, damage: 75 });
+    toast('Gatling trap added: $1,000 for 60 seconds, then 2 minutes of rest. It shoots into the orange slice; its row below has the settings', 'good');
+  } else if (kind === 'zending') {
+    const had = zmEnding()[0];
+    cc().tool = null; renderer.domElement.style.cursor = '';   // (one a map: the button lets go after it)
+    if (had?.boss) had.boss = { ...had.boss, at: null };   // (his body goes along)
+    zmData.ending = had ? { ...had, at, turn: facing } : { at, turn: facing, price: 250000, reach: 3.5, label: 'Escape on the Train' };
+    toast(had ? 'The buyable ending moved here (one a map)' : 'Buyable ending added: a player who pays $250,000 here wins the game for everyone. Its price and words are in its row', 'good');
+  } else if (kind === 'zbox') {
+    if (zmData.boxes.length >= ZM_MAX_BOXES) { toast(`At most ${ZM_MAX_BOXES} mystery boxes a map`, 'warn'); return; }
+    zmData.boxes.push({ at, turn: facing });
+    toast(zmData.boxes.length > 1 ? `Mystery box ${zmData.boxes.length} added: one is in use at a time, the lightning shows which (its chance to move: Showdown > Gamemodes)`
+      : 'Mystery box added: its price and weapons are the Zombies mode\'s (Showdown > Gamemodes)', 'good');
+  } else {
+    let best = -1, bd = Infinity;
+    zmData.barricades.forEach((b, i) => { const d = Math.hypot(b.at[0] - at[0], b.at[2] - at[2]); if (d < bd) { bd = d; best = i; } });
+    zmData.spawns.push({ at, window: best });
+    toast(best >= 0 ? `Out-of-bounds spawn ${zmData.spawns.length}: its zombies go to window ${best + 1}` : 'Out-of-bounds spawn added: add a window for it', best >= 0 ? 'good' : 'warn');
+  }
+  zmSave();
+  renderAddPanel();
+}
+// the selected models' tools (Sync to collision, Make it a zombie door): in the Zombies section and View settings
+function zmToolButtons() {
+  const w = el('div');
+  w.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;margin-top:3px';
+  const syncB = el('button', 'ghost', 'Sync models to their collision');
+  syncB.title = 'Moves each selected model onto its own collision shell (its middle over the shell\'s, bottoms level) -- '
+    + 'after moving the shells into place. The shells stay; one Ctrl+Z undoes it.';
+  syncB.style.cssText = 'font-size:11px';
+  syncB.onclick = () => syncModelsToCollision();
+  const doorB = el('button', 'ghost', 'Make it a zombie door…');
+  doorB.title = 'The selected model becomes a door the player buys open in the Zombies modes ($1000; set its price below): '
+    + 'its own model, at its place and size, swinging open when bought -- the model itself is taken out of the level.';
+  doorB.style.cssText = 'font-size:11px';
+  doorB.onclick = () => modelToDoor();
+  w.append(syncB, doorB);
+  return w;
+}
+// a machine picked to be placed: the next click in the level is its spot
+function zmPerkPick(sub, label) {
+  const s = cc();
+  ccClearDraft(); ccEndShell(false);
+  if (zmClimbFrom) { zmClimbFrom = null; zmDraw(); }
+  s.add = { kind: 'zperk', sub }; s.tool = 'addnode';
+  renderer.domElement.style.cursor = 'crosshair';
+  renderAddPanel(); renderCollCreator();
+  toast(`Click where ${label} goes`);
+}
+// the Zombies section, in groups by type of object (2026-12-28, the user: "it has all of these settings listed, I want them spaced out
+// and organized by type of object"): each group's own Place buttons, then what is on the map of it
+const ZM_PLACE = {
+  zopen: ['Zombie spawn', 'Then click where zombies come in (a green post, as Spread zombie spawns makes them)'],
+  zwindow: ['Window (boarded)'],
+  zspawn: ['Out-of-bounds spawn (for a window)', 'Then click a spot outside the map: its zombies go to the nearest window and come in through it, once its boards are down'],
+  zdoor: ['Door / debris'], zwall: ['Wall buy'], zbox: ['Mystery box'], zshieldtable: ['Shield table'], zshieldpart: ['Shield part'],
+  ztrap: ['Gatling trap', 'Then click where the gun stands: it looks the way you do, and shoots zombies by itself for a while once bought'],
+  zending: ['Buyable ending', 'Then click where it is bought, the train for one. One a map: placing it again moves it'],
+  zamb: ['Ambience zone'], zclimb: ['Climb (zombies jump up)'], zvault: ['Vault (zombies hop in)'], zladder: ['Ladder (paid, to a roof)'],
+};
+// a ladder's rest after each use (2026-12-29, the user: "Give the ladder a cooldown option, set it to 10 seconds")
+function zmLadderCool(ld, num) {
+  const i = num(ld.cool ?? 10, 1, (v) => { ld.cool = Math.max(0, Math.min(3600, v)); i.value = ld.cool; }, 50);
+  i.title = 'Seconds before it can be used again after a use (0: at once)'; i.dataset.laddercool = '1';
+  return i;
+}
+// the doors that shut for the boss fight (2026-12-29, the user: "I would rather it just close the doors to the boss fight instead"):
+// kept from 0 as the doors are, shown from 1 as their list is
+function zmBossDoors(q) {
+  const i = el('input'); i.style.cssText = 'width:90px;font-size:11px'; i.placeholder = 'e.g. 1, 2'; i.dataset.bossdoors = '1';
+  i.value = (q.doors || []).map((d) => d + 1).join(', ');
+  i.title = 'The numbers of the doors (Doors and debris) that shut when the boss fight begins and stay shut till it is over. Empty: none';
+  i.onkeydown = (e) => e.stopPropagation();
+  i.onchange = () => {
+    const all = i.value.split(/[ ,;]+/).filter(Boolean).map(Number), ok = [...new Set(all.filter((d) => Number.isInteger(d) && d >= 1 && d <= zmData.doors.length))].sort((a, b) => a - b);
+    if (ok.length < new Set(all).size) toast(`This map has doors 1 to ${zmData.doors.length}: the others were left out`, 'warn');
+    if (ok.length) q.doors = ok.map((d) => d - 1); else delete q.doors;
+    i.value = ok.join(', '); zmSave();
+  };
+  return i;
+}
+// the boss fight's settings under the ending's row
+function zmBossRow(q, row, num, go) {
+  const b = zmBossOf(q), r = row(), txt = (t) => document.createTextNode(t);
+  r.id = 'zmBossRow';
+  const on = el('input'); on.type = 'checkbox'; on.checked = b.on !== false;
+  on.onchange = () => { b.on = on.checked; zmSave(); renderAddPanel(); };
+  const l = el('label'); l.style.cssText = 'display:flex;gap:5px;align-items:center;font-weight:600';
+  l.title = 'Pig Josh lies dead by the ending. Paid for, he gets up and has to be beaten; then everyone leaves on the train';
+  l.append(on, 'Boss fight first: Pig Josh');
+  r.append(l);
+  if (b.on === false) return;
+  const n = (k, dflt, step, lo, hi, w, tip) => {
+    const i = num(b[k] ?? dflt, step, (v) => { b[k] = Math.max(lo, Math.min(hi, v)); }, w); i.dataset.boss = k; i.title = tip; return i;
+  };
+  r.append(txt('health'), n('health', 4000, 500, 1, 9999999, 78, 'His health in round 1'),
+    txt('+'), n('per_round', 1000, 100, 0, 999999, 70, 'Added for each round reached'), txt('a round, up to round'),
+    n('cap', 40, 1, 0, 999, 46, 'The last round that adds to his health (0: no end)'), txt('+'),
+    n('per_player', 50, 10, 0, 500, 50, 'Added for each player past the first'), txt('% a player, speed %'),
+    n('speed', 110, 5, 20, 300, 50, '100: as he is in the game'), txt('smack'), n('hit', 15, 1, 0, 9999, 50, 'What each of his hits takes'), go(b));
+  const r2 = row();
+  r2.append(el('b', null, 'Dynamite barrier'), txt('every'), n('cool', 5, 1, 1, 120, 46, 'Seconds it rests after each use'), txt('s, damage'),
+    n('blast', 30, 5, 0, 9999, 54, 'What it takes from a player next to him (PHD Flopper does not stop it, only the knock-down)'), txt('reach (m)'),
+    n('reach', 4.5, 0.5, 1, 15, 50, 'How far from him it hurts'));
+  const kind = el('select'); kind.style.fontSize = '11px'; kind.title = 'Who comes when he calls';
+  kind.append(new Option('the special round\'s enemy', ''));
+  for (const [id, name] of window.rdrZombieKinds || []) kind.append(new Option(name, id));
+  if (b.helper && ![...kind.options].some((o) => o.value === b.helper)) kind.append(new Option(b.helper, b.helper));
+  kind.value = b.helper || '';
+  kind.onchange = () => { b.helper = kind.value; zmSave(); };
+  row().append(el('b', null, 'Doors shut for the fight'), txt('numbers'), zmBossDoors(q));
+  const r3 = row();
+  r3.append(el('b', null, 'He calls in'), txt('up to'), n('helpers', 20, 1, 0, 20, 46, 'How many come each time (0: none)'), kind, txt('every'),
+    n('every', 30, 5, 5, 600, 50, 'Seconds between two calls, at least'), txt('to'), n('every_to', 90, 5, 5, 600, 50, 'Seconds between two calls, at most'), txt('s'));
+  // the machine his body lies on (2026-12-29, the user: "just give the player a max ammo for all weapons for $10k")
+  const am = el('input'); am.type = 'checkbox'; am.checked = b.ammo !== false; am.dataset.boss = 'ammo';
+  am.onchange = () => { b.ammo = am.checked; zmSave(); renderAddPanel(); };
+  const al = el('label'); al.style.cssText = 'display:flex;gap:5px;align-items:center;font-weight:600';
+  al.title = 'He lies on an ammo machine. From the moment he is up, and for good once he is beaten, it fills every weapon the player carries, as often as they pay; it takes no perk slot';
+  al.append(am, 'Ammomatic under him');
+  const r4 = row();
+  r4.append(al);
+  if (b.ammo !== false) r4.append(txt('all weapons full for $'), n('ammo_price', 10000, 500, 1, 9999999, 78, 'What a refill of all the weapons a player carries costs'));
+}
+function zmPlaceButton(k) {
+  const [t, tip] = ZM_PLACE[k], s0 = cc();
+  const on = s0.tool === 'addnode' && s0.add && s0.add.kind === k;
+  const b = el('button', on ? 'primary' : 'ghost', '+ ' + t);
+  b.style.cssText = 'font-size:11px';
+  b.title = on ? 'Placing: click in the level (Esc stops)' : tip || `Then click in the level where the ${t.toLowerCase()} goes`;
+  b.onclick = () => {
+    const s = cc();
+    ccClearDraft(); ccEndShell(false);
+    if (zmClimbFrom) { zmClimbFrom = null; zmDraw(); }   // (a climb half placed: dropped)
+    if (s.tool === 'addnode' && s.add && s.add.kind === k) s.tool = null;
+    else {
+      s.add = { kind: k, sub: '' }; s.tool = 'addnode';
+      toast(k === 'zclimb' ? 'Click the climb\'s bottom (the lower floor), then its top (the floor or platform above)'
+        : k === 'zladder' ? 'Click where the ladder is used from, then the roof it leads to'
+        : k === 'zvault' ? 'Click the vault\'s outside, then its inside (the other side of the wall or fence)'
+        : `Click where the ${t.toLowerCase()} goes`);
+    }
+    renderer.domElement.style.cursor = s.tool ? 'crosshair' : '';
+    renderAddPanel(); renderCollCreator();
+  };
+  b.dataset.zmplace = k;
+  return b;
+}
+// a perk machine's spot: the machine picked, then clicked in the level
+function zmPerkSelect() {
+  const s0 = cc();
+  const pk = el('select');
+  pk.style.fontSize = '11px';
+  const placing = s0.tool === 'addnode' && s0.add && s0.add.kind === 'zperk';
+  pk.append(new Option((zmPerks || []).length ? 'Perk machine…' : 'Perk machine (none in a Zombies mode on this map)', ''),
+    ...(zmPerks || []).map((p) => new Option(`${p.label} (${p.mode_name})`, `${p.mode}:${p.i}`)));
+  pk.value = placing ? s0.add.sub : '';
+  pk.disabled = !(zmPerks || []).length;
+  pk.title = 'Pick a machine, then click in the level where it goes (machines are added in Game Modes > Perks)';
+  pk.onchange = () => { if (pk.value) zmPerkPick(pk.value, pk.selectedOptions[0].textContent); else { cc().tool = null; renderer.domElement.style.cursor = ''; renderAddPanel(); } };
+  return pk;
+}
+// zombies coming in all over the map (2026-12-24, the user: "Add random zombie spawns throughout ... no spawns inside
+// of closed off buildings just yet"): points on the open ground of the level's collision, used by every zombie kind
+function zmSpreadRow() {
+  const n = (zmData && zmData.open_spawns || []).length;
+  const w = el('div');
+  w.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-top:5px;font-size:11px';
+  const spread = el('button', 'ghost', n ? `Spread zombie spawns again (${n} now)` : 'Spread zombie spawns over the map');
+  spread.style.cssText = 'font-size:11px';
+  spread.title = 'Points spread over the open walkable ground of this map\'s collision (nothing over them: not '
+    + 'inside buildings or under roofs); the zombies come in at these (the ones near a player) instead of the map\'s spawn points. '
+    + 'Shown as green posts. Build puts them in.';
+  const many = el('input');
+  many.type = 'number'; many.min = '4'; many.max = '128'; many.step = '4';
+  many.value = String(Math.max(4, Math.min(128, Number(localStorage.zmSpreadCount) || 64)));
+  many.style.cssText = 'width:52px;font-size:11px';
+  many.title = 'How many spawns at most (4-128): fewer on a small map -- the open ground runs out';
+  many.onchange = () => { localStorage.zmSpreadCount = many.value; };
+  spread.onclick = async () => {
+    if (n && !confirm(`Spread again? The ${n} zombie spawns there now are taken out, the ones placed by hand too.`)) return;
+    const key = (level && level.archive || '').match(/LVLS_M[24]\/([A-Z0-9_]+?)[24]\.DAT/i);
+    if (!key) return toast('Open the map\'s level first', 'warn');
+    toast('Finding open ground…');
+    try {
+      const want = Math.max(4, Math.min(128, Number(many.value) || 64));
+      const r = await post('zm_spread_spawns', { map: key[1].toLowerCase(), cap: want });
+      if (!r.ok) return toast(r.error_text || 'nothing found', 'bad');
+      toast(`${r.count} zombie spawns over the open ground (green posts)${r.count < want ? ' -- all the open ground there is room for' : ''}. Build puts them in the game.`, 'good');
+      await zmLoad(true);
+    } catch (e) { toast(String(e.message || e), 'bad'); }
+  };
+  const clear = el('button', 'ghost', 'Clear');
+  clear.style.cssText = 'font-size:11px';
+  clear.disabled = !n;
+  clear.onclick = () => { if (zmData) { zmData.open_spawns = []; zmSave(); renderAddPanel(); } };
+  w.append(spread, el('span', 'muted', 'at most'), many, clear);
+  return w;
+}
+// one group: its name and how many there are (a click folds it; kept), its buttons, a line of help, its things
+function zmGroupBox(box, key, title, count, tools, help) {
+  const d = el('details');
+  d.dataset.zmgroup = key;
+  // folded until opened, and the opened ones kept (2026-12-28, the user: "minimize all of them by default")
+  d.open = localStorage['zmOpen_' + key] === '1';
+  d.ontoggle = () => { if (d.isConnected) localStorage['zmOpen_' + key] = d.open ? '1' : '0'; };
+  d.style.cssText = 'border:1px solid var(--line);border-radius:6px;margin-top:10px;background:var(--bg2)';
+  const h = el('summary');
+  h.style.cssText = 'cursor:pointer;padding:7px 10px;font-size:12px;font-weight:600;color:var(--gold)';
+  h.append(document.createTextNode(title), el('span', 'muted', count ? `  ${count}` : ''));
+  h.title = 'Click to open or fold it';
+  const t = el('div'), body = el('div');
+  t.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;align-items:center;padding:0 10px 6px;font-size:11px';
+  t.append(...tools);
+  body.style.cssText = 'padding:0 10px 8px;max-height:420px;overflow:auto';
+  body.dataset.zmrows = key;
+  if (help) { const n = el('div', 'muted', help); n.style.cssText = 'font-size:11px;padding:0 10px 6px'; d.append(h, t, n, body); }
+  else d.append(h, t, body);
+  box.append(d);
+  return body;
+}
+// one thing's row tidied: its name with Look / Remove beside it, then each setting's name kept with its box
+function zmTidy(r) {
+  const nm = r.firstElementChild, wide = nm && nm.tagName === 'B';
+  if (wide) {
+    nm.style.cssText = 'flex:1 1 55%;font-size:12px';
+    const ends = [...r.children].filter((c) => c.tagName === 'BUTTON' && (c.textContent === 'Go' || c.textContent === '✕'));
+    const e = el('span'); e.style.cssText = 'display:inline-flex;gap:4px;margin-left:auto';
+    e.append(...ends);
+    nm.after(e);
+  }
+  const isBox = (c) => c && (c.tagName === 'INPUT' || c.tagName === 'SELECT');
+  for (const c of [...r.childNodes]) {
+    if (c.parentNode !== r || !(c.nodeType === 3 || (c.tagName === 'SPAN' && !c.children.length)) || !isBox(c.nextSibling)) continue;
+    const p = el('span'); p.style.cssText = 'display:inline-flex;gap:5px;align-items:center;white-space:nowrap';
+    c.before(p);
+    let n = c.nextSibling;
+    p.append(c);
+    while (isBox(n)) { const next = n.nextSibling; p.append(n); n = next; }
+  }
+}
+function zmPanel(box) {
+  if (!zmShowdown()) return;
+  zmLoad();
+  const n = el('div', 'muted', 'For the Zombies modes on this map (both player counts share it). Click a group to open it, pick a "+" button, then click in the level.');
+  n.style.cssText = 'font-size:11px;margin-top:4px';
+  box.append(n);
+  const z = zmData || {}, many = (k) => (z[k] || []).length, place = (...k) => k.map(zmPlaceButton);
+  const G = {
+    come: zmGroupBox(box, 'come', 'Zombies coming in', many('open_spawns') + many('barricades') + many('spawns'), [...place('zopen', 'zwindow', 'zspawn'), zmSpreadRow()],
+      'Spawns are the green posts. At a window they tear the boards off ($10 to the player for each one put back), then climb through.'),
+    ways: zmGroupBox(box, 'ways', 'Climbs and vaults', many('climbs'), place('zclimb', 'zvault'),
+      'Where zombies jump up to a player on a higher floor, or hop over a wall into the map.'),
+    doors: zmGroupBox(box, 'doors', 'Doors and debris', many('doors'), place('zdoor'), 'Bought open by a player. A window or spawn can wait for one.'),
+    walls: zmGroupBox(box, 'walls', 'Wall buys', many('walls'), place('zwall'), 'A weapon, then its ammo; and ammo for its Pack-a-Punched version.'),
+    boxes: zmGroupBox(box, 'boxes', 'Mystery boxes', many('boxes'), place('zbox'),
+      'One is in use at a time; lightning stands over it. "Can start here": a match begins at one of those (none ticked: at any). Price, weapons and the chance to move: Game Modes.'),
+    perks: zmGroupBox(box, 'perks', 'Perk machines', (zmPerks || []).length, [zmPerkSelect()], 'Machines are added in Game Modes > Perks; here you place them.'),
+    traps: zmGroupBox(box, 'traps', 'Traps', many('traps'), place('ztrap'), ''),
+    ending: zmGroupBox(box, 'ending', 'Buyable ending', zmEnding().length, place('zending'),
+      'A spot where a player can pay to escape: the game is won for everyone. One a map. Xbox for now.'),
+    ladders: zmGroupBox(box, 'ladders', 'Ladders', many('ladders'), place('zladder'), 'Takes the player up (and back) at once for its price.'),
+    shield: zmGroupBox(box, 'shield', 'Shield', many('shield_tables') + many('shield_parts'), place('zshieldtable', 'zshieldpart'), 'A build table and three parts.'),
+    amb: zmGroupBox(box, 'amb', 'Ambience', many('ambience'), place('zamb'), 'A sound heard while a player is inside the ball or box.'),
+    tools: zmGroupBox(box, 'tools', 'Tools for selected models', 0, [zmToolButtons()], 'Put models onto their collision, or make one a door the player buys open.'),
+  };
+  if (!zmData) return;
+  let sec = G.come;
+  const LINE = 'display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11px;gap:6px 10px;padding:9px 0;border-top:1px solid var(--line)';
+  const num = (v, step, on, w) => { const i = el('input'); i.type = 'number'; i.step = step; i.value = v; i.style.width = Math.max(58, w || 0) + 'px';
+    i.onchange = () => { on(+i.value); zmSave(); }; return i; };
+  const small = (t, fn, title) => { const b = el('button', 'ghost', t); b.style.cssText = 'padding:0 5px;font-size:11px'; if (title) b.title = title; b.onclick = fn; return b; };
+  zmData.barricades.forEach((b, i) => {
+    const r = el('div');
+    r.style.cssText = LINE;
+    r.append(el('b', null, `Window ${i + 1}`), document.createTextNode('boards'), num(b.boards, 1, (v) => { b.boards = Math.max(1, Math.min(8, v)); }, 38),
+      document.createTextNode('width'), num(b.width, 0.1, (v) => { b.width = Math.max(0.6, Math.min(4, v)); }),
+      document.createTextNode('turn'), num(b.turn, 5, (v) => { b.turn = ((v % 360) + 360) % 360; }, 62),
+      small('Flip', () => { b.turn = (b.turn + 180) % 360; zmSave(); renderAddPanel(); }, 'Its outside the other way'),
+      (() => {   // a window (2026-12-23, the user: "a window ... after a zombie breaks the barricade it has to climb through")
+        const l = el('label'); l.style.cssText = 'display:inline-flex;gap:3px;align-items:center';
+        l.title = 'A window: a sill under its boards (0.9 m), and its zombies climb through (Black Ops clips) once the boards are down';
+        const c = el('input'); c.type = 'checkbox'; c.checked = !!b.window;
+        c.onchange = () => { b.window = c.checked; zmSave(); };
+        l.append(c, document.createTextNode('window'));
+        return l;
+      })(),
+      zmDoorPick(b),
+      small('Go', () => { controls.target.set(b.at[0], b.at[1] + 1, b.at[2]); }, 'Look at it'),
+      small('✕', () => {
+        zmData.barricades.splice(i, 1);
+        for (const sp of zmData.spawns) sp.window = sp.window === i ? -1 : sp.window > i ? sp.window - 1 : sp.window;
+        zmSave(); renderAddPanel();
+      }, 'Remove this window'));
+    sec.append(r);
+  });
+  zmData.spawns.forEach((sp, j) => {
+    const r = el('div');
+    r.style.cssText = LINE;
+    const s = el('select');
+    s.style.fontSize = '11px';
+    s.append(new Option('no window', '-1'), ...zmData.barricades.map((_b, i) => new Option(`window ${i + 1}`, String(i))));
+    s.value = String(sp.window);
+    s.onchange = () => { sp.window = +s.value; zmSave(); };
+    r.append(el('b', null, `Out-of-bounds spawn ${j + 1}`), document.createTextNode('its zombies go to'), s,
+      small('✕', () => { zmData.spawns.splice(j, 1); zmSave(); renderAddPanel(); }, 'Remove this spawn'));
+    sec.append(r);
+  });
+  const row = () => { const r = el('div'); r.style.cssText = LINE; sec.append(r); return r; };
+  const go = (o) => small('Go', () => { controls.target.set(o.at[0], o.at[1] + 1, o.at[2]); }, 'Look at it');
+  sec = G.doors;
+  zmData.doors.forEach((dr, i) => {
+    const k = el('select'); k.style.fontSize = '11px';
+    k.append(new Option('door', 'door'), new Option('debris', 'debris'));
+    k.value = dr.kind; k.onchange = () => { dr.kind = k.value; zmSave(); renderAddPanel(); };
+    const dbl = el('label'); const dblC = el('input'); dblC.type = 'checkbox'; dblC.checked = !!dr.double; dblC.disabled = dr.kind === 'debris';
+    dblC.onchange = () => { dr.double = dblC.checked; zmSave(); };
+    dbl.append(dblC, document.createTextNode('double')); dbl.title = 'A double door: its two halves swing open, each on its own side';
+    const inw = el('label'); const inwC = el('input'); inwC.type = 'checkbox'; inwC.checked = !!dr.inward; inwC.disabled = dr.kind === 'debris';
+    inwC.onchange = () => { dr.inward = inwC.checked; zmSave(); };
+    inw.append(inwC, document.createTextNode('opens inward')); inw.title = 'The door swings to its back instead of its front (the same hinges)';
+    row().append(el('b', null, `Door ${i + 1}`), k, dbl, inw, document.createTextNode('$'), num(dr.price, 50, (v) => { dr.price = Math.max(0, v); }, 56),
+      document.createTextNode('width'), num(dr.width, 0.1, (v) => { dr.width = Math.max(0.6, Math.min(6, v)); }),
+      document.createTextNode('height'), num(dr.height, 0.1, (v) => { dr.height = Math.max(0.6, Math.min(4, v)); }),
+      document.createTextNode('turn'), num(dr.turn, 5, (v) => { dr.turn = ((v % 360) + 360) % 360; }, 62),
+      // (2026-12-23, the user: "draw a box for it's collision, and have an attached model"): its collision box's depth
+      // (width x height x depth), and a model of your own drawn in the box's place (it floats up / swings open)
+      document.createTextNode('depth'), num(dr.depth ?? 0.3, 0.05, (v) => { dr.depth = Math.max(0.05, Math.min(3, v)); }, 46),
+      small('Model…', () => {
+        const kind = `door_${String(zmMapOf(zmArchive) || '').toLowerCase()}_${i}`;
+        if (typeof window.perkFromPath === 'function') window.perkFromPath(kind, `Door ${i + 1}`);
+        else toast('Open Game Modes once first (the model reader lives there)', 'warn');
+      }, 'Its look: an .obj of your own, fitted to the width and height (the box above stays its collision)'),
+      small('No model', () => {
+        const kind = `door_${String(zmMapOf(zmArchive) || '').toLowerCase()}_${i}`;
+        post('sd_perk_model', { kind, remove: true }).then(() => toast(`Door ${i + 1}: back to the planks / pile`, 'good'));
+      }, 'Its look back to the Studio\'s planks or pile'), go(dr),
+      small('✕', () => {
+        zmDoorOut(i); zmLinkOpen.clear();
+        zmSave(); renderAddPanel();
+      }, 'Remove this door'));
+    const with_ = zmLinked(zmData.doors, i);
+    const lr = row();
+    lr.style.cssText += ';margin-left:12px;border-top:0;padding-top:0';
+    lr.append(small(with_.length ? `Linked with ${with_.map((j) => zmDoorTitle(j)).join(', ')}` : 'Linked with: none', () => {
+      if (!zmLinkOpen.delete(i)) zmLinkOpen.add(i);
+      renderAddPanel();
+    }, 'Pick the doors / debris that open together with this one'));
+    if (zmLinkOpen.has(i)) lr.append(zmLinkPick(i, renderAddPanel));
+  });
+  const guns = (window.rdrZombieGuns || []);
+  sec = G.walls;
+  zmData.walls.forEach((wb, i) => {
+    const w = el('select'); w.style.fontSize = '11px';
+    const names = guns.length ? guns : [[wb.weapon, wb.weapon]];
+    for (const [v, t] of names) w.append(new Option(t, v));
+    w.value = wb.weapon; w.onchange = () => { wb.weapon = w.value; zmSave(); };
+    w.title = 'The weapon it sells';
+    // (2026-12-24, the user: "the option of setting what gun and how much it can be bought for, plus it's rebuy price
+    // to refill the ammo", and its model swappable as a door's is)
+    const ownKey = `wall_${String(zmMapOf(zmArchive) || '').toLowerCase()}_${i}`;
+    const txt = (t, title) => { const s2 = el('span', null, t); if (title) s2.title = title; return s2; };
+    const price = num(wb.price, 50, (v) => { wb.price = Math.max(0, v); }, 56); price.title = 'What the weapon costs the first time';
+    const refill = num(wb.ammo, 50, (v) => { wb.ammo = Math.max(0, v); }, 56); refill.title = 'What its ammo costs after that (bought again at the wall)';
+    const pap = num(wb.pap ?? 2500, 50, (v) => { wb.pap = Math.max(0, Math.round(v)); }, 60); pap.title = 'What ammo costs here for its Pack-a-Punched version, once a player has that';
+    const carts = num(wb.cartridges, 5, (v) => { wb.cartridges = Math.max(1, Math.min(999, v)); }, 46); carts.title = 'How many cartridges a buy or a refill gives';
+    row().append(el('b', null, `Wall buy ${i + 1}`), txt('Weapon'), w, txt('Price $'), price, txt('Ammo refill $'), refill, txt('PAP ammo refill $'), pap,
+      txt('cartridges'), carts,
+      txt('size', 'The board\'s width x height in metres (a model of your own is fitted to it)'),
+      num(wb.width ?? 1.1, 0.05, (v) => { wb.width = Math.max(0.2, Math.min(4, v)); }, 46),
+      num(wb.height ?? 0.55, 0.05, (v) => { wb.height = Math.max(0.2, Math.min(3, v)); }, 46),
+      txt('turn'), num(wb.turn, 5, (v) => { wb.turn = ((v % 360) + 360) % 360; }, 62),
+      el('span', 'muted', zmOwn.has(ownKey) ? 'your model' : 'chalk board'),
+      small('Model…', () => {
+        if (typeof window.perkFromPath === 'function') {
+          window.perkFromPath(ownKey, `Wall buy ${i + 1}`);
+          zmOwnWatch(ownKey, true);   // (its "your model" mark once it is read)
+        } else toast('Open Game Modes once first (the model reader lives there)', 'warn');
+      }, 'Its look: an .obj of your own in the chalk board\'s place, fitted to its size (the next Build puts it in)'),
+      small('No model', () => {
+        post('sd_perk_model', { kind: ownKey, remove: true }).then(() => { toast(`Wall buy ${i + 1}: back to the chalk board`, 'good'); zmOwnWatch(ownKey, false); });
+      }, 'Its look back to the chalk board'), go(wb),
+      small('✕', () => { zmData.walls.splice(i, 1); zmGone.push(['wall', i]); zmSave(); renderAddPanel(); }, 'Remove this wall buy'));
+  });
+  sec = G.perks;
+  for (const pk of zmPerks || []) {
+    row().append(el('b', null, pk.label), el('span', 'muted', pk.own ? 'its own spot' : 'spot picked by the build'),
+      small('Go', () => { if (pk.at) controls.target.set(pk.at[0], pk.at[1] + 1, pk.at[2]); }, 'Look at it'),
+      small('Move', () => zmPerkPick(`${pk.mode}:${pk.i}`, pk.label), 'Then click where it goes'),
+      pk.own ? small('Auto', () => zmPerkPlace(`${pk.mode}:${pk.i}`, null, null), 'Forget its spot: the build picks one') : el('span'));
+  }
+  sec = G.boxes;
+  zmData.boxes.forEach((bx, i) => {
+    const st = el('label'), stC = el('input'); stC.type = 'checkbox'; stC.checked = !!bx.start;
+    stC.onchange = () => { if (stC.checked) bx.start = true; else delete bx.start; zmSave(); };
+    st.style.cssText = 'display:inline-flex;gap:3px;align-items:center';
+    st.title = 'A match begins with the box here (several ticked: at one of them, by chance; none: at any)';
+    st.append(stC, document.createTextNode('can start here'));
+    row().append(el('b', null, `Mystery box ${i + 1}`), st, document.createTextNode('turn'), num(bx.turn, 5, (v) => { bx.turn = ((v % 360) + 360) % 360; }, 62), go(bx),
+      small('✕', () => { zmData.boxes.splice(i, 1); zmSave(); renderAddPanel(); }, 'Remove this box'));
+  });
+  sec = G.ladders;
+  (zmData.ladders || []).forEach((ld, i) => {
+    const nm = el('input'); nm.value = ld.name; nm.maxLength = 30; nm.style.cssText = 'width:90px;font-size:11px';
+    nm.title = 'What the prompt calls the place it leads to'; nm.onkeydown = (e) => e.stopPropagation();
+    nm.onchange = () => { ld.name = nm.value.trim() || 'the roof'; zmSave(); };
+    row().append(el('b', null, `Ladder ${i + 1}`), document.createTextNode('to'), nm, document.createTextNode('Price $'),
+      num(ld.price, 50, (v) => { ld.price = Math.max(0, Math.round(v)); }, 56),
+      document.createTextNode('rests (s)'), zmLadderCool(ld, num),
+      small('+ Spot', () => { const s2 = cc(); s2.add = { kind: 'zladder', sub: String(i) }; s2.tool = 'addnode'; renderer.domElement.style.cursor = 'crosshair';
+        renderAddPanel(); toast(`Click another place ladder ${i + 1} is used from (Esc stops)`); }, 'Another place it is used from'),
+      small('✕', () => { zmData.ladders.splice(i, 1); zmSave(); renderAddPanel(); }, 'Remove this ladder'));
+    ld.spots.forEach((q, k) => {
+      const top = k === ld.spots.length - 1;
+      const r = row(); r.style.cssText += ';padding:0 0 4px 12px;border-top:0';
+      r.append(el('span', 'muted', top ? 'top' : `foot ${k + 1}`), document.createTextNode('faces'),
+        num(q.turn, 5, (v) => { q.turn = ((v % 360) + 360) % 360; }, 62), go(q));
+      if (!top && ld.spots.length > 2) r.append(small('✕', () => { ld.spots.splice(k, 1); zmSave(); renderAddPanel(); }, 'Remove this spot'));
+    });
+  });
+  sec = G.traps;
+  (zmData.traps || []).forEach((q, i) => {
+    const txt = (t, title) => { const s2 = el('span', null, t); if (title) s2.title = title; return s2; };
+    const n = (key, step, lo, hi, w, title) => { const b = num(q[key], step, (v) => { q[key] = Math.max(lo, Math.min(hi, Math.round(v))); }, w); b.title = title; return b; };
+    row().append(el('b', null, `Gatling trap ${i + 1}`), txt('Price $'), n('price', 50, 0, 99999, 56, 'What a player pays to start it'),
+      txt('shoots'), n('secs', 5, 1, 600, 46, 'Seconds it shoots by itself'), txt('s, rests'), n('cool', 10, 0, 3600, 50, 'Seconds before it can be bought again'),
+      txt('s, reach'), n('range', 5, 3, 150, 46, 'How far it shoots, in metres'), txt('m, to each side'), n('arc', 5, 5, 180, 46, 'How far it turns to each side, in degrees'),
+      txt('°, damage a bullet'), n('damage', 5, 1, 100000, 62, 'What each of its bullets takes off a zombie\'s health (it fires 10 a second)'),
+      txt('turn'), num(q.turn, 5, (v) => { q.turn = ((v % 360) + 360) % 360; }, 62), go(q),
+      small('✕', () => { zmData.traps.splice(i, 1); zmSave(); renderAddPanel(); }, 'Remove this trap'));
+  });
+  sec = G.ending;
+  zmEnding().forEach((q) => {
+    const words = el('input'); words.value = q.label || ''; words.maxLength = 40; words.style.cssText = 'width:170px;font-size:11px';
+    words.title = 'What the prompt says there'; words.placeholder = 'Escape on the Train'; words.onkeydown = (e) => e.stopPropagation();
+    words.onchange = () => { q.label = words.value.trim() || 'Escape on the Train'; zmSave(); };
+    const price = num(q.price, 5000, (v) => { q.price = Math.max(0, Math.min(9999999, Math.round(v))); }, 86);
+    price.title = 'What one player pays';
+    const reach = num(q.reach ?? 3.5, 0.5, (v) => { q.reach = Math.max(1, Math.min(15, v)); }, 50);
+    reach.title = 'How near a player must be (the ring)';
+    row().append(el('b', null, 'Buyable ending'), document.createTextNode('Price $'), price, document.createTextNode('Words'), words,
+      document.createTextNode('bought from (m)'), reach, document.createTextNode('turn'), num(q.turn, 5, (v) => { q.turn = ((v % 360) + 360) % 360; }, 62), go(q),
+      small('✕', () => { delete zmData.ending; zmSave(); renderAddPanel(); }, 'Take the buyable ending out of this map'));
+    zmBossRow(q, row, num, go);
+  });
+  sec = G.shield;
+  for (const [k, t] of [['shield_tables', 'Shield table'], ['shield_parts', 'Shield part']]) {
+    (zmData[k] || []).forEach((q, i) => {
+      const look = k === 'shield_tables' ? 'shield_table' : `shield_p${i + 1}`, mine = zmShield?.own?.has(look);
+      const what = k === 'shield_tables' ? 'The build table' : `Shield part ${i + 1}`;
+      const pick = [el('span', 'muted', mine ? 'your model' : 'built-in model'),
+        small('Model…', () => {
+          if (typeof window.perkFromPath === 'function') window.perkFromPath(look, what);
+          else toast('Open Game Modes once first (the model reader lives there)', 'warn');
+        }, 'Its look: an .obj of your own, on every map (its size, turn and lean: Game Modes > Shield, with the full shield\'s model)')];
+      if (mine) pick.push(small('Built-in', () => post('sd_perk_model', { kind: look, remove: true })
+        .then(() => { toast(`${what}: back to the built-in model`, 'good'); window.rdrShieldModels(); }).catch((e) => toast(e.message, 'bad')), 'Its look back to the built-in model'));
+      row().append(el('b', null, `${t} ${i + 1}`), document.createTextNode('turn'), num(q.turn, 5, (v) => { q.turn = ((v % 360) + 360) % 360; }, 62), ...pick, go(q),
+        small('✕', () => { zmData[k].splice(i, 1); zmSave(); renderAddPanel(); }, 'Remove it'));
+    });
+  }
+  if (!!(zmData.shield_tables || []).length !== !!(zmData.shield_parts || []).length || (zmData.shield_parts || []).length % 3) {
+    const w = el('div', 'muted', 'The shield needs a table and all three parts on the map.');
+    w.style.color = 'var(--gold)';
+    row().append(w);
+  }
+  sec = G.amb;
+  (zmData.ambience || []).forEach((az, i) => {   // ambience zones: the sound heard (looped) while a player is inside
+    const snd = el('span', null, az.sound || '(no sound)'); snd.style.cssText = 'font-family:var(--mono,monospace)';
+    const audio = el('audio');
+    // its shape (2026-12-24, the user: "I can't scale ambiant zones. Also I want to be able to make them be cubes"): a
+    // ball (its radius) or a box (its full sizes x, y, z and its turn); Shift+S in the view sizes either with the handle
+    const shp = el('select'); shp.style.fontSize = '11px';
+    shp.append(new Option('ball', 'ball'), new Option('box', 'box'));
+    shp.value = az.shape === 'box' ? 'box' : 'ball';
+    shp.title = 'A ball (heard inside its radius) or a box (heard inside it: its width, height and depth, turned)';
+    shp.onchange = () => {
+      if (shp.value === 'box') { az.size = zmAmbSize(az).slice(); az.turn = az.turn || 0; az.shape = 'box'; }
+      else { delete az.shape; delete az.size; delete az.turn; }
+      zmSave(); renderAddPanel();
+    };
+    const sizeBits = az.shape === 'box'
+      ? (() => {
+        const sz = zmAmbSize(az);
+        const one = (k, t) => { const b = num(sz[k], 0.5, (v) => { const s2 = zmAmbSize(az).slice(); s2[k] = Math.max(0.5, Math.min(400, v)); az.size = s2; }, 46); b.title = t; return b; };
+        return [document.createTextNode('size'), one(0, 'Width (m)'), one(1, 'Height (m), its middle on the spot'), one(2, 'Depth (m)'),
+          document.createTextNode('turn'), num(az.turn || 0, 5, (v) => { az.turn = ((v % 360) + 360) % 360; }, 62)];
+      })()
+      : [document.createTextNode('radius'), num(az.radius ?? 8, 1, (v) => { az.radius = Math.max(0.5, Math.min(200, v)); }, 46)];
+    row().append(el('b', null, `Ambience ${i + 1}`), shp, ...sizeBits, snd,
+      small('Find…', () => {
+        const q = (prompt('A stream\'s name or words (wind, birds, crickets, rain ...)', '') || '').trim();
+        if (!q) return;
+        fetch('/api/streams_search?q=' + encodeURIComponent(q)).then((r) => r.json()).then((r) => {
+          const hits = (r.hits || r.results || []).map((h) => String(h.name || '').replace(/\.stm$/i, '')).filter(Boolean).slice(0, 40);
+          if (!hits.length) { toast('No stream found for ' + q, 'warn'); return; }
+          const pick = prompt('Type one of these (or its number):\n' + hits.map((h, k) => `${k + 1}. ${h}`).join('\n'), hits[0]);
+          if (!pick) return;
+          const nm = /^\d+$/.test(pick.trim()) ? hits[+pick.trim() - 1] : pick.trim();
+          if (!nm) return;
+          az.sound = nm; zmSave(); renderAddPanel();
+        }).catch((e) => toast(e.message, 'bad'));
+      }, 'Pick the sound from the game\'s streams'),
+      small('Play', () => { if (az.sound) { audio.src = '/api/streams_wav?name=' + encodeURIComponent(az.sound + '.stm'); audio.play(); } }, 'Hear it'),
+      small('Stop', () => audio.pause()), go(az),
+      small('✕', () => { zmData.ambience.splice(i, 1); zmSave(); renderAddPanel(); }, 'Remove this zone'));
+  });
+  sec = G.ways;
+  (zmData.climbs || []).forEach((cl, i) => {   // the climbs: where zombies jump up to a player on a higher floor
+    const up = (cl.to[1] - cl.at[1]).toFixed(1);
+    const sel = zmSel && zmKey(zmSel.userData.zm) === `climb:${i}`;
+    const pickEnd = (end) => {
+      const g = zmGroup.children.find((c) => c.userData.zm?.kind === 'climb' && c.userData.zm.i === i && c.userData.zm.end === end);
+      if (g && g.visible !== false) zmSelect(g);
+    };
+    row().append(el('b', null, `${cl.vault ? 'Vault' : 'Climb'} ${i + 1}`), el('span', 'muted', `${up} m up`),
+      small('Bottom', () => pickEnd(0), 'Select its bottom end (orange) to move it'),
+      small('Top', () => pickEnd(1), 'Select its top end (blue) to move it'),
+      small('Go', () => { controls.target.set((cl.at[0] + cl.to[0]) / 2, (cl.at[1] + cl.to[1]) / 2 + 1, (cl.at[2] + cl.to[2]) / 2); }, 'Look at it'),
+      small('✕', () => {
+        if (sel) { zmSel = null; zmBaked = []; gizmo.detach(); }
+        zmData.climbs.splice(i, 1); zmSave(); renderAddPanel();
+      }, 'Remove this climb'));
+  });
+  for (const g of Object.values(G)) for (const r of g.children) zmTidy(r);
+  if (!guns.length) post('sd_modes', {}).then((d) => {   // the wall buys' weapon names (the Gamemodes catalog's)
+    window.rdrZombieGuns = d.catalog?.zguns || [];
+    // (the boss ending's helpers: the melee enemies of the Zombies mode)
+    const zm = (d.data?.modes || []).filter((m) => m.base === 'survival' && m.survival?.zombies);
+    const melee = new Set(d.catalog?.ai_melee || []);
+    const seen = new Set();
+    window.rdrZombieKinds = zm.flatMap((m) => m.survival?.enemies || []).filter((e) => e.id && (!melee.size || melee.has(e.ai)) && !seen.has(e.id) && seen.add(e.id))
+      .map((e) => [e.id, e.name || e.id]);
+    if (window.rdrZombieGuns.length && zmData.walls.length) renderAddPanel();
+  }).catch(() => {});
+}
+// ---- a Zombies piece selected in the 3D view: dragged with the handle (Move), Delete takes it away (2026-12-23)
+let zmSel = null, zmSelecting = false, zmBaked = [], zmFrom = null;
+// machines moved or turned since the last Build: their built model hidden (it stands where it was until the Build puts
+// it at the new spot -- drawn as well it looked like copies stacked, 2026-12-23), the marker solid in its place
+const zmMoved = new Set();
+const zmSame = (a, b) => !!a && !!b && a.kind === b.kind && (a.kind === 'perk' ? a.mode === b.mode && a.i === b.i
+  : a.kind === 'climb' ? a.i === b.i && a.end === b.end : a.i === b.i && a.k === b.k);
+// the level's own nodes a Build baked for a piece: a machine's zone_svperk_<kind>_<i> (its model) and bound_ (its
+// collision), drawn at the world's origin -- moved on screen with the piece until the next Build puts it there
+function zmBakedFor(zm) {
+  // (a wall buy's board / model and the mystery box: svperk_zw<i>, svperk_zx<i> -- 2026-12-24)
+  if (level && zm && (zm.kind === 'wall' || zm.kind === 'box')) {
+    const want = `svperk_z${zm.kind === 'wall' ? 'w' : 'x'}${zm.i}`;
+    return level.nodes.filter((n) => {
+      const m = /^(zone|bound)_(svperk_z[wx]\d+)_01$/i.exec(n.name || '');
+      return m && m[2].toLowerCase() === want;
+    }).map((n) => n.uid);
+  }
+  if (!level || !zm || zm.kind !== 'perk') return [];
+  const k = zm.perk.kind, want = `svperk_${k}_${zm.perk.i}`.slice(0, 7 + 12);
+  return level.nodes.filter((n) => {
+    const m = /^(zone|bound)_(svperk_[a-z0-9_]+?)_01$/i.exec(n.name || '');
+    return m && (m[2].toLowerCase() === want || m[2].toLowerCase() === `svperk_${k}`.slice(0, 19));
+  }).map((n) => n.uid);
+}
+function zmBakedMeshes(uids) {
+  const out = [];
+  for (const u of uids) {
+    const m = meshes.get(u);
+    if (m) out.push(m);
+  }
+  for (const o of renderGroup.children) {
+    const ch = o.userData.render?.chunk;
+    if (ch !== undefined && uids.includes(uidForChunk(ch))) out.push(o);
+  }
+  // its collision shells too (2026-12-25, the user: "Make sure when moving perk machines it moves it's collision too"):
+  // drawn apart, in worldGroup, by their node's uid
+  for (const o of worldGroup.children) if (o.userData.uid != null && uids.includes(o.userData.uid) && !out.includes(o)) out.push(o);
+  return out;
+}
+// a built-in piece whose kind Click selects has unticked (2026-12-26: a machine was still picked by its own model)
+function zmBakedOff(uid) {
+  const m = /^(?:zone|bound)_svperk_(z[wx]\d+|[a-z]+?)(?:_\d+)?_01$/i.exec(nodeOf(uid)?.name || '');
+  if (!m) return false;
+  const k = /^zw\d/i.test(m[1]) ? 'wall' : /^zx\d/i.test(m[1]) ? 'box' : 'perk';
+  return selOn['z_' + k] === false;
+}
+function zmBakedPick(uid) {
+  const n = nodeOf(uid);
+  // a wall buy's / mystery box's built board or model: that wall buy / box (2026-12-24)
+  const wx = /^(?:zone|bound)_svperk_z([wx])(\d+)_01$/i.exec(n?.name || '');
+  if (wx) {
+    const kind = wx[1].toLowerCase() === 'w' ? 'wall' : 'box';
+    const g = zmGroup.children.find((c) => c.userData.zm?.kind === kind && c.userData.zm.i === +wx[2]);
+    if (!g || !zmSelOn(g.userData.zm)) return false;
+    zmSelect(g);
+    return true;
+  }
+  const m = /^(?:zone|bound)_svperk_([a-z]+?)(?:_(\d+))?_01$/i.exec(n?.name || '');
+  if (!m) return false;
+  const g = zmGroup.children.find((c) => c.userData.zm?.kind === 'perk' && c.userData.zm.perk.kind === m[1].toLowerCase()
+                                   && (m[2] === undefined || c.userData.zm.perk.i === +m[2]));
+  if (!g) return false;
+  zmSelect(g);
+  return true;
+}
+// how a zombie comes in at a spawn [x, y, z, facing, door, way]: '' pops in, 'ground' climbs out of it, 'clip:<name>'
+const zmWay = (q) => (q && q.length > 5 && typeof q[5] === 'string' ? q[5] : '');
+let zmClips = null;     // the animations to pick from (asked once)
+function zmWayRow(z) {
+  const q = zmData.open_spawns[z.i], wrap = el('div');
+  wrap.style.cssText = 'margin-top:8px;font-size:12px';
+  const s = el('select'); s.id = 'zmWay'; s.style.fontSize = '12px';
+  s.append(new Option('pops in', ''), new Option('climbs out of the ground', 'ground'), new Option('plays an animation of your choice', 'clip'));
+  const way = zmWay(q), clip = way.startsWith('clip:') ? way.slice(5) : '';
+  s.value = way.startsWith('clip:') ? 'clip' : way;
+  const row = el('div'); row.style.cssText = 'display:flex;gap:6px;align-items:center';
+  row.append(el('span', 'muted', 'Comes in:'), s);
+  const inp = el('input'); inp.id = 'zmWayClip'; inp.setAttribute('list', 'zmWayClips'); inp.value = clip; inp.placeholder = 'type a few letters: zmb_, red_ ...';
+  inp.style.cssText = 'width:100%;margin-top:5px;font-size:12px'; inp.onkeydown = (e) => e.stopPropagation();
+  const dl = el('datalist'); dl.id = 'zmWayClips';
+  const note = el('div', 'muted', ''); note.style.marginTop = '4px';
+  const set = (w) => {
+    const now = zmData.open_spawns[z.i]; if (!now) return;
+    while (now.length < 4) now.push(0);
+    if (w) { if (now.length < 5) now[4] = -1; now[5] = w; now.length = 6; }
+    else now.length = now.length > 4 && now[4] >= 0 ? 5 : 4;
+    zmSave(); zmDraw();
+  };
+  const show = () => {
+    inp.style.display = s.value === 'clip' ? '' : 'none';
+    note.textContent = s.value === 'ground' ? 'It digs itself out where the post stands. The blue arrow is the way it faces: R, then the ring, turns it.'
+      : s.value === 'clip' ? 'It plays this once, then comes for the players. The blue arrow is the way it faces: R, then the ring, turns it.' : '';
+  };
+  const fill = async () => {
+    try { zmClips = zmClips || await post('sd_anim_names', {}); } catch (e) { note.textContent = e.message; return; }
+    if (!dl.children.length) for (const c of new Set([...(zmClips.rise || []), ...(zmClips.own || []), ...(zmClips.clips || [])])) dl.append(new Option(c, c));
+  };
+  s.onchange = () => {
+    show();
+    if (s.value === 'clip') { fill(); inp.focus(); if (inp.value.trim()) set('clip:' + inp.value.trim()); return; }
+    set(s.value);
+    toast(s.value ? 'Zombies climb out of the ground at this spawn (the next Build puts it in)' : 'Zombies pop in at this spawn', 'good');
+  };
+  inp.onchange = async () => {
+    const v = inp.value.trim().replace(/\.anim$/i, '');
+    if (!v) return set('');
+    if (!/^[\w-]{1,40}$/.test(v)) { toast('An animation name has only letters, numbers, _ and -', 'bad'); return; }
+    await fill();
+    const known = zmClips && [zmClips.rise, zmClips.own, zmClips.clips].some((l) => (l || []).includes(v));
+    set('clip:' + v);
+    toast(known ? `Zombies play ${v} at this spawn (the next Build puts it in)` : `${v} is not an animation of the game (yet): zombies pop in here until it is`, known ? 'good' : 'warn');
+  };
+  show(); if (s.value === 'clip') fill();
+  wrap.append(row, inp, dl, note);
+  return wrap;
+}
+function zmSelect(g) {
+  zmSelecting = true;
+  try { select(null); } finally { zmSelecting = false; }
+  zmSel = g;
+  zmBaked = zmBakedMeshes(zmBakedFor(g.userData.zm));
+  gizmo.setMode('translate');
+  gizmo.attach(g);
+  const z = g.userData.zm;
+  if (z.kind === 'climb') toast(`${zmName(z)}, its ${z.end ? 'top (blue)' : 'bottom (orange)'}: drag the handle to move this end, Delete takes the climb away`);
+  else if (z.kind === 'amb') {
+    const box = (zmData?.ambience || [])[z.i]?.shape === 'box';
+    toast(`${zmName(z)}: drag the handle to move it, Shift+S then the handle to size it${box ? ' (each side on its own, or all from the middle), R then the ring to turn it' : ''}, Delete takes it away`);
+  } else if (['window', 'door', 'wall'].includes(z.kind))
+    toast(`${zmName(z)}: drag the handle to move it, R then the ring to turn it, Shift+S then the handle to size it, Delete takes it away`);
+  else toast(`${zmName(z)}: drag the handle to move it, R then the ring to turn it, Delete takes it away`);
+  for (const r of document.querySelectorAll('#objList .row[data-zm]')) r.classList.toggle('sel', r.dataset.zm === zmKey(z));
+  zmInspector(z);
+}
+// the Inspector for a zombie piece: a spawn's door (2026-12-25, the user: "I need the option for some spawns not being
+// active until you've opened a debris or door"), a window's the same
+function zmInspector(z) {
+  const box = $('#inspector');
+  if (!box || !zmData) return;
+  box.innerHTML = '';
+  box.append(el('div', 'zm-insp', zmName(z)));
+  if (z.kind === 'open') {
+    const q = (zmData.open_spawns || [])[z.i];
+    if (!q) return;
+    const row = el('div');
+    row.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px';
+    const s = el('select');
+    s.style.fontSize = '12px';
+    s.title = 'Zombies come in at this spawn only once that door / debris is bought open';
+    s.append(new Option('always in use', '-1'), ...(zmData.doors || []).map((_d, i) => new Option(`after door ${i + 1} is bought`, String(i))));
+    s.value = String(q.length > 4 ? q[4] : -1);
+    s.onchange = () => {
+      const v = +s.value;
+      while (q.length < 4) q.push(0);
+      if (v >= 0) q[4] = v; else if (q.length > 5) q[4] = -1; else q.length = 4;   // (what comes after it is kept)
+      zmSave(); zmDraw();
+      toast(v >= 0 ? `This spawn waits for door ${v + 1} (the next Build puts it in)` : 'This spawn is always in use', 'good');
+    };
+    row.append(el('span', 'muted', 'Spawn in use:'), s);
+    box.append(row, zmWayRow(z));
+    if (!(zmData.doors || []).length) box.append(el('div', 'muted', 'This map has no doors / debris yet (Zombies > Door / debris).'));
+  } else if (z.kind === 'door') {   // its price and the doors / debris opened with it (2026-12-26)
+    const dr = zmData.doors[z.i];
+    if (!dr) return;
+    const row = el('div');
+    row.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px';
+    const p = el('input');
+    p.type = 'number'; p.step = 50; p.min = 0; p.value = dr.price; p.style.width = '70px';
+    p.onchange = () => { const d = zmData.doors[z.i]; if (d) { d.price = Math.max(0, Math.round(+p.value || 0)); zmSave(); renderAddPanel(); } };
+    row.append(el('span', 'muted', 'Price $'), p);
+    const lk = el('div');
+    lk.style.cssText = 'margin-top:8px;font-size:12px';
+    lk.append(el('div', 'muted', 'Linked with (buying any one opens them all):'),
+      zmLinkPick(z.i, () => { zmInspector(z); renderAddPanel(); }));
+    box.append(row, lk);
+  } else if (z.kind === 'ladder') {   // its price, the name its prompt says, what this spot does
+    const ld = (zmData.ladders || [])[z.i];
+    if (!ld) return;
+    const row = el('div');
+    row.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px;flex-wrap:wrap';
+    const p = el('input');
+    p.type = 'number'; p.step = 50; p.min = 0; p.value = ld.price; p.style.width = '70px';
+    p.onchange = () => { const l = zmData.ladders[z.i]; if (l) { l.price = Math.max(0, Math.round(+p.value || 0)); zmSave(); renderAddPanel(); } };
+    const nm = el('input'); nm.value = ld.name; nm.maxLength = 30; nm.style.width = '110px';
+    nm.onkeydown = (e) => e.stopPropagation();
+    nm.onchange = () => { const l = zmData.ladders[z.i]; if (l) { l.name = nm.value.trim() || 'the roof'; zmSave(); renderAddPanel(); } };
+    const cl = el('input'); cl.type = 'number'; cl.step = 1; cl.min = 0; cl.value = ld.cool ?? 10; cl.style.width = '56px'; cl.title = 'Seconds before it can be used again after a use (0: at once)';
+    cl.onchange = () => { const l = zmData.ladders[z.i]; if (l) { l.cool = Math.max(0, Math.min(3600, +cl.value || 0)); zmSave(); renderAddPanel(); } };
+    row.append(el('span', 'muted', 'Leads to'), nm, el('span', 'muted', 'Price $'), p, el('span', 'muted', 'Rests (s)'), cl);
+    box.append(row, el('div', 'muted', z.k === ld.spots.length - 1 ? 'The top: used here, the player goes to foot 1.'
+      : 'A foot: used here, the player goes to the top at once. The arrow is the way they face when they arrive.'));
+  } else if (z.kind === 'window') {
+    const b = (zmData.barricades || [])[z.i];
+    if (b) { const row = el('div'); row.style.cssText = 'margin-top:8px;font-size:12px'; row.append(el('span', 'muted', 'Window: '), zmDoorPick(b)); box.append(row);
+      const l = el('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px;cursor:pointer';
+      l.title = 'The Studio builds a low wooden wall under the boards, so the zombie has a window to climb over. Untick it where the map already has its own wall, window frame or broken door there.';
+      const c = el('input'); c.type = 'checkbox'; c.id = 'zmSill'; c.checked = b.sill !== false;
+      c.onchange = () => { const w = zmData.barricades[z.i]; if (!w) return; if (c.checked) delete w.sill; else w.sill = false; zmSave(); };
+      l.append(c, document.createTextNode('Add a low wall under the boards')); box.append(l);
+      box.append(el('div', 'muted', 'On: a wooden wall, 0.9 m high, is built below the boards. Off: only the boards, for a spot where the map already has a wall or a broken door. It only changes how it looks.'));
+      // the opening's own size: the boards spread over it (2026-12-27, the user: "fit it in the window for me")
+      const fit = el('div'); fit.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:8px;font-size:12px;flex-wrap:wrap';
+      fit.title = 'Where the opening starts and ends, measured up from the window\'s own marker (less than 0: below it). The boards are spread evenly over it. Leave both empty for boards of the usual size.';
+      const num = (key, name, step) => { const q = el('input'); q.type = 'number'; q.step = step; q.id = 'zmFit_' + key; q.style.width = '64px';
+        q.value = b[key] != null ? b[key] : '';
+        q.onchange = () => { const w = zmData.barricades[z.i]; if (!w) return; const v = parseFloat(q.value);
+          if (Number.isFinite(v)) w[key] = v; else delete w[key]; zmSave(); };
+        fit.append(el('span', 'muted', name), q); };
+      num('low', 'Boards from', 0.05); num('high', 'to', 0.05); num('out', 'm, out from the wall', 0.05); num('floor', 'm, floor at', 0.05); fit.append(el('span', 'muted', 'm'));
+      box.append(fit); }
+  }
+}
+// the Inspector made again after a save (the pieces are new objects then), while it still shows the selected piece
+function zmInspectAgain() {
+  const box = $('#inspector');
+  if (!zmSel || !box || !box.querySelector('.zm-insp') || (document.activeElement?.type === 'number' && box.contains(document.activeElement))) return;
+  zmInspector(zmSel.userData.zm);
+}
+// a zombie piece's name (the toast, the Objects list) and its key (the same piece after it is drawn again)
+function zmName(z) {
+  if (z.kind === 'perk') return z.perk.label;
+  if (z.kind === 'ladder') { const n = zmData?.ladders?.[z.i]?.spots.length || 0; return `Ladder ${z.i + 1}, ${z.k === n - 1 ? 'top' : `foot ${z.k + 1}`}`; }
+  if (z.kind === 'ending') return 'Buyable ending';
+  if (z.kind === 'boss') return 'Boss (Pig Josh)';
+  const w = z.kind === 'wall' ? (zmData?.walls || [])[z.i] : null;
+  const gun = w ? ((window.rdrZombieGuns || []).find((g) => g[0] === w.weapon) || [0, w.weapon])[1] : '';
+  return { window: 'Window', door: 'Door / debris', wall: 'Wall buy', open: 'Zombie spawn', spawn: 'Out-of-bounds spawn',
+           amb: 'Ambience zone', box: 'Mystery box', shieldtable: 'Shield table', shieldpart: 'Shield part', trap: 'Gatling trap',
+           climb: (zmData?.climbs || [])[z.i]?.vault ? 'Vault' : 'Climb' }[z.kind] + ` ${z.i + 1}` + (gun ? ` (${gun})` : '');
+}
+const zmKey = (z) => z.kind === 'perk' ? `perk:${z.mode}:${z.i}` : z.kind === 'ladder' ? `ladder:${z.i}:${z.k}` : `${z.kind}:${z.i}`;
+// the Click selects ticks for a zombie piece: each kind its own
+const zmSelOn = (z) => selOn['z_' + (z.kind === 'climb' && (zmData?.climbs || [])[z.i]?.vault ? 'vault' : z.kind)] !== false;
+const zmHidden = new Set();   // the Objects list's eye on a zombie piece (zmKey)
+// a machine's built meshes carried from its built spot b = [x, y, z, turn] to spot `at` turned `turn` (degrees): each
+// mesh's own place kept in userData the first time (its geometry is in level space)
+function zmPlaceBaked(list, b, at, turn) {
+  const d = THREE.MathUtils.degToRad((turn || 0) - (b[3] || 0));
+  const c = Math.cos(d), sn = Math.sin(d);
+  for (const m of list) {
+    if (!m.userData.zmOrig) m.userData.zmOrig = { p: m.position.clone(), r: m.rotation.y };
+    const o = m.userData.zmOrig;
+    // world v' = R(v + o.p - b) + at  ->  mesh position R(o.p - b) + at, its turn o.r + d
+    const x = o.p.x - b[0], z = o.p.z - b[2];
+    m.position.set(c * x + sn * z + at[0], o.p.y - b[1] + at[1], -sn * x + c * z + at[2]);
+    m.rotation.y = o.r + d;
+  }
+}
+// a handle's turn round the up axis from its facing (2026-12-25, the user: rotating the Juggernog machine "just goes half
+// way and then turns back the other way" -- rotation.y, an Euler angle read back from the gizmo's turn, only runs -90..90
+// degrees: past that x and z flip to 180 and y comes back)
+function zmYaw(o) {
+  const v = new THREE.Vector3(0, 0, 1).applyQuaternion(o.quaternion);
+  return Math.atan2(v.x, v.z);
+}
+function zmDragMove() {
+  if (!zmSel) return;
+  if (!zmFrom) zmFrom = { at: zmSel.position.clone(), baked: zmBaked.map((m) => m.position.clone()), rot: zmYaw(zmSel),
+                          brot: zmBaked.map((m) => m.rotation.y) };
+  const zc = zmSel.userData.zm;
+  if (zc && zc.kind === 'climb' && zmData?.climbs?.[zc.i]) {   // a climb's end dragged: its jump drawn again as it goes
+    const cl = zmData.climbs[zc.i], p = [zmSel.position.x, zmSel.position.y, zmSel.position.z];
+    const old = zmGroup.children.find((c) => c.userData.zmLine === `climb:${zc.i}`);
+    if (old) { zmGroup.remove(old); old.traverse((o) => { o.geometry?.dispose?.(); o.material?.dispose?.(); }); }
+    zmGroup.add(zmClimbArc(zc.end ? cl.at : p, zc.end ? p : cl.to, zc.i));
+    return;
+  }
+  // the model with it, moved and turned round the handle (2026-12-23)
+  const p0 = zmFrom.at, d = zmSel.position.clone().sub(p0), a = zmYaw(zmSel) - zmFrom.rot;
+  const c = Math.cos(a), sn = Math.sin(a);
+  zmBaked.forEach((m, k) => {
+    const x = zmFrom.baked[k].x - p0.x, z = zmFrom.baked[k].z - p0.z;
+    m.position.set(c * x + sn * z + p0.x + d.x, zmFrom.baked[k].y + d.y, -sn * x + c * z + p0.z + d.z);
+    m.rotation.y = zmFrom.brot[k] + a;
+  });
+}
+async function zmDragDone() {
+  const g = zmSel;
+  if (!g || !zmFrom) { zmFrom = null; return; }
+  zmFrom = null;
+  const z = g.userData.zm, at = [g.position.x, g.position.y, g.position.z].map((v) => +v.toFixed(3));
+  // sized with the handle (2026-12-24, the user: "I can't scale ambiant zones"): Shift+S, then an axis (that side
+  // only) or the middle (all of it). A ball zone's radius goes with the side pulled most; a box zone's sides each
+  // with their own axis; a window's width, a door's width / height / depth, a wall buy's width / height likewise
+  if (gizmo.mode === 'scale') {
+    const f = [g.scale.x, g.scale.y, g.scale.z].map((v) => Math.abs(v) || 1);
+    g.scale.set(1, 1, 1);
+    const most = f.reduce((a, v) => (Math.abs(v - 1) > Math.abs(a - 1) ? v : a), 1);
+    const cl = (v, lo, hi) => +Math.max(lo, Math.min(hi, v)).toFixed(3);
+    let msg = null;
+    const az = z.kind === 'amb' ? zmData.ambience[z.i] : null;
+    const dr = z.kind === 'door' ? zmData.doors[z.i] : null;
+    const wb = z.kind === 'wall' ? zmData.walls[z.i] : null;
+    const bw = z.kind === 'window' ? zmData.barricades[z.i] : null;
+    if (az && az.shape === 'box') {
+      az.size = zmAmbSize(az).map((v, k) => cl(v * f[k], 0.5, 400));
+      msg = `size ${az.size.join(' x ')} m`;
+    } else if (az) {
+      az.radius = cl((+az.radius || 8) * most, 0.5, 200);
+      msg = `radius ${az.radius} m`;
+    } else if (dr) {
+      dr.width = cl(dr.width * f[0], 0.6, 6); dr.height = cl(dr.height * f[1], 0.6, 4); dr.depth = cl((dr.depth ?? 0.3) * f[2], 0.05, 3);
+      msg = `${dr.width} x ${dr.height} x ${dr.depth} m`;
+    } else if (wb) {
+      wb.width = cl((+wb.width || 1.1) * f[0], 0.2, 4); wb.height = cl((+wb.height || 0.55) * f[1], 0.2, 3);
+      msg = `${wb.width} x ${wb.height} m`;
+    } else if (bw) {
+      bw.width = cl(bw.width * f[0], 0.6, 4);
+      msg = `width ${bw.width} m`;
+    }
+    if (!msg) { zmDraw(); toast('This one has no size to set: G moves it'); return; }
+    zmSave(); renderAddPanel(); toast(`${zmName(z)}: ${msg} (the next Build puts it so)`, 'good');
+    return;
+  }
+  if (z.kind === 'climb') {   // a climb's end: the bottom (at) or the top (to); not turned
+    const c = zmData.climbs && zmData.climbs[z.i];
+    if (gizmo.mode === 'rotate' || !c) { zmDraw(); return; }
+    c[z.end ? 'to' : 'at'] = at;
+    zmSave(); renderAddPanel();
+    toast(`Climb ${z.i + 1}: its ${z.end ? 'top' : 'bottom'} moved (${(c.to[1] - c.at[1]).toFixed(1)} m up)`, 'good');
+    return;
+  }
+  if (z.kind === 'ladder') {
+    const q = zmData.ladders?.[z.i]?.spots[z.k];
+    if (!q) { zmDraw(); return; }
+    if (gizmo.mode === 'rotate') q.turn = +((((THREE.MathUtils.radToDeg(zmYaw(g)) % 360) + 360) % 360).toFixed(1)); else q.at = at;
+    zmSave(); renderAddPanel(); toast(`${zmName(z)} ${gizmo.mode === 'rotate' ? `faces ${q.turn}°` : 'moved'} (the next Build puts it so)`, 'good');
+    return;
+  }
+  // turned (2026-12-23, the user: perk machines "can't rotate"): only round the up axis -- its turn in degrees
+  if (gizmo.mode === 'rotate') {
+    const turn = +((((THREE.MathUtils.radToDeg(zmYaw(g)) % 360) + 360) % 360).toFixed(1));
+    g.rotation.set(0, THREE.MathUtils.degToRad(turn), 0);
+    if (z.kind === 'perk') {
+      try {
+        const r = await post('sd_perk_spot_set', { archive: level.archive, mode: z.mode, i: z.i, turn });
+        if (r.ok === false) throw new Error(r.error_text);
+        zmPerks = r.perks || [];
+        { const pk = zmPerks.find((x) => x.mode === z.mode && x.i === z.i);
+          window.rdrShowdown?.perkSpotChanged?.(z.mode, z.i, r.key, pk && pk.own ? pk.at : null, turn); }
+        toast(`${z.perk.label} turned to ${turn}° (the next Build puts it so)`, 'good');
+      } catch (e) { toast('Not turned: ' + e.message, 'bad'); }
+      zmDraw();
+      return;
+    }
+    if (z.kind === 'open') {    // (the way it faces, [3])
+      const q = zmData.open_spawns?.[z.i];
+      if (q) { q[3] = turn; zmSave(); toast(`Turned to ${turn}° (the next Build puts it so)`, 'good'); }
+      return;
+    }
+    const list = { window: zmData.barricades, door: zmData.doors, wall: zmData.walls, box: zmData.boxes, amb: zmData.ambience, spawn: zmData.spawns,
+                   shieldtable: zmData.shield_tables, shieldpart: zmData.shield_parts, trap: zmData.traps, ending: zmEnding(), boss: zmBoss() }[z.kind];
+    if (list && list[z.i]) { list[z.i].turn = turn; zmSave(); renderAddPanel(); toast(`Turned to ${turn}° (the next Build puts it so)`, 'good'); }
+    return;
+  }
+  if (z.kind === 'perk') {
+    await zmPerkPlace(`${z.mode}:${z.i}`, { x: at[0], y: at[1], z: at[2] });
+    return;
+  }
+  if (z.kind === 'open') {   // (a spread spawn: just its point)
+    // (its facing and door kept: [x, y, z, facing, door])
+    if (zmData.open_spawns && zmData.open_spawns[z.i]) { zmData.open_spawns[z.i] = [...at.slice(0, 3), ...zmData.open_spawns[z.i].slice(3)]; zmSave(); renderAddPanel(); toast('Spawn moved (the next Build puts it there)', 'good'); }
+    return;
+  }
+  const list = { window: zmData.barricades, door: zmData.doors, wall: zmData.walls, box: zmData.boxes, amb: zmData.ambience, spawn: zmData.spawns,
+                   shieldtable: zmData.shield_tables, shieldpart: zmData.shield_parts, trap: zmData.traps, ending: zmEnding(), boss: zmBoss() }[z.kind];
+  if (list && list[z.i]) { list[z.i].at = at; zmSave(); renderAddPanel(); toast('Moved (the next Build puts it there)', 'good'); }
+}
+async function zmDeleteSel() {
+  const g = zmSel;
+  if (!g) return;
+  const z = g.userData.zm;
+  zmSel = null; zmBaked.forEach((m) => { m.visible = false; }); zmBaked = []; gizmo.detach();
+  if (z.kind === 'perk') {
+    try {
+      const r = await post('sd_perk_remove', { archive: level.archive, mode: z.mode, i: z.i });
+      if (r.ok === false) throw new Error(r.error_text);
+      zmPerks = r.perks || [];
+      window.rdrShowdown?.perkRemoved?.(z.mode, z.i);
+      toast(`${z.perk.label} taken out of the mode (the next Build takes it out of the levels)`, 'good');
+    } catch (e) { toast('Not taken out: ' + e.message, 'bad'); }
+    zmDraw(); renderAddPanel();
+    return;
+  }
+  if (z.kind === 'ladder') {   // one spot of it; with one left there is no ladder
+    const ld = zmData.ladders?.[z.i];
+    if (ld) { ld.spots.splice(z.k, 1); if (ld.spots.length < 2) zmData.ladders.splice(z.i, 1); zmSave(); renderAddPanel(); }
+    return;
+  }
+  if (z.kind === 'open') {
+    if (zmData.open_spawns && zmData.open_spawns[z.i]) { zmData.open_spawns.splice(z.i, 1); zmSave(); renderAddPanel(); }
+    return;
+  }
+  const list = { window: zmData.barricades, door: zmData.doors, wall: zmData.walls, box: zmData.boxes, amb: zmData.ambience,
+                 spawn: zmData.spawns, climb: zmData.climbs, shieldtable: zmData.shield_tables, shieldpart: zmData.shield_parts, trap: zmData.traps, ending: zmEnding(), boss: zmBoss() }[z.kind];
+  if (list && list[z.i]) {
+    if (z.kind === 'ending') delete zmData.ending;
+    else if (z.kind === 'boss') zmData.ending.boss.on = false;
+    else if (z.kind === 'door') { zmDoorOut(z.i); zmLinkOpen.clear(); }   // (2026-12-26: the Del key left the spawns' and windows' doors as they were)
+    else list.splice(z.i, 1);
+    if (z.kind === 'wall') zmGone.push(['wall', z.i]);
+    if (z.kind === 'window') zmData.spawns = zmData.spawns.filter((sp) => sp.window !== z.i).map((sp) => ({ ...sp, window: sp.window > z.i ? sp.window - 1 : sp.window }));
+    zmSave(); renderAddPanel();
+  }
+}
+// a perk machine's spot on this map: where the level was clicked (sub = "<mode>:<i>")
+async function zmPerkPlace(sub, p, at) {
+  const [mode, i] = String(sub || '').split(':').map(Number);
+  if (!Number.isFinite(mode) || !Number.isFinite(i)) { toast('Pick the machine first', 'warn'); return; }
+  try {
+    const r = await post('sd_perk_spot_set', { archive: level.archive, mode, i,
+      at: at === null ? null : [p.x, p.y, p.z].map((v) => +v.toFixed(3)) });
+    if (r.ok === false) throw new Error(r.error_text);
+    zmPerks = r.perks || [];
+    const pk = zmPerks.find((x) => x.mode === mode && x.i === i);
+    window.rdrShowdown?.perkSpotChanged?.(mode, i, r.key, pk && pk.own ? pk.at : null);
+    toast(at === null ? `${pk?.label || 'Machine'}: back to a spot the build picks` : `${pk?.label || 'Machine'} placed here (the next Build puts it in)`, 'good');
+  } catch (e) { toast('Not saved: ' + e.message, 'bad'); }
+  zmDraw(); renderAddPanel();
+}
+// Gamemodes' "Show in 3D Editor" (2026-12-23): the map in the editor, looking at a perk machine or a mystery box
+window.rdrShowZombies = async (archive, focus) => {
+  showTab('editor');
+  if (!level || String(level.archive).toUpperCase() !== String(archive).toUpperCase()) {
+    await loadLevelByRef(archive, null, null);
+    for (let k = 0; k < 60 && !(level && String(level.archive).toUpperCase() === String(archive).toUpperCase()); k++) await new Promise((r) => setTimeout(r, 250));
+  }
+  await zmLoad(true);
+  let at = null;
+  if (focus?.kind === 'perk') at = (zmPerks.find((x) => x.mode === focus.mode && x.i === focus.i) || {}).at;
+  if (focus?.kind === 'box') at = ((zmData?.boxes || [])[focus.i || 0] || {}).at;
+  if (focus?.kind === 'shieldtable') at = ((zmData?.shield_tables || [])[focus.i || 0] || {}).at;
+  if (focus?.kind === 'trap') at = ((zmData?.traps || [])[focus.i || 0] || {}).at;
+  if (focus?.kind === 'ending') at = (zmEnding()[0] || {}).at;
+  // (its group opened in the Zombies section)
+  const grp = { perk: 'perks', box: 'boxes', shieldtable: 'shield', trap: 'traps', ending: 'ending' }[focus?.kind];
+  if (grp) { localStorage['zmOpen_' + grp] = '1'; if (at) renderAddPanel(); }
+  if (at) {
+    controls.target.set(at[0], at[1] + 1, at[2]);
+    camera.position.set(at[0] + 4, at[1] + 4, at[2] + 6);
+    controls.update?.();
+  } else if (focus?.kind === 'shieldtable') toast('This map has no shield table yet: Place > Shield table, then click where it goes (and its three parts)', 'warn');
+  else if (focus?.kind === 'trap') toast('This map has no trap yet: Zombies > Place > Gatling trap, then click where the gun stands', 'warn');
+  else if (focus?.kind === 'ending') toast('This map has no buyable ending yet: Zombies > Buyable ending, then click where it is bought', 'warn');
+  else if (focus?.kind === 'box') toast('This map has no mystery box yet: Zombies > Mystery box, then click where it goes', 'warn');
+  if (focus?.kind === 'perk') {   // the Zombies section, its row (Move) in reach
+    renderAddPanel();
+  }
+};
+// a window's "behind door" pick: its zombies come once that door is bought open
+function zmDoorPick(b) {
+  const s = el('select');
+  s.style.fontSize = '11px';
+  s.title = 'Behind a door: its zombies come once that door is bought open';
+  s.append(new Option('no door', '-1'), ...zmData.doors.map((_d, i) => new Option(`behind door ${i + 1}`, String(i))));
+  s.value = String(b.door ?? -1);
+  s.onchange = () => { b.door = +s.value; zmSave(); };
+  return s;
+}
+
+// made again, the panel keeps its place (2026-12-28, the user: "changing a setting resets the scroll"): the sidebar's own
+// scroll, each group's list, and the box being typed in (what is typed but not entered yet is put back too)
 function renderAddPanel() {
+  const parts = ['#addPanel', '#zmTab'].map((q) => document.querySelector(q)).filter(Boolean);
+  const ups = [];
+  for (const p of parts) for (let n = p; n; n = n.parentElement) if (!ups.some((u) => u[0] === n) && (n.scrollTop || n.scrollLeft)) ups.push([n, n.scrollTop, n.scrollLeft]);
+  const lists = parts.flatMap((p) => [...p.querySelectorAll('[data-zmrows]')]).filter((n) => n.scrollTop).map((n) => [n.dataset.zmrows, n.scrollTop]);
+  const FIELDS = 'input, select, button', a = document.activeElement;
+  const home = a && (a.closest('[data-zmgroup]') || parts.find((p) => p.contains(a)));
+  const was = home && parts.some((p) => p.contains(a)) && a.matches(FIELDS)
+    ? { q: home.dataset.zmgroup ? `[data-zmgroup="${home.dataset.zmgroup}"]` : '#' + home.id, k: [...home.querySelectorAll(FIELDS)].indexOf(a), of: home.querySelectorAll(FIELDS).length,
+        tag: a.tagName, type: a.type, typed: a.dataset.typed ? a.value : null } : null;
+  renderAddPanelNow();
+  for (const [k, y] of lists) { const n = document.querySelector(`[data-zmrows="${k}"]`); if (n) n.scrollTop = y; }
+  if (was) {
+    const h = document.querySelector(was.q), all = h ? h.querySelectorAll(FIELDS) : [], n = all[was.k];
+    if (n && all.length === was.of && n.tagName === was.tag && n.type === was.type) {
+      n.focus({ preventScroll: true });
+      if (was.typed != null && was.typed !== n.value) {
+        n.value = was.typed; n.dataset.typed = '1';
+        n.addEventListener('blur', () => { if (n.dataset.typed) n.dispatchEvent(new Event('change')); }, { once: true });
+      }
+    }
+  }
+  for (const [n, y, x] of ups) { n.scrollTop = y; n.scrollLeft = x; }
+}
+document.addEventListener('input', (e) => { if (e.target.tagName === 'INPUT' && e.target.closest?.('#addPanel, #zmTab')) e.target.dataset.typed = '1'; }, true);
+document.addEventListener('change', (e) => { if (e.target.dataset) delete e.target.dataset.typed; }, true);
+function renderAddPanelNow() {
   const box = document.querySelector('#addPanel');
   if (!box || !CC_ADD_KINDS) return;
   const s = cc();
@@ -6146,32 +9728,43 @@ function renderAddPanel() {
   s.add = s.add || { kind: 'box', sub: '' };
   const sel = el('select');
   sel.style.cssText = 'width:100%;font-size:11px';
+  // (2026-12-27, the user: the zombie objects "only ... in the zombies tab": while one of those is being placed, s.add is
+  // its kind and this list keeps its own pick, s.addHere)
+  const zk = /^z/.test(s.add.kind);
+  if (zk && !zmShowdown()) { if (s.tool === 'addnode') { s.tool = null; renderer.domElement.style.cursor = ''; } s.add = s.addHere || { kind: 'box', sub: '' }; }
+  const placingZ = zk && zmShowdown() && s.tool === 'addnode';
+  if (zk && !placingZ) s.add = s.addHere || { kind: 'box', sub: '' };
+  const mine = placingZ ? (s.addHere = s.addHere || { kind: 'box', sub: '' }) : (s.addHere = s.add);
+  if (!CC_ADD_KINDS.some((k) => k[0] === mine.kind)) { mine.kind = 'box'; mine.sub = ''; }
   for (const [k, t] of CC_ADD_KINDS) {
-    const o = el('option', null, t); o.value = k; if (k === s.add.kind) o.selected = true; sel.append(o);
+    const o = el('option', null, t); o.value = k; if (k === mine.kind) o.selected = true; sel.append(o);
   }
-  sel.onchange = () => { s.add = { kind: sel.value, sub: '' }; renderAddPanel(); };
+  const placeHere = () => { if (placingZ) { s.tool = null; renderer.domElement.style.cursor = ''; if (zmClimbFrom) { zmClimbFrom = null; zmDraw(); } } };
+  sel.onchange = () => { placeHere(); s.add = s.addHere = { kind: sel.value, sub: '' }; renderAddPanel(); };
   box.append(sel);
   let subs = null;
-  if (s.add.kind === 'box') subs = [['', 'any type']].concat(Object.keys(BOX_TYPES).map((k) => [k.toLowerCase(), BOX_TYPES[k].label]));
-  if (s.add.kind === 'line') subs = [['', 'any type']].concat(Object.keys(LINE_TYPES).map((k) => [k.toLowerCase(), LINE_TYPES[k].label]));
-  if (s.add.kind === 'spawn') subs = [['1', '1 player'], ['2', '2 players'], ['3', '3 players'], ['4', '4 players']];
-  if (s.add.kind === 'aispt') {
+  if (mine.kind === 'box') subs = [['', 'any type']].concat(Object.keys(BOX_TYPES).map((k) => [k.toLowerCase(), BOX_TYPES[k].label]));
+  if (mine.kind === 'line') subs = [['', 'any type']].concat(Object.keys(LINE_TYPES).map((k) => [k.toLowerCase(), LINE_TYPES[k].label]));
+  if (mine.kind === 'spawn') subs = [['1', '1 player'], ['2', '2 players'], ['3', '3 players'], ['4', '4 players']];
+  if (mine.kind === 'aispt') {
     const gs = [...new Set((levelEvents?.spawn_groups || []).map((g) => g.group))];
     subs = gs.length ? gs.map((g) => [g, g]) : [['', '(this level has no AI spawn groups)']];
   }
   if (subs) {
-    if (!subs.some((x) => x[0] === s.add.sub)) s.add.sub = subs[0][0];
+    if (!subs.some((x) => x[0] === mine.sub)) mine.sub = subs[0][0];
     const ss = el('select');
     ss.style.cssText = 'width:100%;font-size:11px;margin-top:3px';
-    for (const [k, t] of subs) { const o = el('option', null, t); o.value = k; if (k === s.add.sub) o.selected = true; ss.append(o); }
-    ss.onchange = () => { s.add.sub = ss.value; };
+    for (const [k, t] of subs) { const o = el('option', null, t); o.value = k; if (k === mine.sub) o.selected = true; ss.append(o); }
+    ss.onchange = () => { mine.sub = ss.value; };
     box.append(ss);
   }
-  const b = el('button', s.tool === 'addnode' ? 'primary' : '',
-               s.tool === 'addnode' ? 'Placing — click in the level (Esc)' : 'Place — click in the level');
+  const placing = s.tool === 'addnode' && !placingZ;
+  const b = el('button', placing ? 'primary' : '', placing ? 'Placing — click in the level (Esc)' : 'Place — click in the level');
   b.style.cssText = 'width:100%;font-size:11px;margin-top:4px';
   b.onclick = () => {
     ccClearDraft(); ccEndShell(false);
+    placeHere();
+    s.add = mine;
     s.tool = s.tool === 'addnode' ? null : 'addnode';
     renderer.domElement.style.cursor = s.tool ? 'crosshair' : '';
     renderAddPanel(); renderCollCreator();
@@ -6183,6 +9776,15 @@ function renderAddPanel() {
     + 'else of one from another level. Select anything and press Delete to remove it. Buildings & props: Place copies… '
     + 'on a selected one; collision: the Collision editor.';
   box.append(note);
+  // (its own Zombies section above Add to level -- 2026-12-24)
+  const zt = $('#zmTab'), zh = $('#zmHead');
+  if (zt) {
+    zt.innerHTML = '';
+    const on = zmShowdown();
+    zt.style.display = on ? '' : 'none';
+    if (zh) zh.style.display = on ? '' : 'none';
+    if (on) zmPanel(zt);
+  } else zmPanel(box);
 
   ccImportPanel(box);
 
@@ -6245,6 +9847,7 @@ function ccModeLabel() {
   const s = window.__cc;
   if (s && s.boxSel) return 'Box select — drag a box';
   if (s && s.tool === 'draw') return 'Draw shape — Shift+click points';
+  if (s && s.spline) return 'Edit points — Shift+click adds, Del removes, Tab leaves';
   if (s && (s.tool === 'corners' || s.handles?.length)) return 'Transform — edit points (T)';
   if (s && s.tool === 'faces') return 'Select faces — ' + ({ translate: 'Move (G)', rotate: 'Rotate (R)', scale: 'Scale (Shift+S)' }[s.giz.mode] || 'Move (G)');
   const giz = s && s.draft && s.giz.object === s.draft.mesh ? s.giz : gizmo;
@@ -6267,6 +9870,21 @@ function ccModeBox() {
   const left = lg.offsetLeft + lg.offsetWidth + 6, top = lg.offsetTop;
   if (b.style.left !== left + 'px') b.style.left = left + 'px';
   if (b.style.top !== top + 'px') b.style.top = top + 'px';
+  // Save level, in the view itself: full screen hides the header's Save Level, and moves wait for it (2026-12-18,
+  // the user: "a Save level button in the 3D editor so we can make a bunch of changes")
+  let sv = document.querySelector('#vpSaveLevel');
+  if (!sv) {
+    sv = document.createElement('button');
+    sv.id = 'vpSaveLevel';
+    sv.style.cssText = 'position:absolute;z-index:6;font-size:11px;padding:3px 10px;border-radius:4px;white-space:nowrap;'
+      + 'background:var(--sheet-a);border:1px solid var(--line);color:var(--fg);cursor:pointer';
+    sv.onclick = (e) => { e.stopPropagation(); saveLevelPressed(); };
+    lg.parentElement.append(sv);
+    updateSaveLevelBtn();
+  }
+  const sl = left + b.offsetWidth + 6;
+  if (sv.style.left !== sl + 'px') sv.style.left = sl + 'px';
+  if (sv.style.top !== top + 'px') sv.style.top = top + 'px';
 }
 
 // ----------------------------------------------------- box select
@@ -6295,30 +9913,64 @@ function ccBoxSelectObjects(x0, y0, x1, y1, add) {
   };
   const only = s.boxOnlyShown !== false;
   const uids = new Set();
-  const consider = (o) => {
-    if (only && o.visible === false) return;
-    const uid = o.userData.uid ?? o.userData.instanceOf;
-    if (uid === undefined || uid === null) return;
+  const centre = (o) => {
     const c = new THREE.Vector3();
     if (o.geometry) {
       if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
       c.copy(o.geometry.boundingSphere.center).applyMatrix4(o.matrixWorld);
     } else o.getWorldPosition(c);
-    if (inside(c)) uids.add(uid);
+    return c;
   };
-  for (const [k, g] of Object.entries(groups)) {
-    if (only && !g.visible) continue;
-    for (const o of g.children) consider(o);
+  const consider = (o) => {
+    if (only && o.visible === false) return;
+    // (a level model is a drawn surface: the node that places it -- 2026-12-24, the user: box select "isn't selecting
+    // objects like I want it to"; the buildings never had a uid of their own, so a box round them took nothing)
+    let uid = o.userData.uid ?? o.userData.instanceOf ?? o.userData.castFor;
+    if ((uid === undefined || uid === null) && o.userData.render) uid = uidForChunk(o.userData.render.chunk);
+    if (uid === undefined || uid === null) return;
+    if (inside(centre(o))) uids.add(uid);
+  };
+  // the same as a click may select: the Click selects ticks and the Art / Collision pick (2026-12-24, the user: "make
+  // sure the same logic is applied to box select")
+  const art = pickFilter !== 'collision', coll = pickFilter !== 'art';
+  if (coll)
+    for (const [k, g] of Object.entries(groups)) {
+      if ((only && !g.visible) || selOn['m_' + k] === false) continue;
+      for (const o of g.children) consider(o);
+    }
+  if (art && (!only || renderGroup.visible)) {
+    if (selOn.models !== false) for (const o of renderGroup.children) consider(o);
+    if (selOn.copies !== false) for (const o of instanceGroup.children) consider(o);
   }
-  if (!only || renderGroup.visible) for (const o of renderGroup.children) consider(o);
-  if (!only || worldGroup.visible) for (const o of worldGroup.children) consider(o);
+  if (art && selOn.cast !== false && (!only || castGroup.visible)) for (const o of castGroup.children) consider(o);
+  if (coll && selOn.collision !== false && (!only || worldGroup.visible)) for (const o of worldGroup.children) consider(o);
+  // the Zombies pieces in the box: one is selected at a time (its handle moves it), so the nearest one when the box
+  // caught nothing else
+  const zms = [];
+  if (zmGroup.visible || !only)
+    for (const g of zmGroup.children) {
+      const z = g.userData.zm;
+      if (!z || (only && g.visible === false)) continue;
+      if (!zmSelOn(z)) continue;
+      const c = g.getWorldPosition(new THREE.Vector3());
+      if (inside(c)) zms.push([c.distanceTo(camera.position), g]);
+    }
+  // (a machine / board / door the build baked into the level is not taken: its Zombies piece stands for it)
+  const real = [...uids].filter((u) => nodeOf(u) && !/^(zone|bound)_(svperk_|crack0\dz[bd])/i.test(nodeOf(u).name || ''));
+  if (!real.length && zms.length && !add) {
+    zms.sort((a, b) => a[0] - b[0]);
+    zmSelect(zms[0][1]);
+    if (zms.length > 1) toast(`${zms.length} zombie pieces in the box: the nearest is selected (they move one at a time; `
+      + 'the Objects list has them all)', 'good');
+    return;
+  }
   if (!add) select(null);
   let n = 0;
-  for (const u of uids) {
-    if (!nodeOf(u)) continue;
+  for (const u of real) {
     if (!selection.has(u)) { select(u, true); n++; }
   }
-  toast(`${selection.size} selected` + (n ? ` (${n} from the box)` : ''), 'good');
+  toast(`${selection.size} selected` + (n ? ` (${n} from the box)` : '')
+    + (zms.length ? ` -- ${zms.length} zombie piece(s) in it left out (they are selected one at a time)` : ''), 'good');
 }
 
 (function ccBoxSelDrag() {
@@ -6615,10 +10267,50 @@ function motionFields(box, obj, key, opts = {}) {
   const again = () => { const tmp = el('div'); wrap.replaceWith(motionFields(tmp, obj, key, opts)); };
   wrap.append(row(el('span', 'muted', opts.label || 'Moving part'),
                   sel(m.kind, (opts.noNone ? [] : [['none', 'Not moving']]).concat(
-                      [['spin', 'Spin'], ['swing', 'Swing'], ['slide', 'Slide there and back']]),
-                      (v) => { m.kind = v; if (v === 'swing' && !opts.noPivot) m.pivot = 'top'; if (opts.onChange) opts.onChange(); else again(); },
-                      'Moves in the game, looping: a windmill, a swinging sign, a lift')));
-  if (m.kind !== 'none') {
+                      [['spin', 'Spin'], ['swing', 'Swing'], ['slide', 'Slide there and back'],
+                       ['path', 'Follow a path (a track of points)']],
+                      opts.clip ? [['clip', `Its own animation (from the file, ${opts.clip})`]] : []),
+                      (v) => { m.kind = v; if (v === 'swing' && !opts.noPivot) m.pivot = 'top';
+                               if (v === 'path') { if (!m.points) m.points = [[0, 3, 0]]; if (!m.waits) m.waits = [1, 1]; m.pivot = 'centre'; }
+                               if (opts.onChange) opts.onChange(); else again(); },
+                      'Moves in the game, looping: a windmill, a swinging sign, a lift, a platform on a track')));
+  if (m.kind === 'path') {
+    // 2026-12-17, the user: "place platforms and have them be on tracks to move in patterns"
+    const help = el('div', 'muted', 'One point a line: x y z (metres from where it stands; y is up), then how long '
+      + 'it waits there. The first line is the wait where it starts.');
+    help.style.cssText = 'font-size:10px;line-height:1.4;margin:2px 0';
+    wrap.append(help);
+    const ta = el('textarea');
+    ta.rows = Math.min(8, (m.points?.length || 1) + 2);
+    ta.style.cssText = 'width:100%;font-size:11px;font-family:monospace';
+    const fmt = (v) => (+v).toFixed(2).replace(/\.?0+$/, '') || '0';
+    ta.value = [`start   wait ${fmt(m.waits?.[0] || 0)}`]
+      .concat((m.points || []).map((p, k) => `${fmt(p[0])} ${fmt(p[1])} ${fmt(p[2])}   wait ${fmt(m.waits?.[k + 1] || 0)}`)).join('\n');
+    ta.onkeydown = (e) => e.stopPropagation();
+    ta.oninput = () => {
+      const pts = [], waits = [0];
+      for (const line of ta.value.split('\n')) {
+        const w = /wait\s+(-?[\d.]+)/i.exec(line);
+        if (/^\s*start/i.test(line)) { waits[0] = w ? +w[1] : 0; continue; }
+        const nums = line.replace(/wait\s+-?[\d.]+/i, '').trim().split(/[\s,]+/).filter(Boolean).map(Number);
+        if (nums.length >= 3 && nums.slice(0, 3).every(Number.isFinite)) { pts.push(nums.slice(0, 3)); waits.push(w ? +w[1] : 0); }
+      }
+      m.points = pts; m.waits = waits;
+    };
+    wrap.append(ta);
+    const r = row(num('Seconds moving (a loop)', m.seconds, (v) => { m.seconds = v; }, '0.5', 'The time it takes to travel the whole loop, waits not counted'));
+    const l = el('label'); const c = el('input'); c.type = 'checkbox'; c.checked = !!m.back;
+    c.onchange = () => { m.back = c.checked; }; l.append(c, document.createTextNode(' Back the same way'));
+    l.title = 'Off: from the last point straight back to the start (a loop). On: back along the points, last to first.';
+    r.append(l);
+    wrap.append(r);
+    const n = el('div', 'muted', 'Solid: players ride it. Keep its lowest point above the ground all the way.');
+    n.style.cssText = 'font-size:10px;line-height:1.4'; wrap.append(n);
+  } else if (m.kind === 'clip') {
+    const n = el('div', 'muted', 'It plays the animation saved in the file, looping, as in your 3D program. '
+      + (opts.clipParts > 1 ? `Its ${opts.clipParts} moving pieces come in as ${opts.clipParts} parts, each following its own bone or object.` : ''));
+    n.style.cssText = 'font-size:10px;line-height:1.4'; wrap.append(n);
+  } else if (m.kind !== 'none') {
     wrap.append(row(sel(m.axis, [['y', m.kind === 'slide' ? 'Up / down (y)' : 'Round the up axis (y)'],
                                  ['x', m.kind === 'slide' ? 'Along x' : 'Round x'], ['z', m.kind === 'slide' ? 'Along z' : 'Round z']],
                         (v) => { m.axis = v; }, 'The game\'s axes: y is up'),
@@ -6639,6 +10331,142 @@ function motionFields(box, obj, key, opts = {}) {
   }
   box.append(wrap);
   return wrap;
+}
+
+// The inspector's "Rides with a track piece" (2026-12-18, the user: attach objects to other objects that move in the
+// game): on a track level, a zone can be carried by one track piece -- the piece's own .til lists it
+// (NumAttachedZones), which the game's track manager reads with the piece. Railroaded's breakable fence posts ride
+// their pieces this way. Written at once (one Ctrl+Z).
+function renderTrackRide(box, n) {
+  if (n.kind !== 'zone' || n.readonly || !level) return;
+  const frames = levelEvents?.frames || [];
+  const tiles = frames.filter((f) => f.kind === 'tile');
+  if (!tiles.length) return;
+  const name = n.name || '';
+  const pieces = [...new Map(tiles.map((f) => [f.module.toLowerCase(), f.module])).values()];
+  const on = tiles.find((f) => (f.attached || []).some((z) => z.toLowerCase() === name.toLowerCase()));
+  const own = n.frame && tiles.find((f) => f.id === n.frame && !(f.attached || []).length);
+  box.append(el('h3', '', 'Rides with a track piece'));
+  box.lastChild.style.cssText = 'margin:14px 0 4px';
+  const sel = el('select');
+  sel.style.cssText = 'width:100%;font-size:11px';
+  const none = el('option', null, '(none: it stays where it is in the world)'); none.value = ''; sel.append(none);
+  for (const p of pieces) {
+    const o = el('option', null, p.replace(/^lvl_[a-z0-9]+_tile_/i, '') + (tiles.filter((f) => f.module.toLowerCase() === p.toLowerCase()).length > 1 ? ' (laid more than once)' : ''));
+    o.value = p; sel.append(o);
+  }
+  sel.value = on ? on.module : '';
+  sel.title = 'The track piece this zone is carried with as the level scrolls past (that piece\'s own .til, NumAttachedZones)';
+  sel.onchange = async () => {
+    sel.disabled = true;
+    try {
+      const r = await post('tile_attach', { archive: level.archive, area: level.area, zone: name, tile: sel.value });
+      if (!r.ok) throw new Error(r.error_text || 'not written');
+      const back = (r.created || []).length
+        ? ` (${r.created[0]} is new: pick "(none)" here to take it off again)` : ' Ctrl+Z takes it back.';
+      toast(sel.value ? `${name} rides ${r.tile} now (its .til).${back}`
+        : `${name} rides no track piece now.${back}`, 'good');
+      eventsFor = null;
+      refreshHistory();
+      await reloadLevel(true, false);
+    } catch (e) { toast('Not attached: ' + e.message, 'bad'); sel.value = on ? on.module : ''; }
+    finally { sel.disabled = false; }
+  };
+  box.append(sel);
+  const note = el('div', 'muted', on
+    ? `Carried with ${on.module} (its .til lists it).`
+    : own ? `Part of the track piece ${own.module} itself (in its own files): it rides that piece already.`
+      : 'Not carried by a track piece: pick one to make it ride that piece in the game.');
+  note.style.cssText = 'font-size:11px;line-height:1.5;margin-top:3px';
+  box.append(note);
+}
+
+// The inspector's Train car section (2026-12-18, the user: "start on the train car .veh editor"): a zone in a train
+// car's own files linked to that car through the car's .veh lists. The game looks each listed name up as
+// zone_<name>_<NN> and hangs at the level start if one is missing, so the server only accepts zones it can find.
+const CAR_LIST_LABEL = {
+  NumDamageZones: 'Damage zone',
+  NumWindows: 'Window (breakable)',
+  NumZoneGuns: 'Gun',
+};
+const CAR_LIST_PLURAL = { NumDamageZones: 'Damage zones', NumWindows: 'Breakable windows', NumZoneGuns: 'Guns' };
+function renderCarLink(box, n) {
+  if (n.kind !== 'zone' || n.readonly || !level) return;
+  const cars = levelEvents?.train_cars || {};
+  const mod = (n.source || '').toLowerCase().replace(/\.[a-z0-9]+$/, '');
+  const car = cars[mod];
+  if (!car) return;
+  const name = n.name || '';
+  const m = /^zone_(.+)_(\d\d)$/i.exec(name);
+  const short = m ? m[1] : null;
+  const carName = mod.replace(/^lvl_[a-z0-9]+_/i, '');
+  box.append(el('h3', '', 'Train car · ' + carName));
+  box.lastChild.style.cssText = 'margin:14px 0 4px';
+  const inList = short && Object.keys(CAR_LIST_LABEL).find((k) => (car.lists[k] || []).some((x) => x.toLowerCase() === short.toLowerCase()));
+  if (short) {
+    const sel = el('select');
+    sel.style.cssText = 'width:100%;font-size:11px';
+    const none = el('option', null, '(not linked: it just rides along in the car\'s files)'); none.value = ''; sel.append(none);
+    for (const [k, lab] of Object.entries(CAR_LIST_LABEL)) {
+      const o = el('option', null, 'Linked to the car as a ' + lab.toLowerCase() + ` (${k})`); o.value = k; sel.append(o);
+    }
+    sel.value = inList || '';
+    sel.title = `The car's .veh lists. The game finds each listed zone by name (zone_${short}_01 for the first ${carName}) and links it to that car`;
+    sel.onchange = async () => {
+      sel.disabled = true;
+      try {
+        const r = await post('car_link', { archive: level.archive, area: level.area, zone: name, list: sel.value });
+        if (!r.ok) throw new Error(r.error_text || 'not written');
+        toast(sel.value ? `${name} is linked to ${carName} as a ${CAR_LIST_LABEL[sel.value].toLowerCase()} now (its .veh). Ctrl+Z takes it back.`
+          : `${name} is not in ${carName}'s lists now. Ctrl+Z takes it back.`, 'good');
+        eventsFor = null;
+        refreshHistory();
+        await reloadLevel(true, false);
+      } catch (e) { toast('Not changed: ' + e.message, 'bad'); sel.value = inList || ''; }
+      finally { sel.disabled = false; }
+    };
+    box.append(sel);
+  } else {
+    box.append(el('div', 'muted', 'The game finds a car\'s linked zones as zone_<name>_01, so this one can\'t be linked.'));
+  }
+  const rows = [];
+  if (car.driver) rows.push(`Driver: ${car.driver}`);
+  for (const [k, lab] of Object.entries(CAR_LIST_LABEL)) {
+    const l = car.lists[k] || [];
+    rows.push(`${CAR_LIST_PLURAL[k]} (${l.length}): ${l.length ? l.join(', ') : 'none'}`);
+  }
+  rows.push(car.count > 1 ? `The train has ${car.count} of this car: each copy looks for its own zones (_01, _02, ...).`
+    : car.count === 1 ? 'The train has 1 of this car.' : 'This car is not in the train list (.trn).');
+  const note = el('div', 'muted', rows.join('\n'));
+  note.style.cssText = 'font-size:11px;line-height:1.5;margin-top:3px;white-space:pre-wrap';
+  box.append(note);
+}
+
+// The inspector's Skybox switch (2026-12-23, the user: "an option for making a skybox follow the player ... in the 3D
+// editor"): the game draws a zone named zone_skydome... as the level's sky, kept round the camera -- the model's zone
+// renamed so (route model_skybox, rdrstudio/modeladd.py set_skybox), or back. Ctrl+Z undoes it.
+// 2026-12-24: shown right above Shape, for any model -- one placed from the library on a new level too.
+function renderSkybox(box, n) {
+  if (n.kind !== 'zone') return;
+  const l = el('label'); l.style.cssText = 'display:flex;gap:6px;align-items:center;margin:8px 0 2px;font-size:12px';
+  const c = el('input'); c.type = 'checkbox'; c.checked = /^zone_skydome/i.test(n.name || '');
+  l.title = 'Makes this model the sky: in the game it stays round the player wherever he goes. '
+    + 'Its collision is taken out (a sky has none).';
+  c.onchange = async () => {
+    try {
+      const r = await post('model_skybox', { archive: level.archive, manifest: level.manifest, area: level.area,
+        zone: n.name, on: c.checked });
+      if (r.ok === false) throw new Error(r.error_text);
+      const extra = (r.collision_removed ? ` Its collision (${r.collision_removed} piece(s)) was taken out.` : '')
+        + (r.note ? ` Note: ${r.note}.` : '');
+      toast(r.changed ? `${n.name} is now ${r.zone}${c.checked ? ': the sky, it follows the player' : ''}.${extra} Ctrl+Z undoes it.`
+        : 'Nothing to change', r.note ? 'warn' : 'good');
+      await reloadLevel(true, true);
+      refreshHistory();
+    } catch (e) { c.checked = !c.checked; toast('Not changed: ' + e.message, 'bad'); }
+  };
+  l.append(c, document.createTextNode('Attach Skybox to Player'));
+  box.append(l);
 }
 
 // The inspector's Moving part section: what the zone's clip does, played in the view, and Change motion.
@@ -6772,13 +10600,15 @@ async function ccReadGlb(buf) {
   if (!json) throw new Error('the .glb has no scene description');
   const acc = (i) => {
     const a = json.accessors[i], bv = json.bufferViews[a.bufferView];
-    const n = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[a.type];
-    const T = { 5126: Float32Array, 5125: Uint32Array, 5123: Uint16Array, 5121: Uint8Array }[a.componentType];
+    const n = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16 }[a.type];
+    const T = { 5126: Float32Array, 5125: Uint32Array, 5123: Uint16Array, 5121: Uint8Array, 5122: Int16Array,
+                5120: Int8Array }[a.componentType];
     const stride = bv.byteStride || n * T.BYTES_PER_ELEMENT;
     const base = (bv.byteOffset || 0) + (a.byteOffset || 0);
     const out = [];
     const view = new DataView(bin);
-    const get = { 5126: 'getFloat32', 5125: 'getUint32', 5123: 'getUint16', 5121: 'getUint8' }[a.componentType];
+    const get = { 5126: 'getFloat32', 5125: 'getUint32', 5123: 'getUint16', 5121: 'getUint8', 5122: 'getInt16',
+                  5120: 'getInt8' }[a.componentType];
     for (let k = 0; k < a.count; k++)
       for (let c = 0; c < n; c++) out.push(view[get](base + k * stride + c * T.BYTES_PER_ELEMENT, true));
     return out;
@@ -6799,6 +10629,13 @@ async function ccReadGlb(buf) {
   };
   const positions = [], uvs = [], normals = [], groups = [], materials = [];
   const matIndex = new Map();
+  // the file's animation (2026-12-17, the user: import/export map models with their skeletons, to make moving parts):
+  // each triangle belongs to a part -- its object, or for a skinned mesh the bone most of its corners follow -- and
+  // each part's move is sampled 30 times a second.
+  const restWorld = ccGlbWorlds(json, null);
+  const triPart = [];
+  const partKeys = new Map();
+  const partOf = (key, info) => { if (!partKeys.has(key)) partKeys.set(key, Object.assign({ key }, info)); return key; };
   const visit = async (ni, parent) => {
     const nd = json.nodes[ni];
     const m = new THREE.Matrix4();
@@ -6807,6 +10644,8 @@ async function ccReadGlb(buf) {
                    new THREE.Vector3(...(nd.scale || [1, 1, 1])));
     const world = parent.clone().multiply(m);
     const nm = new THREE.Matrix3().getNormalMatrix(world);
+    const skin = nd.skin != null ? json.skins?.[nd.skin] : null;
+    const ibm = skin && skin.inverseBindMatrices != null ? acc(skin.inverseBindMatrices) : null;
     if (nd.mesh != null) for (const pr of json.meshes[nd.mesh].primitives) {
       if (pr.mode != null && pr.mode !== 4) continue;
       const P = acc(pr.attributes.POSITION);
@@ -6820,12 +10659,39 @@ async function ccReadGlb(buf) {
       }
       const start = positions.length / 3;
       const p = new THREE.Vector3(), q = new THREE.Vector3();
-      for (const i of I) {
-        p.set(P[3 * i], P[3 * i + 1], P[3 * i + 2]).applyMatrix4(world);
+      const J = skin && pr.attributes.JOINTS_0 != null ? acc(pr.attributes.JOINTS_0) : null;
+      const Wt = J && pr.attributes.WEIGHTS_0 != null ? acc(pr.attributes.WEIGHTS_0) : null;
+      // a skinned corner: its strongest bone's rest matrix (joint world . inverse bind) puts it where it is drawn
+      const boneOf = (i) => {
+        if (!J) return -1;
+        let best = 0;
+        for (let c = 1; c < 4; c++) if ((Wt ? Wt[4 * i + c] : 0) > (Wt ? Wt[4 * i + best] : 1)) best = c;
+        return J[4 * i + best];
+      };
+      const boneRest = (j) => {
+        const jn = skin.joints[j];
+        const b = new THREE.Matrix4();
+        if (ibm) b.fromArray(ibm.slice(16 * j, 16 * j + 16));
+        return restWorld[jn].clone().multiply(b);
+      };
+      const restCache = new Map();
+      for (let k = 0; k < I.length; k++) {
+        const i = I[k];
+        const j = boneOf(i);
+        let M = world;
+        if (j >= 0) { if (!restCache.has(j)) restCache.set(j, boneRest(j)); M = restCache.get(j); }
+        p.set(P[3 * i], P[3 * i + 1], P[3 * i + 2]).applyMatrix4(M);
         positions.push(p.x, p.y, p.z);
-        if (N) { q.set(N[3 * i], N[3 * i + 1], N[3 * i + 2]).applyMatrix3(nm).normalize(); normals.push(q.x, q.y, q.z); }
+        const nmM = j >= 0 ? new THREE.Matrix3().getNormalMatrix(M) : nm;
+        if (N) { q.set(N[3 * i], N[3 * i + 1], N[3 * i + 2]).applyMatrix3(nmM).normalize(); normals.push(q.x, q.y, q.z); }
         else normals.push(0, 1, 0);
         uvs.push(U ? U[2 * i] : 0, U ? U[2 * i + 1] : 0);
+        if (k % 3 === 0) {
+          // the triangle goes with its first corner's bone (or its object)
+          const jn = j >= 0 ? skin.joints[j] : null;
+          triPart.push(jn != null ? partOf('j' + jn, { joint: jn, ibm: ibm ? ibm.slice(16 * j, 16 * j + 16) : null })
+                                  : partOf('n' + ni, { node: ni }));
+        }
       }
       groups.push({ start, count: I.length, material: matIndex.get(key) });
     }
@@ -6835,8 +10701,157 @@ async function ccReadGlb(buf) {
   for (const r of (scene ? scene.nodes : json.nodes.map((_n, i) => i))) await visit(r, new THREE.Matrix4());
   const indices = positions.map((_x, i) => i).slice(0, positions.length / 3);
   if (!indices.length) throw new Error('the .glb holds no triangles');
-  return { positions, uvs, normals, indices, groups, materials };
+  const anim = ccGlbAnimation(json, acc, restWorld, partKeys, triPart);
+  return { positions, uvs, normals, indices, groups, materials, anim };
 }
+
+// every node's world matrix, its animated values at time t (anim: { channels }) taking the place of its own
+function ccGlbWorlds(json, over) {
+  const nodes = json.nodes || [];
+  const local = nodes.map((nd, i) => {
+    const t = new THREE.Vector3(...(nd.translation || [0, 0, 0]));
+    const r = new THREE.Quaternion(...(nd.rotation || [0, 0, 0, 1]));
+    const sc = new THREE.Vector3(...(nd.scale || [1, 1, 1]));
+    if (nd.matrix) new THREE.Matrix4().fromArray(nd.matrix).decompose(t, r, sc);
+    const o = over && over.get(i);
+    if (o) { if (o.translation) t.fromArray(o.translation); if (o.rotation) r.fromArray(o.rotation); if (o.scale) sc.fromArray(o.scale); }
+    return new THREE.Matrix4().compose(t, r, sc);
+  });
+  const parent = new Array(nodes.length).fill(-1);
+  nodes.forEach((nd, i) => (nd.children || []).forEach((c) => { parent[c] = i; }));
+  const world = new Array(nodes.length);
+  const get = (i) => {
+    if (world[i]) return world[i];
+    world[i] = parent[i] >= 0 ? get(parent[i]).clone().multiply(local[i]) : local[i].clone();
+    return world[i];
+  };
+  for (let i = 0; i < nodes.length; i++) get(i);
+  return world;
+}
+
+// {seconds, frames, parts: [{tris, matrices (16 numbers a frame: the part's move from where it rests), still}]} or null
+function ccGlbAnimation(json, acc, restWorld, partKeys, triPart) {
+  const anims = json.animations || [];
+  if (!anims.length || !partKeys.size) return null;
+  let best = null, dur = 0;
+  for (const a of anims) {
+    let d = 0;
+    for (const sm of a.samplers || []) { const tt = acc(sm.input); d = Math.max(d, tt[tt.length - 1] || 0); }
+    if (d > dur) { dur = d; best = a; }
+  }
+  if (!best || dur <= 0) return null;
+  const chans = best.channels.filter((c) => c.target && c.target.node != null && ['translation', 'rotation', 'scale'].includes(c.target.path))
+    .map((c) => {
+      const sm = best.samplers[c.sampler];
+      const n = c.target.path === 'rotation' ? 4 : 3;
+      const out = acc(sm.output);
+      const cubic = sm.interpolation === 'CUBICSPLINE';
+      return { node: c.target.node, path: c.target.path, n, times: acc(sm.input), out, cubic, step: sm.interpolation === 'STEP' };
+    });
+  const valueAt = (c, t) => {
+    const T = c.times, K = T.length, n = c.n;
+    const key = (k) => { const o = c.cubic ? (3 * k + 1) * n : k * n; return c.out.slice(o, o + n); };
+    if (t <= T[0]) return key(0);
+    if (t >= T[K - 1]) return key(K - 1);
+    let k = 0;
+    while (k < K - 2 && T[k + 1] <= t) k++;
+    const u = (t - T[k]) / ((T[k + 1] - T[k]) || 1);
+    const a = key(k), b = key(k + 1);
+    if (c.step) return a;
+    if (n === 4) {
+      const q = new THREE.Quaternion().fromArray(a).slerp(new THREE.Quaternion().fromArray(b), u);
+      return q.toArray();
+    }
+    return a.map((x, i) => x + (b[i] - x) * u);
+  };
+  const frames = Math.max(2, Math.min(3000, Math.round(dur * 30)));
+  const parts = [...partKeys.values()].map((p) => ({ ...p, tris: [], matrices: [] }));
+  const byKey = new Map(parts.map((p) => [p.key, p]));
+  triPart.forEach((k, t) => byKey.get(k).tris.push(t));
+  const restOf = (p) => restWorld[p.joint != null ? p.joint : p.node];
+  for (let f = 0; f < frames; f++) {
+    const over = new Map();
+    for (const c of chans) {
+      const o = over.get(c.node) || {};
+      o[c.path] = valueAt(c, f / 30);
+      over.set(c.node, o);
+    }
+    const W = ccGlbWorlds(json, over);
+    for (const p of parts) {
+      const id = p.joint != null ? p.joint : p.node;
+      const D = W[id].clone().multiply(restOf(p).clone().invert());
+      p.matrices.push(D.toArray());
+    }
+  }
+  for (const p of parts)
+    p.still = p.matrices.every((m) => m.every((v, i) => Math.abs(v - (i % 5 === 0 ? 1 : 0)) < 1e-4));
+  // parts that move the same way go together (a rigid model of several objects)
+  const same = (a, b) => a.matrices.every((m, f) => m.every((v, i) => Math.abs(v - b.matrices[f][i]) < 1e-4));
+  const merged = [];
+  for (const p of parts) {
+    if (!p.tris.length) continue;
+    const q = merged.find((x) => x.still === p.still && same(x, p));
+    if (q) q.tris.push(...p.tris); else merged.push({ tris: p.tris.slice(), matrices: p.matrices, still: p.still });
+  }
+  if (!merged.some((p) => !p.still)) return null;
+  return { seconds: frames / 30, frames, parts: merged };
+}
+
+// a plank platform (w x d x h metres, its top at y 0... h), its own little wood picture
+function ccPlatformMesh(dim) {
+  const { w, d, h } = dim;
+  const x0 = -w / 2, x1 = w / 2, z0 = -d / 2, z1 = d / 2, y0 = 0, y1 = h;
+  const faces = [
+    [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [0, 1, 0], [w, d]],
+    [[x0, y0, z1], [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [0, -1, 0], [w, d]],
+    [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1], [w, h]],
+    [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, -1], [w, h]],
+    [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1, 0, 0], [d, h]],
+    [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0], [d, h]],
+  ];
+  const positions = [], normals = [], uvs = [];
+  for (const [a, b, c, e, n, [su, sv]] of faces) {
+    const uv = [[0, 0], [0, sv / 2], [su / 2, sv / 2], [su / 2, 0]];
+    for (const k of [0, 1, 2, 0, 2, 3]) {
+      positions.push(...[a, b, c, e][k]); normals.push(...n); uvs.push(...uv[k]);
+    }
+  }
+  const W = 32, H = 32, px = new Uint8Array(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const plank = Math.floor(x / 8), seam = x % 8 === 0;
+    const grain = 18 * Math.sin((y + plank * 7) * 0.6) + 10 * Math.sin(x * 1.7);
+    const base = seam ? 60 : 120 + (plank % 2) * 18 + grain;
+    const o = 4 * (y * W + x);
+    px[o] = Math.max(0, Math.min(255, base + 30)); px[o + 1] = Math.max(0, Math.min(255, base * 0.7)); px[o + 2] = Math.max(0, Math.min(255, base * 0.42)); px[o + 3] = 255;
+  }
+  let bin = '';
+  for (let i = 0; i < px.length; i++) bin += String.fromCharCode(px[i]);
+  return { positions, normals, uvs, indices: positions.map((_x, i) => i).slice(0, positions.length / 3),
+           groups: [{ start: 0, count: positions.length / 3, material: 0 }],
+           materials: [{ name: 'platform_planks', tex: { w: W, h: H, rgba: btoa(bin) } }] };
+}
+
+// a model file picked anywhere (Showdown > Gamemodes' perk machines, 2026-12-21): -> {file, payload: {mesh} | {native}}
+window.rdrPickModel = () => new Promise((resolve, reject) => {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.multiple = true;
+  inp.accept = '.obj,.mtl,.png,.jpg,.jpeg,.tga,.glb,.mod,.xmod';
+  inp.onchange = async () => {
+    const files = [...inp.files];
+    const main = files.find((f) => /\.(glb|obj|mod|xmod)$/i.test(f.name));
+    if (!main) return reject(new Error('Pick a model: .obj (with its .mtl and pictures), .glb, .mod or .xmod'));
+    try {
+      let payload;
+      if (/\.obj$/i.test(main.name)) payload = { mesh: await ccReadObj(await main.text(), files) };
+      else if (/\.glb$/i.test(main.name)) payload = { mesh: await ccReadGlb(await main.arrayBuffer()) };
+      else payload = { native: { filename: main.name, data: ccB64(new Uint8Array(await main.arrayBuffer())) } };
+      if (payload.mesh) delete payload.mesh.anim;
+      resolve({ file: main.name, payload });
+    } catch (e) { reject(e); }
+  };
+  inp.click();
+});
 
 async function ccPickModelFiles() {
   const s = cc();
@@ -6854,7 +10869,10 @@ async function ccPickModelFiles() {
       if (/\.obj$/i.test(main.name)) payload = { mesh: await ccReadObj(await main.text(), files) };
       else if (/\.glb$/i.test(main.name)) payload = { mesh: await ccReadGlb(await main.arrayBuffer()) };
       else payload = { native: { filename: main.name, data: ccB64(new Uint8Array(await main.arrayBuffer())) } };
-      s.importData = { file: main.name, payload };
+      s.importData = { file: main.name, payload, anim: payload.mesh?.anim || null };
+      if (payload.mesh) delete payload.mesh.anim;
+      if (s.importData.anim) s.importMotion = { kind: 'clip', pivot: 'centre', axis: 'y', seconds: s.importData.anim.seconds };
+      else if (s.importMotion?.kind === 'clip') s.importMotion = null;
       if (s.importTurn === undefined) s.importTurn = 0;
       if (s.importScale === undefined) s.importScale = 1;
       if (s.importSolid === undefined) s.importSolid = true;
@@ -6869,14 +10887,80 @@ async function ccPickModelFiles() {
   inp.click();
 }
 
+// The file's animation into the level: placed here (as modeladd.place does), each moving piece its own part with its
+// move in game space (P . D . P^-1, column-major), the still pieces as a plain model.
+async function ccImportClip(s, d, p) {
+  const mesh = d.payload.mesh, an = d.anim;
+  const P = new THREE.Matrix4();
+  if (!s.importKeep) {
+    let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < mesh.positions.length; i += 3)
+      for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], mesh.positions[i + k]); hi[k] = Math.max(hi[k], mesh.positions[i + k]); }
+    const base = [(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2];
+    const a = THREE.MathUtils.degToRad(s.importTurn || 0), ca = Math.cos(a), sa = Math.sin(a), sc = s.importScale || 1;
+    const at = p ? [p.x, p.y, p.z] : [0, 0, 0];
+    P.set(ca * sc, 0, sa * sc, 0, 0, sc, 0, 0, -sa * sc, 0, ca * sc, 0, 0, 0, 0, 1);
+    const rb = new THREE.Vector3(...base).applyMatrix4(P);
+    P.setPosition(at[0] - rb.x, at[1] - rb.y, at[2] - rb.z);
+  }
+  const Pi = P.clone().invert(), nmP = new THREE.Matrix3().getNormalMatrix(P);
+  const matOfTri = [];
+  for (const g of mesh.groups) for (let t = g.start / 3; t < (g.start + g.count) / 3; t++) matOfTri[t] = g.material;
+  const parts = an.parts.slice().sort((x, y) => (x.still ? 1 : 0) - (y.still ? 1 : 0));
+  const moving = parts.filter((x) => !x.still).length;
+  const added = [];
+  let k = 0;
+  for (const part of parts) {
+    const tris = part.tris.slice().sort((x, y) => matOfTri[x] - matOfTri[y]);
+    const positions = [], normals = [], uvs = [], groups = [];
+    const v = new THREE.Vector3(), n = new THREE.Vector3();
+    for (const t of tris) {
+      const m = matOfTri[t];
+      if (!groups.length || groups[groups.length - 1].material !== m) groups.push({ start: positions.length / 3, count: 0, material: m });
+      for (let c = 0; c < 3; c++) {
+        const i = 3 * t + c;
+        v.set(mesh.positions[3 * i], mesh.positions[3 * i + 1], mesh.positions[3 * i + 2]).applyMatrix4(P);
+        n.set(mesh.normals[3 * i], mesh.normals[3 * i + 1], mesh.normals[3 * i + 2]).applyMatrix3(nmP).normalize();
+        positions.push(v.x, v.y, v.z); normals.push(n.x, n.y, n.z); uvs.push(mesh.uvs[2 * i], mesh.uvs[2 * i + 1]);
+        groups[groups.length - 1].count++;
+      }
+    }
+    const motion = part.still ? null : {
+      kind: 'clip', pivot: 'centre',
+      world: part.matrices.map((m) => P.clone().multiply(new THREE.Matrix4().fromArray(m)).multiply(Pi).toArray()) };
+    const name = (s.importName || 'custom') + (parts.length > 1 ? (part.still ? '_still' : '_' + (++k)) : '');
+    const r = await post('model_add', { archive: level.archive, manifest: level.manifest, area: level.area,
+      pos: [0, 0, 0], turn: 0, scale: 1, collision: s.importSolid !== false, keep_place: true, name, motion,
+      mesh: { positions, normals, uvs, indices: positions.map((_x, i) => i).slice(0, positions.length / 3), groups,
+              materials: mesh.materials } });
+    if (r.ok === false) throw new Error(`${name}: ${r.error_text}`);
+    added.push(r);
+  }
+  toast(`Added ${d.file}: ${moving} moving part(s) playing its animation`
+        + (added.length > moving ? ' and its still pieces' : '') + '. Ctrl+Z undoes each.', 'good');
+}
+
 async function ccImportAt(p) {
   const s = cc(), d = s.importData;
   if (!d) return;
+  if (d.anim && s.importMotion?.kind === 'clip' && d.payload.mesh) {
+    try {
+      toast('Adding ' + d.file + ' with its animation…');
+      await ccImportClip(s, d, p);
+      s.tool = null; s.importData = null;
+      renderer.domElement.style.cursor = '';
+      await reloadLevel(true, true);
+      refreshHistory();
+    } catch (err) { toast('Could not add the model: ' + err.message, 'bad'); }
+    renderAddPanel();
+    return;
+  }
   try {
     toast('Adding ' + d.file + '…');
     const r = await post('model_add', Object.assign({ archive: level.archive, manifest: level.manifest, area: level.area,
       pos: p ? [p.x, p.y, p.z] : [0, 0, 0], turn: s.importTurn || 0, scale: s.importScale || 1,
-      collision: s.importSolid !== false, keep_place: !!s.importKeep, name: s.importName || 'custom',
+      collision: s.importSky ? false : s.importSolid !== false, keep_place: !!s.importKeep,
+      name: s.importSky ? 'skydome_' + String(s.importName || 'sky').replace(/^skydome_?/i, '') : (s.importName || 'custom'),
       motion: s.importMotion && s.importMotion.kind !== 'none' ? s.importMotion : null }, d.payload));
     if (r.ok === false) throw new Error(r.error_text);
     toast(`Added ${r.name}: ${r.triangles} triangles, ${r.textures} texture(s)` + (r.collision ? `, collision ${r.collision}` : '')
@@ -6900,7 +10984,36 @@ function ccImportPanel(box) {
   b.title = 'Pick the model (an .obj with its .mtl and pictures together), then click where it stands';
   b.onclick = () => (s.tool === 'importplace' ? (s.tool = null, s.importData = null, renderer.domElement.style.cursor = '', renderAddPanel()) : ccPickModelFiles());
   box.append(b);
-  if (s.tool !== 'importplace') return;
+  if (s.tool !== 'importplace') {
+    // a ready-made platform on a track: no model file needed (2026-12-17)
+    const pb = el('button', '', 'Add a moving platform…');
+    pb.style.cssText = 'width:100%;font-size:11px;margin-top:3px';
+    pb.title = 'A solid plank platform that follows a path of points; players ride it';
+    pb.onclick = () => {
+      s.platform = s.platform || { w: 4, d: 4, h: 0.3 };
+      s.importData = { file: 'platform', payload: { mesh: ccPlatformMesh(s.platform) } };
+      s.importName = 'platform'; s.importSolid = true; s.importKeep = false; s.importTurn = 0; s.importScale = 1;
+      s.importMotion = { kind: 'path', points: [[0, 3, 0]], waits: [1, 1], back: true, seconds: 4, pivot: 'centre',
+                         axis: 'y', reverse: false };
+      s.tool = 'importplace';
+      renderer.domElement.style.cursor = 'crosshair';
+      toast('Click where the platform starts.', 'good');
+      renderAddPanel();
+    };
+    box.append(pb);
+    return;
+  }
+  if (s.importData?.file === 'platform') {
+    const pr = el('div');
+    pr.style.cssText = 'display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;font-size:11px;margin-top:3px';
+    for (const [k, label] of [['w', 'Width (m)'], ['d', 'Depth (m)'], ['h', 'Thickness (m)']]) {
+      const l = el('label', 'muted'); l.style.cssText = 'display:flex;flex-direction:column';
+      const i = el('input'); i.type = 'number'; i.step = '0.25'; i.value = String(s.platform[k]);
+      i.oninput = () => { const v = +i.value; if (v > 0.05 && v < 100) { s.platform[k] = v; s.importData.payload.mesh = ccPlatformMesh(s.platform); } };
+      l.append(el('span', null, label), i); pr.append(l);
+    }
+    box.append(pr);
+  }
   const row = el('div');
   row.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:4px;font-size:11px;margin-top:3px';
   const num = (label, val, fn, step) => {
@@ -6917,11 +11030,16 @@ function ccImportPanel(box) {
   nm.style.cssText = 'width:100%;font-size:11px;margin-top:3px';
   nm.oninput = () => { s.importName = nm.value; };
   box.append(nm);
-  motionFields(box, s, 'importMotion', { onChange: renderAddPanel });
+  const an = s.importData?.anim;
+  motionFields(box, s, 'importMotion', { onChange: renderAddPanel,
+                                         clip: an ? `${an.seconds.toFixed(1)} s` : null, clipParts: an ? an.parts.filter((p) => !p.still).length : 0 });
   const moving = s.importMotion && s.importMotion.kind !== 'none';
   for (const [label, key, def] of [[moving ? 'Solid — players ride it (its collision moves with it)'
                                             : 'Solid (collision from the model)', 'importSolid', true],
-                                   ['Keep its own place (a model already in level space: no click needed)', 'importKeep', false]]) {
+                                   ['Keep its own place (a model already in level space: no click needed)', 'importKeep', false],
+                                   // (2026-12-23, the user: "an option for making a skybox follow the player"): the game
+                                   // draws a zone named zone_skydome... as the level's sky, kept round the camera
+                                   ['Skybox: follows the player (named skydome, no collision)', 'importSky', false]]) {
     const l = el('label'); l.style.cssText = 'display:block;font-size:11px';
     const c = el('input'); c.type = 'checkbox'; c.checked = s[key] === undefined ? def : s[key];
     c.onchange = () => { s[key] = c.checked; renderAddPanel(); };
@@ -7054,16 +11172,47 @@ function renderCollCreator() {
   agc.title = 'Corners closer than this are made one: bigger is lighter and rougher, smaller follows the models closer';
   agr.append(document.createTextNode('Detail (m)'), agc);
   box.append(agr);
+  // simple, as the game's own levels (2026-12-25, the user: "the simpler the collision models, the better"): props as
+  // boxes, flat pieces as slabs; only big models keep their own faces
+  box.append(chk('Simple: props as boxes, flat pieces as slabs', s.autoSimple !== false, (v) => { s.autoSimple = v; },
+                 'As the game\'s own levels: a model no bigger than the size below is one box turned with it, a thin flat one '
+                 + '(floor, wall panel, roof sheet) a slab; bigger models (buildings, ground) keep their faces, slivers dropped. '
+                 + 'Untick: every model\'s own faces, merged by Detail'));
+  const agr2 = el('div');
+  agr2.style.cssText = 'display:flex;gap:6px;align-items:center;font-size:11px;margin:2px 0';
+  const agx = el('input'); agx.type = 'number'; agx.min = '0'; agx.max = '50'; agx.step = '0.5';
+  agx.value = String(s.autoBoxMax ?? 6); agx.style.width = '60px';
+  agx.oninput = () => { s.autoBoxMax = Math.max(0, +agx.value || 0); };
+  agx.title = 'A model no bigger than this (its longest side, metres) is made one box';
+  agr2.append(document.createTextNode('Boxes up to (m)'), agx);
+  box.append(agr2);
+  // (2026-12-25, the user: "We need it more smooth and rounded transitions so the player doesn't get caught on random
+  // geometry ... stairs ... make slopes on them")
+  const agr3 = el('div');
+  agr3.style.cssText = 'display:flex;gap:10px;align-items:center;font-size:11px;margin:2px 0';
+  const mk = (key, label, tip) => {
+    const l = el('label'); l.title = tip;
+    const c = el('input'); c.type = 'checkbox'; c.checked = s[key] !== false;
+    c.onchange = () => { s[key] = c.checked; };
+    l.append(c, document.createTextNode(' ' + label));
+    return l;
+  };
+  agr3.append(mk('autoSmooth', 'Smooth outlines', 'Small models standing together (bush pieces, wall panels) become one piece with a smooth, rounded outline -- no seams or corners to catch the player'),
+    mk('autoRamps', 'Stairs as ramps', 'A model of steps becomes one slope over its footprint'));
+  box.append(agr3);
   box.append(chk('Replace the last auto collision', s.autoReplace !== false, (v) => { s.autoReplace = v; },
                  'The shells an earlier run made (bound_auto_*) are taken out first; ones you added or edited by hand stay'));
   const agb = btn('Auto-generate collision', async () => {
     agb.disabled = true; agb.textContent = 'Generating…';
     try {
       const r = await post('coll_autogen', { archive: level.archive, manifest: level.manifest, area: level.area,
-                                             cell: s.autoCell || 0.3, replace: s.autoReplace !== false });
+                                             cell: s.autoCell || 0.3, replace: s.autoReplace !== false,
+                                             simple: s.autoSimple !== false, box_max: s.autoBoxMax ?? 6,
+                                             smooth: s.autoSmooth !== false, ramps: s.autoRamps !== false });
       if (r.ok === false) throw new Error(r.error_text);
       s.lastWhere = r.where;
       toast(`Collision made from the models: ${r.shells} shell(s), ${r.faces} faces (from ${r.source} model triangles)`
+            + (r.simple ? ` — ${r.simple}` : '')
             + (r.removed ? `, ${r.removed} earlier auto shell(s) replaced` : '') + '. Ctrl+Z undoes it.', 'good');
       if (worldMode === 'off') setWorldMode('solid');
       await reloadLevel(true, true);
@@ -7234,10 +11383,11 @@ function renderCollCreator() {
   }
 
   if (s.spline) {
-    box.append(small(`Points of ${s.spline.name}: ${s.spline.verts.length} (${s.spline.moved.size} moved). Click a point, drag its arrows.`));
+    box.append(small(`Points of ${s.spline.name}: ${s.spline.verts.length}, ${s.spline.sel.size} picked. Click a point (Shift: several), drag its arrows. Shift+click on the line or the ground adds a point.`));
     const sr2 = row();
-    sr2.append(btn('Save points', ccSaveSpline, 'Writes the spline with its points where they are now', true),
-               btn('Cancel', () => ccEndSpline()));
+    sr2.append(btn('Remove points (Del)', ccSplineDelete, 'Takes the picked points out of the spline'),
+               btn('Done (Tab)', () => ccEndSpline(), 'Keeps the points: Save Level writes them', true),
+               btn('Cancel', () => ccEndSpline(true, true), 'Puts the points back as they were'));
     box.append(sr2);
   }
 
@@ -7313,14 +11463,24 @@ addEventListener('keydown', (e) => {
       : (e.key === 'S' || e.key === 's') && e.shiftKey ? 'scale' : e.key === 't' || e.key === 'T' ? 'points' : null;
     if (k && !(k === 'rotate' && e.shiftKey)) { ccKeyBind(k); e.preventDefault(); return; }
   }
+  if (s.spline && document.querySelector('#tab-editor.on')) {
+    const used = () => { e.preventDefault(); e.stopImmediatePropagation(); };
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) { if (ccSplineUndo()) { used(); return; } ccEndSpline(); }
+    else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.code !== 'NumpadDecimal' && ['Delete', 'Backspace', 'x', 'X'].includes(e.key)) {
+      used(); if (!e.repeat) ccSplineDelete(); return;
+    } else if (e.key === 'Escape') { used(); ccEndSpline(); return; }
+  }
   if (e.key === 'Escape') {
     if (s.boxSel) { ccSetBoxSel(false); return; }
     if (s.tool === 'draw') { ccDrawEnd(); return; }
     if (s.addPoint) { s.addPoint = false; renderCollCreator(); return; }
-    if (s.tool === 'addnode' || s.tool === 'importplace') { s.tool = null; s.importData = null; renderer.domElement.style.cursor = ''; renderAddPanel(); return; }
+    if (s.tool === 'addnode' || s.tool === 'importplace') {
+      s.tool = null; s.importData = null; renderer.domElement.style.cursor = '';
+      if (zmClimbFrom) { zmClimbFrom = null; zmDraw(); }   // (a climb half placed: dropped)
+      renderAddPanel(); return;
+    }
     if (s.tool === 'place') { s.tool = null; renderer.domElement.style.cursor = ''; renderCollCreator(); }
     else if (s.handleOf === 'draft') { ccClearHandles(); s.tool = null; if (s.draft) s.giz.attach(s.draft.mesh); renderCollCreator(); }
-    else if (s.spline) ccEndSpline();
     else if (s.target) ccEndShell();
     else if (s.draft) { ccClearDraft(); renderCollCreator(); }
   }
@@ -7342,6 +11502,20 @@ addEventListener('keydown', (e) => {
     e.stopImmediatePropagation();
     ccRemoveShell();
   }
+}, true);
+
+// Tab on a selected spline: its points, and out of them again. Only with the pointer over the view or nothing else in
+// focus -- anywhere else Tab goes from box to box as ever.
+addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.repeat || isTypingTarget(e.target)) return;
+  if (!document.querySelector('#tab-editor.on') || document.querySelector('#sheet.open') || !level || walk.on) return;
+  const a = document.activeElement;
+  if (a && a !== document.body && a !== renderer.domElement && !renderer.domElement.matches(':hover')) return;
+  if (window.__cc?.spline) { e.preventDefault(); ccEndSpline(); return; }
+  if (selection.size !== 1 || nodeOf(selected)?.kind !== 'line') return;
+  e.preventDefault();
+  if (a && a !== document.body) a.blur();
+  ccSplinePoints();
 }, true);
 
 function renderShapeControls(box, n) {
@@ -7384,8 +11558,11 @@ function shapeControlsForChunk(box, chunk) {
     // Named so a gizmo drag can update these in place -- the boxes and the
     // handle are two views of one number, and they must not disagree.
     inp.dataset.shape = key;
-    inp.onchange = () => {
-      t[key] = parseFloat(inp.value) || (key === 's' ? 1 : 0);
+    inp.onchange = async () => {
+      // (a drag not saved yet is part of what the boxes show: written first, or the typed total would drop it)
+      const v = parseFloat(inp.value) || (key === 's' ? 1 : 0);
+      if (localEdits.geom.size) { if (!(await savePending('before ' + name))) return; await currentShape(chunk); }
+      t[key] = v;
       applyShape(chunk, name);
     };
     d.append(l, inp);
@@ -7401,13 +11578,15 @@ function shapeControlsForChunk(box, chunk) {
   box.append(row('Move Z', 'tz', '0.5', 'm'));
   box.append(row('Scale', 's', '0.1', '×'));
   box.append(row('Spin', 'rot', '15', '°'));
+  box.append(row('Lean X', 'rx', '15', '°'));
+  box.append(row('Lean Z', 'rz', '15', '°'));
 
   // Fill them in from the disc rather than from this tab's memory. Without
   // this the boxes read 0 for a building that has already been moved --
   // after a page reload, or in a second tab -- which is a lie about the file.
   currentShape(chunk).then((r) => {
     if (!box.isConnected) return;          // selection moved on; drop it
-    for (const [key, val] of Object.entries(r.shape || {})) {
+    for (const [key, val] of Object.entries(r.shape ? shapeShown(chunk) : {})) {
       const inp = box.querySelector(`input[data-shape="${key}"]`);
       if (inp && document.activeElement !== inp)
         inp.value = key === 's' ? (+val).toFixed(3) : (+val).toFixed(2);
@@ -7425,7 +11604,7 @@ function shapeControlsForChunk(box, chunk) {
   const reset = el('button', '', 'Back to original');
   reset.style.fontSize = '11px';
   reset.onclick = () => {
-    Object.assign(t, { tx: 0, ty: 0, tz: 0, s: 1, rot: 0 });
+    Object.assign(t, { tx: 0, ty: 0, tz: 0, s: 1, rot: 0, rx: 0, rz: 0 });
     applyShape(chunk, name).then(renderInspector);
   };
   bar.append(reset);
@@ -7640,6 +11819,18 @@ function renderEventInspector(box, n) {
     facts.textContent =
       `texture    ${d.texture}\nposition   ${at(d.pos)}\n`
       + `scale      ${d.scale?.toFixed(2)}\nfade angle ${d.fade_angle?.toFixed(1)}°`;
+  } else if (n.kind === 'realspawn') {
+    const via = d.via || {};
+    facts.textContent =
+      `appears    ${(n.event.enemies || []).join(', ')}\n`
+      + (d.kind === 'aisp'
+        ? `spawn group ${d.group} (point ${d.index + 1} of ${d.points}) in ${d.source}\n`
+          + (d.okind && d.okind !== 'world' ? `relative to ${d.owner} (${d.okind})\n` : '')
+        : `action     ${d.name || '#' + (d.action + 1)} in ${d.file}${d.shared ? ' (SWAT.DAT: every level)' : ''}\n`
+          + `command    ${d.cmd + 1}: Position${d.teleport ? ' + Teleport' : ''}\n`)
+      + (d.setup ? `duel       ${d.duel}: set up by ${d.setup.file}\n`
+                 : `sent by    state "${via.state || '?'}" of ${via.file || '?'}${via.call != null ? ' (call' + via.call + ')' : ''}\n`)
+      + `position   ${at(d.pos)}` + (d.heading != null ? `\nheading    ${(+d.heading).toFixed(1)}°` : '');
   } else {
     facts.textContent =
       `group      ${n.event.group}\nowner      ${d.owner} (${d.kind})\n`
@@ -7649,7 +11840,10 @@ function renderEventInspector(box, n) {
 
   const why = el('div', 'muted');
   why.style.cssText = 'font-size:11px;line-height:1.6;margin-bottom:8px';
-  why.textContent = n.kind === 'shot'
+  why.textContent = (n.kind === 'realspawn' || n.kind === 'aispt')
+    ? 'Drag it with the gizmo (G) to move where they appear; Save Level writes it. The enemy\'s own .enm place '
+      + '(the end of the dashed line) is only where the game creates it.'
+    : n.kind === 'shot'
     ? 'Read-only here. Edit the .cam file as text.'
     : n.kind === 'door'
       ? 'Read-only here. Edit the .sub file as text.'
@@ -7662,6 +11856,29 @@ function renderEventInspector(box, n) {
   fly.style.fontSize = '11px';
   fly.onclick = () => focusOn(n.uid);
   bar.append(fly);
+  if (n.kind === 'realspawn') {
+    // when they appear: the state that sends them here (its condition), the action that moves them, a duel's set-up
+    const via = d.via || {};
+    const open = (label, tip, fn) => {
+      const b = el('button', 'primary', label);
+      b.style.fontSize = '11px';
+      b.title = tip;
+      b.onclick = async () => {
+        if (!window.RDR?.openStateFile) return toast('LOGIC > AI Logic is not loaded yet', 'warn');
+        try { await fn(); } catch (e) { toast(e.message, 'bad'); }
+      };
+      bar.append(b);
+    };
+    if (via.file)
+      open('Edit when they appear…', `Opens ${via.file} in LOGIC > AI Logic: its state "${via.state || '?'}" is the one whose condition sends them here`,
+        () => window.RDR.openStateFile(via.archive || level.archive, via.file));
+    if (d.kind === 'actb')
+      open('Edit the action…', `Opens ${d.file} in LOGIC > AI Action (the Position${d.teleport ? ' + Teleport' : ''} that puts them here)`,
+        () => window.RDR.openActionFile(d.archive || level.archive, d.file));
+    if (d.setup)
+      open('Edit the duel set-up…', `Opens ${d.setup.file} in LOGIC > AI Action: the duel's timing table, its target and its start`,
+        () => window.RDR.openActionFile(d.setup.archive || level.archive, d.setup.file));
+  }
   if (n.kind === 'shot') {
     const look = el('button', 'primary', 'Look through it');
     look.style.fontSize = '11px';
@@ -7732,6 +11949,7 @@ function enterArea(levelName) {
 const inspectorHooks = [];
 function addInspectorSection(fn) { inspectorHooks.push(fn); }
 function runInspectorHooks(box, n) {
+  try { renderGroupPanel(box, n); } catch (e) { console.error('[groups]', e); }
   for (const fn of inspectorHooks) {
     try { fn(box, n); } catch (e) { console.error('[inspector section]', e); }
   }
@@ -7797,6 +12015,7 @@ function renderInspector() {
   const worldGeom = (n.kind === 'zone' || n.kind === 'bound')
                  && n.props && n.props.resourceIndex != null;
   if (worldGeom && selection.size === 1) {
+    renderSkybox(box, n);             // "Attach Skybox to Player", right above Shape (2026-12-24)
     renderShapeControls(box, n);
     box.append(el('hr'));
   }
@@ -7912,6 +12131,9 @@ function renderInspector() {
   // it is twelve rows that would otherwise drown the two fields that matter.
   renderAttributes(box, n);
   renderMotion(box, n);
+  // (the Skybox switch is above Shape now, at the top)
+  renderTrackRide(box, n);
+  renderCarLink(box, n);
 
   if (n.props && Object.keys(n.props).length) {
     box.append(el('div', 'muted', 'Properties'));
@@ -8178,6 +12400,7 @@ async function duplicateSelected() {
 
 async function deleteSelected() {
   if (selected == null || !level) return;
+  if (localCount() && !(await savePending('before deleting'))) return;   // (saving may give objects new numbers)
   // Event markers (doors, camera shots, light glows, AI spawn points) live in
   // their own files and are removed through event_edit: they used to go to the
   // node delete, which does not know them, and nothing happened.
@@ -8247,14 +12470,19 @@ async function deleteSelected() {
 // browser decodes. The player is offered, and the save link is always there
 // for when it cannot.
 let movies = [];
+let movCur = null, movOn = 'ps2', movFfmpeg = true;
 
-async function initMoviesTab() {
-  if (movies.length) return;
+// Media > Videos/Pictures: both games' movies (movieroutes.py): the PS2's .pss on its disc, the Xbox's .bik. Each is
+// watched through an .mp4 the Studio makes of it (browsers play neither), and can be replaced: the PS2's from any
+// video, the Xbox's with a .bik (the Studio cannot make Bink).
+async function initMoviesTab(force) {
+  if (movies.length && !force) return;
   const box = $('#movList');
   box.innerHTML = '<div class="pad muted">Reading the disc…</div>';
   try {
-    const r = await api('movies');
-    movies = r.movies || [];
+    const r = await api('videos');
+    movies = r.videos || [];
+    movFfmpeg = r.ffmpeg !== false;
   } catch (e) {
     box.innerHTML = '';
     return box.append(el('div', 'pad muted', 'Could not list: ' + e.message));
@@ -8262,10 +12490,15 @@ async function initMoviesTab() {
   box.innerHTML = '';
   for (const m of movies) {
     const row = el('div', 'row');
-    row.append(el('span', 'nm', m.name.replace(/\.PSS$/i, '')),
-               el('span', 'muted', (m.bytes / 1048576).toFixed(1) + ' MB'));
-    row.style.cssText = 'display:flex;justify-content:space-between;gap:8px';
-    row.onclick = () => openMovie(m);
+    row.style.cssText = 'display:flex;justify-content:space-between;gap:8px;align-items:center';
+    const tags = el('span', 'muted');
+    tags.style.fontSize = '11px';
+    tags.textContent = [m.ps2 ? 'PS2' + (m.replaced?.ps2 ? '*' : '') : '', m.xbox ? 'Xbox' + (m.replaced?.xbox ? '*' : '') : '']
+      .filter(Boolean).join(' · ');
+    tags.title = '* replaced in your mod';
+    row.append(el('span', 'nm', m.name.toUpperCase()), tags);
+    row.onclick = () => { for (const x of box.children) x.classList.remove('sel'); row.classList.add('sel'); openMovie(m); };
+    if (movCur && movCur.name === m.name) row.classList.add('sel');
     box.append(row);
   }
 }
@@ -8306,6 +12539,8 @@ async function initStillsTab() {
 }
 
 function openStill(s) {
+  for (const id of ['#movConsole', '#movReplaceBtn', '#movRestoreBtn']) { const x = $(id); if (x) x.style.display = 'none'; }
+  movCur = null;
   const p = $('#movPlayer');
   p.style.display = 'none';
   p.removeAttribute('src');
@@ -8449,50 +12684,103 @@ async function stillCommit() {
 }
 
 async function openMovie(m) {
+  movCur = m;
   $('#stillSave').style.display = 'none';
   $('#stillReplaceBtn').style.display = 'none';
   $('#stillDrop').style.display = 'none';
   const si = $('#stillImg');
   if (si) { si.style.display = 'none'; si.removeAttribute('src'); }
-  $('#movInfo').textContent = `${m.name} — reading…`;
+  const sel = $('#movConsole');
+  sel.innerHTML = '';
+  if (m.ps2) sel.append(new Option('PS2', 'ps2'));
+  if (m.xbox) sel.append(new Option('Xbox', 'xbox'));
+  const want = window.rdrPlatform && window.rdrPlatform() === 'xbox' ? 'xbox' : 'ps2';
+  movOn = (want === 'xbox' ? m.xbox : m.ps2) ? want : (m.ps2 ? 'ps2' : 'xbox');
+  sel.value = movOn;
+  sel.style.display = '';
+  sel.onchange = () => { movOn = sel.value; showMovie(m); };
+  showMovie(m);
+}
+
+async function showMovie(m, fresh) {
+  const on = movOn, name = m.name.toUpperCase();
   $('#movStreams').textContent = '';
-  const p = $('#movPlayer');
+  $('#movReplaceBtn').style.display = '';
+  $('#movReplaceBtn').textContent = on === 'xbox' ? 'Replace with a .bik…' : 'Replace this video…';
+  $('#movRestoreBtn').style.display = m.replaced?.[on] ? '' : 'none';
+  const save = $('#movSave');
+  save.style.display = 'none';
+  if (on === 'ps2') {
+    $('#movInfo').textContent = `${name}.PSS — reading…`;
+    try {
+      const r = await api('movies?name=' + encodeURIComponent(name + '.PSS'));
+      if (r.ok) {
+        const mins = r.seconds ? `${Math.floor(r.seconds / 60)}:${String(Math.round(r.seconds % 60)).padStart(2, '0')}` : '?';
+        $('#movInfo').textContent = `${r.name} — PS2 · ${r.width}x${r.height} · ${mins} · ${(r.bytes / 1048576).toFixed(1)} MB`
+          + (m.replaced?.ps2 ? ' · replaced in your mod' : '');
+        $('#movStreams').textContent = 'streams — ' + r.streams.map((s) => `${s.kind}: ${s.packets} packets, `
+          + `${(s.bytes / 1048576).toFixed(1)} MB`).join('   ·   ');
+      } else $('#movInfo').textContent = `${name}.PSS — ${r.error}`;
+    } catch (e) { $('#movInfo').textContent = `${name}.PSS — ${e.message}`; }
+    save.href = '/api/movie_export?name=' + encodeURIComponent(name + '.PSS');
+    save.download = name + '.mpg';
+    save.style.display = '';
+  } else {
+    $('#movInfo').textContent = `${m.name}.bik — Xbox · ${((m.xbox_bytes || 0) / 1048576).toFixed(1)} MB`
+      + (m.replaced?.xbox ? ' · replaced in your mod' : '');
+  }
+  const p = $('#movPlayer'), h = $('#movHint');
+  p.pause();
   p.style.display = 'none';
-  $('#movHint').style.display = '';
-  $('#movHint').textContent = 'Reading ' + m.name + '…';
+  h.style.display = '';
+  if (!movFfmpeg) { h.textContent = 'Watching needs ffmpeg, which this build of the Studio does not have.'; return; }
+  h.textContent = 'Making a copy to watch (the first time takes a moment)…';
+  p.onloadeddata = () => { if (movCur === m && movOn === on) { h.style.display = 'none'; p.style.display = ''; } };
+  p.onerror = async () => {
+    if (movCur !== m || movOn !== on) return;
+    let why = '';
+    try { why = (await (await fetch(p.src)).json()).error || ''; } catch { /* not json */ }
+    h.textContent = 'It could not be made watchable' + (why ? ': ' + why : '.');
+  };
+  p.src = `/api/movie_watch.mp4?name=${encodeURIComponent(m.name)}&console=${on}` + (fresh ? `&v=${Date.now()}` : '');
+  p.load();
+}
+
+async function replaceMovie(file) {
+  const m = movCur, on = movOn;
+  if (!m || !file) return;
+  const what = on === 'xbox' ? `the Xbox's ${m.name}.bik` : `the PS2's ${m.name.toUpperCase()}.PSS`;
+  if (!confirm(`Replace ${what} with ${file.name}?\n\nIt goes into your mod (Movies) and into the game now; "The game's own" puts it back.`)) return;
+  const h = $('#movHint'), p = $('#movPlayer');
+  p.pause();
+  p.style.display = 'none';
+  h.style.display = '';
+  h.textContent = on === 'ps2' && !/\.pss$/i.test(file.name) ? 'Making the PS2 movie from ' + file.name + '…' : 'Putting ' + file.name + ' in…';
   let r;
   try {
-    r = await api('movies?name=' + encodeURIComponent(m.name));
-  } catch (e) {
-    $('#movInfo').textContent = m.name + ' — ' + e.message;
-    return;
-  }
-  if (!r.ok) { $('#movInfo').textContent = m.name + ' — ' + r.error; return; }
-  const mins = r.seconds ? `${Math.floor(r.seconds / 60)}:${String(Math.round(r.seconds % 60)).padStart(2, '0')}` : '?';
-  $('#movInfo').textContent =
-    `${r.name} — ${r.width}x${r.height} · ${mins} · `
-    + `${(r.bytes / 1048576).toFixed(1)} MB · ${r.packs} packs`
-    + (r.mux_rate_bps ? ` · ${(r.mux_rate_bps / 1e6).toFixed(2)} Mbit/s` : '');
-  $('#movStreams').textContent = 'streams — '
-    + r.streams.map((s) => `${s.kind}: ${s.packets} packets, `
-        + `${(s.bytes / 1048576).toFixed(1)} MB`).join('   ·   ');
-  const url = '/api/movie_export?name=' + encodeURIComponent(m.name);
-  const save = $('#movSave');
-  save.href = url;
-  save.download = m.name.replace(/\.PSS$/i, '') + '.mpg';
-  save.style.display = '';
-  // Try to play it. MPEG-2 in a browser is not a given, so the failure path
-  // says what to do rather than leaving a black rectangle.
-  p.src = url;
-  p.style.display = '';
-  $('#movHint').style.display = 'none';
-  p.onerror = () => {
-    p.style.display = 'none';
-    const h = $('#movHint');
-    h.style.display = '';
-    h.textContent = 'Save the .mpg and open it in VLC.';
-  };
+    r = await (await fetch(`/api/movie_replace?name=${encodeURIComponent(m.name)}&console=${on}&file=${encodeURIComponent(file.name)}`,
+      { method: 'POST', body: file })).json();
+  } catch (e) { r = { ok: false, error_text: e.message }; }
+  if (!r.ok) { h.textContent = r.error_text || 'It could not be replaced.'; toast(r.error_text || 'Not replaced', 'bad'); return; }
+  toast(`${what} replaced (${(r.bytes / 1048576).toFixed(1)} MB)`, 'good');
+  await initMoviesTab(true);
+  movCur = movies.find((x) => x.name === m.name) || m;
+  showMovie(movCur, true);
 }
+
+async function restoreMovie() {
+  const m = movCur, on = movOn;
+  if (!m) return;
+  const r = await (await fetch(`/api/movie_restore?name=${encodeURIComponent(m.name)}&console=${on}`, { method: 'POST' })).json();
+  if (!r.ok) return toast(r.error_text || 'Not put back', 'bad');
+  toast(`The game's own ${m.name} is back (${on === 'xbox' ? 'Xbox' : 'PS2'})`, 'good');
+  await initMoviesTab(true);
+  movCur = movies.find((x) => x.name === m.name) || m;
+  showMovie(movCur, true);
+}
+$('#movReplaceBtn') && ($('#movReplaceBtn').onclick = () => $('#movFile').click());
+$('#movFile') && ($('#movFile').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; replaceMovie(f); });
+$('#movRestoreBtn') && ($('#movRestoreBtn').onclick = restoreMovie);
 
 // --------------------------------------------------------------- sound
 
@@ -8515,6 +12803,7 @@ const sndCase = {};                     // lower-case bank name -> its name in B
 // Game: Xbox picked: the Xbox game's own banks (.xhd / .xbd, named as the PS2's) and its sounds (2026-11-30)
 let sndSide = null;
 let sndXboxOnly = new Set();
+let sndMade = [];                 // banks made in the Studio (sndbanks.py): [{bank, copy_of, name}]
 const sndIsXbox = () => !!(window.rdrPlatform && window.rdrPlatform() === 'xbox');
 async function initAudioTab() {
   const side = sndIsXbox() ? 'xbox' : 'ps2';
@@ -8525,6 +12814,7 @@ async function initAudioTab() {
     const r = await api(side === 'xbox' ? 'xsound_banks' : 'sounds');
     if (r.ok === false) throw new Error(r.error || 'no banks');
     sndBanks = r.banks || [];
+    sndMade = r.made || [];
     sndXboxOnly = new Set((r.xbox_only || []).map((x) => x.toLowerCase()));
     for (const n of sndBanks) sndCase[n.toLowerCase()] = n;
   } catch (e) {
@@ -8537,7 +12827,94 @@ async function initAudioTab() {
   let findTimer = null;
   $('#sndFind').oninput = () => { clearTimeout(findTimer); findTimer = setTimeout(findSounds, 250); };
   $('#sndRate').onchange = () => { if (sndBank) loadBank(sndBank); };
+  $('#sndNewBank').onclick = newBankDialog;
   renderSndBanks();
+}
+
+// A new bank, a copy of one (2026-12-21, the user: "Add the 'Add New Bank' button to the Media > Sound Effects (banks)
+// tab"; "when adding a new snd it needs to check that the ID isn't used"): made on both consoles at once by
+// sndbanks.py under a number no file of either game or of the mod has.
+async function newBankDialog() {
+  const back = el('div');
+  back.style.cssText = 'position:fixed;inset:0;z-index:130;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+  const box = el('div');
+  box.style.cssText = 'width:min(560px,96vw);background:var(--bg2);border:1px solid var(--line);border-radius:6px;'
+    + 'box-shadow:0 18px 60px rgba(0,0,0,.6);padding:14px 16px;display:flex;flex-direction:column;gap:8px';
+  const close = () => back.remove();
+  back.addEventListener('mousedown', (e) => { if (e.target === back) close(); });
+  const head = el('div', null, 'New sound bank');
+  head.style.cssText = 'font:var(--t-head);color:var(--title)';
+  const row = (label, field, tip) => {
+    const r = el('label'); r.style.cssText = 'display:flex;gap:8px;align-items:center';
+    const t = el('span', 'muted', label); t.style.width = '110px';
+    if (tip) r.title = tip;
+    r.append(t, field); field.style.flex = '1';
+    return r;
+  };
+  const src = el('select');
+  const add = (bd, text) => { src.append(new Option(text, String(parseInt(bd.replace(/\D/g, ''), 10)))); };
+  const seen = new Set();
+  const groups = sndCatalog ? [...sndCatalog.groups].sort((a, b) => (b.title === 'Characters') - (a.title === 'Characters')) : [];
+  for (const g of groups) {
+    const og = el('optgroup'); og.label = g.title; src.append(og);
+    for (const b of g.banks) {
+      if (sndSide === 'xbox' && !sndBanks.some((n) => n.toLowerCase() === b.bd.toLowerCase())) continue;
+      seen.add(b.bd.toLowerCase());
+      og.append(new Option(`${b.title} — ${b.bd.replace(/\.bd$/i, '')}`, String(parseInt(b.bd.replace(/\D/g, ''), 10))));
+    }
+  }
+  if (sndMade.length) {
+    const og = el('optgroup'); og.label = 'Your new banks'; src.append(og);
+    for (const m of sndMade) { seen.add(`snd_${m.bank}.bd`); og.append(new Option(`${m.name || 'New bank'} — snd_${m.bank}`, String(m.bank))); }
+  }
+  for (const n of sndBanks) if (!seen.has(n.toLowerCase())) add(n, n.replace(/\.bd$/i, ''));
+  // (2026-12-24, the user: "allow for a brand new bank without copying from another": an empty one, its sounds added after)
+  src.prepend(new Option('Nothing: an empty bank (add its sounds after)', 'empty'));
+  const cur = sndBank ? String(parseInt(sndBank.replace(/\D/g, ''), 10)) : '';
+  src.value = 'empty';
+  if (cur && [...src.options].some((o) => o.value === cur)) src.value = cur;
+  const name = el('input'); name.placeholder = 'a name for it (yours only, e.g. "Zombie groans")'; name.maxLength = 60;
+  const num = el('input'); num.type = 'number'; num.min = '190'; num.max = '299';
+  const why = el('div', 'muted'); why.style.minHeight = '16px';
+  const note = el('div', 'muted', 'Made (empty, or a copy) on the PS2 (BANKS.DAT .bd / .hd, its list SWAT.DAT .csv) and the Xbox (.xhd / .xbd) at once. '
+    + 'Change or add its sounds here (Add a new sound…); a character uses it by its .swt CreatureSoundSet, a Survival enemy by voice lines of it. Ctrl+Z undoes it.');
+  note.style.fontSize = '11px';
+  let ok = false;
+  const check = async () => {
+    why.textContent = 'checking the number…'; why.style.color = '';
+    let r;
+    try { r = await post('sound_bank_free', { bank: num.value }); } catch (e) { why.textContent = e.message; return; }
+    ok = !r.why;
+    why.textContent = r.why || `snd_${num.value} is free on both consoles and in your mod.`;
+    why.style.color = r.why ? 'var(--bad, #e66)' : '';
+  };
+  num.oninput = () => { clearTimeout(num._t); num._t = setTimeout(check, 300); };
+  const bar = el('div'); bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end';
+  const make = el('button', 'primary', 'Make it');
+  const cancel = el('button', null, 'Cancel');
+  cancel.onclick = close;
+  make.onclick = async () => {
+    if (!src.value) return toast('Pick the bank to copy.', 'warn');
+    await check();
+    if (!ok) return;
+    make.disabled = true; make.textContent = 'Making…';
+    let r;
+    const empty = src.value === 'empty';
+    try { r = await post('sound_bank_new', { copy_of: empty ? null : +src.value, empty, bank: +num.value, name: name.value }); } catch (e) { r = { ok: false, error_text: e.message }; }
+    make.disabled = false; make.textContent = 'Make it';
+    if (!r.ok) { why.textContent = r.error_text || 'It could not be made.'; why.style.color = 'var(--bad, #e66)'; return; }
+    close();
+    toast(`Bank snd_${r.bank} made (${r.empty ? 'empty: Add a new sound… puts sounds in it' : 'a copy of snd_' + r.copy_of}): ${r.written.join(', ')}`);
+    sndBanks = []; sndSide = null;
+    await initAudioTab();
+    loadBank(sndCase[`snd_${r.bank}.bd`] || `snd_${r.bank}.bd`);
+  };
+  bar.append(make, cancel);
+  box.append(head, row('Start from', src, 'Nothing (an empty bank), or the bank whose sounds the new one starts with'), row('Name', name),
+    row('Number', num, 'snd_<number>: 190 to 299 (the game\'s characters use 101-188, its levels 300 on); it must be unused'), why, note, bar);
+  back.append(box);
+  document.body.append(back);
+  try { const r = await post('sound_bank_free', {}); if (r.free != null) { num.value = r.free; check(); } else why.textContent = 'Every number from 190 to 299 is taken.'; } catch (e) { why.textContent = e.message; }
 }
 
 function renderSndBanks() {
@@ -8557,6 +12934,24 @@ function renderSndBanks() {
     return;
   }
   let any = false;
+  const madeShown = sndMade.filter((m) => sndBanks.some((n) => n.toLowerCase() === `snd_${m.bank}.bd`)
+    && (!f || `${m.name} snd_${m.bank}`.toLowerCase().includes(f)));
+  if (madeShown.length) {                                     // banks made in the Studio, at the top
+    any = true;
+    const head = el('div', 'row'); head.style.cssText = 'font-weight:600';
+    head.textContent = '▾ Your new banks (' + madeShown.length + ')';
+    box.append(head);
+    for (const m of madeShown) {
+      const n = sndCase[`snd_${m.bank}.bd`] || `snd_${m.bank}.bd`;
+      const row = el('div', 'row' + (n === sndBank ? ' sel' : ''));
+      row.style.cssText = 'padding-left:18px;display:flex;gap:6px';
+      row.title = m.copy_of != null ? `A copy of snd_${m.copy_of}, made in the Studio` : 'An empty bank made in the Studio';
+      const t = el('span', 'nm', m.name || 'New bank'); t.style.flex = '1';
+      row.append(t, el('span', 'muted', `snd_${m.bank}`));
+      row.onclick = () => loadBank(n);
+      box.append(row);
+    }
+  }
   for (const g of sndCatalog.groups) {
     const banks = g.banks.filter((b) => (!f || (b.title + ' ' + b.bd + ' ' + b.full).toLowerCase().includes(f))
       && (sndSide !== 'xbox' || sndBanks.some((n) => n.toLowerCase() === b.bd.toLowerCase())));
@@ -8656,6 +13051,8 @@ async function loadBank(name) {
   const fallbackRate = +$('#sndRate').value || 22050;
   let names = {}, title = '';
   try { const nr = await api('de_x_sound_names?bd=' + encodeURIComponent(name)); names = nr.names || {}; title = nr.title ? nr.title + ' — ' : ''; } catch (e) { /* unnamed */ }
+  // the bank's list as the mod has it now: a sound added in the Studio by its name (2026-12-24)
+  try { const lr = await post('sound_bank_names', { bank: name }); if (lr.ok) for (const [k, v] of Object.entries(lr.ps2 || {})) if (!names[k]) names[k] = v; } catch (e) { /* the game's names only */ }
   $('#sndInfo').textContent = title +
     `${name} — ${r.sounds.length} sounds · ${(r.bytes / 1024).toFixed(0)} KB · `
     + `ADPCM gate ${r.gate.toFixed(3)}`
@@ -8668,6 +13065,7 @@ async function loadBank(name) {
     xv.title = 'Every sound of this bank the game’s own table pairs with an Xbox one: pick which go in';
     xv.onclick = () => xboxBankDialog(name);
     $('#sndInfo').append(xv);
+    $('#sndInfo').append(addSoundLink(name));
   }
   const t = el('table');
   t.style.cssText = 'width:100%;font-size:12px';
@@ -8904,7 +13302,12 @@ async function loadXboxBank(name) {
   let title = '';
   try { const nr = await api('de_x_sound_names?bd=' + encodeURIComponent(name)); title = nr.title ? nr.title + ' — ' : ''; } catch (e) { /* unnamed */ }
   const short = name.replace(/\.bd$/i, '');
+  try {                                    // a sound added in the Studio: its name from the bank's list (2026-12-24)
+    const lr = await post('sound_bank_names', { bank: name });
+    if (lr.ok) for (const en of r.entries) { const n = (lr.xbox || {})[String(en.keys[0])]; if (n && en.name === 'key ' + en.keys[0]) en.name = n; }
+  } catch (e) { /* the .td's names only */ }
   $('#sndInfo').textContent = `${title}${short} on the Xbox — ${r.entries.length} sounds · Xbox ADPCM`;
+  $('#sndInfo').append(addSoundLink(name));
   const t = el('table');
   t.style.cssText = 'width:100%;font-size:12px';
   const td = (x, cls) => { const d = el('td', cls || ''); if (typeof x === 'string') d.textContent = x; else d.append(x); return d; };
@@ -8951,6 +13354,100 @@ function replaceXboxSound(bank, en) {
     } catch (e) { toast(e.message, 'bad'); }
   };
   inp.click();
+}
+
+// "Add a new sound…" on a bank (2026-12-24, the user: "In Media>Audio> Sound effects (banks), within the bank files add
+// an option to add an entirely new audio file"): a WAV as ONE MORE sound of the bank, on both consoles at once -- a new
+// code in its list (snd_<n>.csv: a PS2 row and an Xbox row at a new key), the PS2's .bd / .hd and the Xbox's .xhd / .xbd
+// grown by it (sndbanks.add_sound). Or another take of a code the bank has (a code's takes: the game picks one).
+function addSoundLink(bank) {
+  const a = el('a', 'nm', 'Add a new sound…');
+  a.style.cssText = 'font-size:11px;cursor:pointer;margin-left:10px';
+  a.title = 'A WAV of yours as a new sound of this bank, with a code of its own (both consoles). Ctrl+Z undoes it.';
+  a.onclick = () => addSoundDialog(bank);
+  return a;
+}
+
+async function addSoundDialog(bank) {
+  const short = bank.replace(/\.bd$/i, '');
+  const back = el('div');
+  back.style.cssText = 'position:fixed;inset:0;z-index:200;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+  const box = el('div');
+  box.style.cssText = 'width:min(580px,96vw);background:var(--bg2);border:1px solid var(--line);border-radius:6px;padding:14px 16px;display:flex;flex-direction:column;gap:8px';
+  const close = () => back.remove();
+  back.addEventListener('mousedown', (e) => { if (e.target === back) close(); });
+  const h = el('div', '', `A new sound in ${short}`);
+  h.style.cssText = 'font:var(--t-head);color:var(--title)';
+  const row = (label, field, tip) => {
+    const r = el('label'); r.style.cssText = 'display:flex;gap:8px;align-items:center';
+    const t = el('span', 'muted', label); t.style.width = '110px';
+    if (tip) r.title = tip;
+    r.append(t, field); field.style.flex = '1';
+    return r;
+  };
+  const file = el('input'); file.type = 'file'; file.accept = '.wav,audio/wav';
+  const name = el('input'); name.placeholder = 'its name in the bank\'s list (letters, digits, _)'; name.maxLength = 40;
+  const code = el('input'); code.type = 'number'; code.min = '0'; code.max = '9999'; code.placeholder = 'a new code (the next free one)';
+  const vol = el('input'); vol.type = 'number'; vol.min = '0'; vol.max = '127'; vol.placeholder = 'as the bank\'s other sounds';
+  const rate = el('select');
+  rate.append(new Option('22,050 Hz (the PS2’s usual)', '22050'), new Option('11,025 Hz (half the room)', '11025'),
+    new Option('The WAV’s own rate (up to 48 kHz: big)', '48000'));
+  const info = el('div', 'muted'); info.style.cssText = 'font-size:12px;min-height:32px;white-space:pre-line';
+  const note = el('div', 'muted', 'A 16-bit PCM WAV (a stereo one: its left side). The PS2 gets it at the rate picked, the Xbox at the WAV’s own '
+    + '(up to 48 kHz). Its code is what a character’s or a Survival enemy’s voice line plays (the same code twice = two takes, one at random).');
+  note.style.fontSize = '11px';
+  let wav = null, wavName = '';
+  const body = () => ({ bank, wav_b64: wav, name: name.value || wavName, code: code.value === '' ? null : +code.value,
+    vol: vol.value === '' ? null : +vol.value, ps2_rate: +rate.value });
+  const kb = (n) => (n / 1024).toFixed(0) + ' KB';
+  const check = async () => {
+    if (!wav) return;
+    info.textContent = 'working it out…'; info.style.color = '';
+    let r;
+    try { r = await post('sound_bank_add', { ...body(), dry: true }); } catch (e) { r = { ok: false, error_text: e.message }; }
+    if (!r.ok) { info.textContent = r.error_text || 'It cannot go in.'; info.style.color = 'var(--bad, #e66)'; return false; }
+    if (code.value === '') code.placeholder = `${r.code} (new)`;
+    const lines = [`${r.name}: code ${r.code}${r.take ? ' (another take of it)' : ' (new)'}, key ${r.key}, ${r.secs} s.`];
+    if (r.ps2) lines.push(`PS2: ${r.ps2.rate} Hz, the bank ${kb(r.ps2.bytes_before)} → ${kb(r.ps2.bytes)}`
+      + (r.ps2.over > 0 ? ` — ⚠ ${kb(r.ps2.over)} more than the PS2’s sound memory has room for in ${r.ps2.tight || 'its fullest level'}: that level may hang on its load screen (a lower rate or a shorter sound helps).` : '.'));
+    if (r.xbox) lines.push(`Xbox: ${r.xbox.rate} Hz, the bank ${kb(r.xbox.xbd_before)} → ${kb(r.xbox.xbd_bytes)}.`);
+    for (const n of r.notes || []) lines.push(n);
+    info.textContent = lines.join('\n');
+    info.style.color = r.ps2 && r.ps2.over > 0 ? 'var(--warn, #e0a030)' : '';
+    return r;
+  };
+  file.onchange = async () => {
+    const f = file.files && file.files[0];
+    if (!f) return;
+    const buf = new Uint8Array(await f.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    wav = btoa(bin); wavName = f.name.replace(/\.wav$/i, '');
+    if (!name.value) name.placeholder = wavName;
+    check();
+  };
+  for (const x of [code, vol]) x.oninput = () => { clearTimeout(x._t); x._t = setTimeout(check, 400); };
+  rate.onchange = check;
+  const bar = el('div'); bar.style.cssText = 'display:flex;gap:8px;justify-content:flex-end';
+  const go = el('button', 'primary', 'Add it');
+  const cancel = el('button', null, 'Cancel'); cancel.onclick = close;
+  go.onclick = async () => {
+    if (!wav) return toast('Pick a WAV first.', 'warn');
+    go.disabled = true; go.textContent = 'Adding…';
+    let r;
+    try { r = await post('sound_bank_add', body()); } catch (e) { r = { ok: false, error_text: e.message }; }
+    go.disabled = false; go.textContent = 'Add it';
+    if (!r.ok) { info.textContent = r.error_text || 'It could not be added.'; info.style.color = 'var(--bad, #e66)'; return; }
+    close();
+    toast(`${short}: ${r.name} added as code ${r.code} (key ${r.key}) on ${r.platforms.join(' and ')}. A Build / Sync puts it in the game. Ctrl+Z undoes it.`, 'good');
+    refreshHistory();
+    if (sndBank === bank) loadBank(bank);
+  };
+  bar.append(go, cancel);
+  box.append(h, row('WAV', file), row('Name', name), row('Code', code, 'Empty: a new code. A code the bank has: another take of it'),
+    row('Volume', vol, '0-127 (the list\'s Vol)'), row('PS2 rate', rate, 'The PS2 keeps a level\'s banks in 2 MB of sound memory: a lower rate takes less'), info, note, bar);
+  back.append(box);
+  document.body.append(back);
 }
 
 // "ps2" on an Xbox sound: pick the PS2 game's sound for it (★ = the one the game's own table pairs it with)
@@ -9249,7 +13746,7 @@ window.addEventListener('rdr:disc-state', paintDiscCount);
 async function refreshHistory() {
   try {
     const h = await api('history');
-    $('#btnUndo').disabled = !h.can_undo;
+    $('#btnUndo').disabled = !h.can_undo && !localEdits.stack.length;
     $('#btnRedo').disabled = !h.can_redo;
     // "Have I changed anything?" is the question you ask most often and it
     // had no persistent answer anywhere in the UI.
@@ -9374,6 +13871,7 @@ function announceHistory() {
 }
 
 async function doUndo() {
+  if (localEdits.stack.length) return undoLocal();
   try {
     const r = await post('undo', {});
     if (!r.ok) return toast('Nothing to undo');
@@ -9385,6 +13883,8 @@ async function doUndo() {
 }
 
 async function doRedo() {
+  if (localCount())
+    return toast('Redo is for saved changes: Save Level first (Ctrl+S), or Ctrl+Z your moves.', 'warn');
   try {
     const r = await post('redo', {});
     if (!r.ok) return toast('Nothing to redo');
@@ -10484,11 +14984,11 @@ function setEnvTint(on) {
   if (on && e.ambient) {
     const c = new THREE.Color(...e.ambient.map((n) => Math.min(1, n * 2)));
     for (const m of [renderMat, renderPlain]) if (m.color) m.color.copy(c);
-    for (const mat of texMats.values()) mat.color.copy(c);
+    for (const mat of texMats.values()) if (!mat.isMeshStandardMaterial) mat.color.copy(c);   // a lit model: its lights
   } else {
     const w = new THREE.Color(0xffffff);
     for (const m of [renderMat, renderPlain]) if (m.color) m.color.copy(w);
-    for (const mat of texMats.values()) mat.color.copy(w);
+    for (const mat of texMats.values()) if (!mat.isMeshStandardMaterial) mat.color.copy(w);
   }
   if (on && e.fogCol) {
     scene.fog = new THREE.Fog(new THREE.Color(...e.fogCol),
@@ -11154,12 +15654,134 @@ $('#btnWmWrite').onclick = async () => {
   catch (e) { wmShow({ error: 'The Studio is not answering: ' + e.message }); }
 };
 
+// Studio extras (2026-12-23, the user: "add this setting [fire rate] to the weapons tab to be able to change per weapon
+// settings", a "dismemberment" checkbox, a "Pierce shot" checkbox): not swat.guns fields -- the game's code does them
+// (rdrstudio/weaponx.py), kept in the project's weapon_extras.json and saved as they are changed
+let gunExtras = null;   // {extras: {name: {rate, dismember, pierce}}, default, rate_min, rate_max}
+async function gunExtrasBox(box, name) {
+  if (!gunExtras) {
+    try { gunExtras = await post('weapon_extras', {}); } catch (e) { return; }
+  }
+  const key = name.toLowerCase();
+  const v = Object.assign({}, gunExtras.default, (gunExtras.extras || {})[key] || {});
+  box.append(el('h3', null, 'Studio extras (the game\'s code; both consoles)'));
+  const save = async () => {
+    try {
+      const r = await post('weapon_extras_set', { name, extras: v });
+      gunExtras.extras[key] = r.extras;
+      toast(`${name}: saved (fire rate ×${r.extras.rate}, ${r.extras.dismember ? 'dismembers' : 'never dismembers'}`
+        + `${r.extras.chance >= 0 ? ` at ${r.extras.chance}%` : ''}`
+        + `${r.extras.pierce ? ', pierce shot' : ''}) — Build to put it on the disc`, 'good');
+    } catch (e) { toast(e.message, 'bad'); }
+  };
+  const rateRow = el('div', 'wrow');
+  const rl = el('label', null, 'Fire rate ×');
+  rl.title = 'How fast the firing animation plays while anyone holds this weapon (1 = the game\'s own). Every mode.';
+  const ri = el('input');
+  ri.type = 'number'; ri.step = '0.1'; ri.min = String(gunExtras.rate_min); ri.max = String(gunExtras.rate_max);
+  ri.value = String(v.rate);
+  ri.onchange = () => {
+    const x = parseFloat(ri.value);
+    if (Number.isNaN(x)) return;
+    v.rate = Math.max(gunExtras.rate_min, Math.min(gunExtras.rate_max, x));
+    ri.value = String(v.rate);
+    ri.style.borderColor = Math.abs(v.rate - 1) > 1e-6 ? 'var(--gold)' : '';
+    save();
+  };
+  ri.style.borderColor = Math.abs(v.rate - 1) > 1e-6 ? 'var(--gold)' : '';
+  rateRow.append(rl, ri, el('span', 'muted', 'the firing animation\'s speed with it in hand (2 = twice as fast) — every mode'));
+  box.append(rateRow);
+  const check = (k, label, blurb) => {
+    const row = el('div', 'wrow');
+    const lab = el('label', null, label);
+    lab.title = blurb;
+    const cb = el('input');
+    cb.type = 'checkbox'; cb.checked = !!v[k];
+    cb.onchange = () => { v[k] = cb.checked; save(); };
+    row.append(lab, cb, el('span', 'muted', blurb));
+    box.append(row);
+  };
+  {   // its most ammo (2026-12-24, the user: a "Max ammo" amount setting)
+    const row = el('div', 'wrow');
+    const lab = el('label', null, 'Max ammo');
+    lab.title = 'The most cartridges a player can carry for it in all (loaded and spare) in a Survival / Zombies match. Empty or 0: no limit. Xbox.';
+    const inp = el('input');
+    inp.type = 'number'; inp.min = '0'; inp.max = '9999'; inp.step = '10'; inp.style.width = '70px';
+    inp.placeholder = 'no limit';
+    inp.value = v.max_ammo > 0 ? String(v.max_ammo) : '';
+    inp.onchange = () => {
+      const x = Math.max(0, Math.min(9999, Math.round(Number(inp.value) || 0)));
+      v.max_ammo = x; inp.value = x > 0 ? String(x) : '';
+      save();
+    };
+    row.append(lab, inp, el('span', 'muted', 'the most cartridges in all in a Survival / Zombies match (empty: no limit)'));
+    box.append(row);
+  }
+  {   // its stun chance by body part (2026-12-24, the user: "a stun percent per body part ... override the flinch percent")
+    const row = el('div', 'wrow');
+    const lab = el('label', null, 'Stun % head / body / arms / legs');
+    lab.title = 'The chance a hit from this weapon staggers a zombie, by where it hits -- over the zombie kind\'s own Flinch %. Empty: the kind\'s. Zombies / Survival, Xbox.';
+    row.append(lab);
+    for (const k of ['stun_head', 'stun_body', 'stun_arms', 'stun_legs']) {
+      const inp = el('input');
+      inp.type = 'number'; inp.min = '0'; inp.max = '100'; inp.step = '5'; inp.style.width = '54px';
+      inp.placeholder = k.slice(5);
+      inp.value = v[k] >= 0 ? String(v[k]) : '';
+      inp.onchange = () => {
+        const x = inp.value.trim() === '' ? -1 : Math.max(0, Math.min(100, Math.round(Number(inp.value) || 0)));
+        v[k] = x; inp.value = x >= 0 ? String(x) : '';
+        save();
+      };
+      row.append(inp);
+    }
+    row.append(el('span', 'muted', 'empty: the zombie\'s own Flinch %'));
+    box.append(row);
+  }
+  check('dismember', 'Dismemberment', 'its shots can take limbs off (Zombies / Survival modes with Dismemberment on; a leg off makes a crawler)');
+  {   // its own chance (2026-12-23, the user: "options per weapons ... for Dismemberment chance")
+    const row = el('div', 'wrow');
+    const lab = el('label', null, 'Dismember chance %');
+    const inp = el('input');
+    inp.type = 'number'; inp.min = '0'; inp.max = '100'; inp.step = '5';
+    inp.placeholder = "the mode's";
+    inp.value = v.chance >= 0 ? String(v.chance) : '';
+    inp.onchange = () => {
+      const x = inp.value.trim() === '' ? -1 : Math.max(0, Math.min(100, Math.round(Number(inp.value) || 0)));
+      v.chance = x; inp.value = x >= 0 ? String(x) : '';
+      save();
+    };
+    row.append(lab, inp, el('span', 'muted', 'chance a shot to an arm or leg takes it off (empty: the mode\'s Dismemberment setting)'));
+    box.append(row);
+    // each limb's own (2026-12-23, the user: "the dismemberment % option for each limb")
+    for (const [k, label, blurb] of [['arm', 'Arm %', 'an arm shot takes the forearm off (empty: the chance above)'],
+                                     ['leg', 'Leg %', 'a leg shot takes it off -- the zombie crawls on (empty: the chance above)'],
+                                     ['head', 'Head %', 'a headshot kill takes the head off (empty: always)']]) {
+      const r2 = el('div', 'wrow');
+      const i2 = el('input');
+      i2.type = 'number'; i2.min = '0'; i2.max = '100'; i2.step = '5';
+      i2.placeholder = k === 'head' ? 'always' : 'as above';
+      i2.value = v[k] >= 0 ? String(v[k]) : '';
+      i2.onchange = () => {
+        const x = i2.value.trim() === '' ? -1 : Math.max(0, Math.min(100, Math.round(Number(i2.value) || 0)));
+        v[k] = x; i2.value = x >= 0 ? String(x) : '';
+        save();
+      };
+      r2.append(el('label', null, label), i2, el('span', 'muted', blurb));
+      box.append(r2);
+    }
+  }
+  check('pierce', 'Pierce shot', 'its shots go on through to the enemies behind the one hit (Zombies / Survival modes)');
+}
+
 function renderGunFields() {
   const box = $('#gunFields');
   box.innerHTML = '';
   if (!gunCurrent) return;
   const cur = gunCurrent.weapon.fields;
   const stock = gunCurrent.stock;
+  const extrasBox = el('div');
+  box.append(extrasBox);
+  gunExtrasBox(extrasBox, gunCurrent.weapon.name);
 
   for (const [group, fields] of gunData.groups) {
     const h = el('h3', null, group);
@@ -12681,7 +17303,92 @@ $('#btnEdPanel').onclick = () => {
 $('#btnLevelExport').onclick = () => {
   if (!level?.archive) return toast('Load a level first.', 'bad');
   $('#lvlExportDlg').style.display = 'flex';
+  lvlExportShow();
 };
+// the dialog's options follow the format; the Blenders on this PC, read once
+let lvlBlenders = null;
+async function lvlExportShow() {
+  const f = $('#lvlExportFormat').value;
+  $('#lvlExportBlend').style.display = f === 'blend' ? '' : 'none';
+  for (const l of document.querySelectorAll('#lvlExportDlg .lvlExportModel')) l.style.display = f === 'model' ? 'flex' : 'none';
+  if (f !== 'blend' || lvlBlenders) return;
+  try { lvlBlenders = (await api('level_blenders')).versions || []; } catch { return; }
+  $('#lvlExportBlender').replaceChildren(...(lvlBlenders.length ? lvlBlenders : ['']).map((v) => new Option(
+    v ? `Blender ${v}` : lvlBlenders.length ? 'the Blender on this PC' : 'no Blender found: a .glb with a script that sorts it', v)));
+}
+$('#lvlExportFormat').onchange = lvlExportShow;
+
+// Every object the 3D editor has, for blenderexport.js: its collection, name, model and what the Studio knows of it
+function levelEntries() {
+  const out = [], used = new Map();
+  const add = (path, name, obj, data, shown, skip) => {
+    name = String(name || 'object').slice(0, 58);
+    const k = used.get(name) || 0;                        // (Blender's names are one each)
+    used.set(name, k + 1);
+    out.push({ path, name: k ? `${name} (${k + 1})` : name, obj, data, shown, skip });
+  };
+  const flat = (o) => { const d = {}; for (const [k, v] of Object.entries(o || {})) if (v != null && typeof v !== 'object') d[k] = v; return d; };
+  const seen = (o) => { for (let p = o; p; p = p.parent) if (p.visible === false) return false; return true; };
+  const built = /^zone_sv(perk|z)/i, size = new THREE.Vector3(),
+    // a dome over everything is the sky, whatever its name
+    dome = (o) => { new THREE.Box3().setFromObject(o).getSize(size); return Math.min(size.x, size.z) > 300 && size.y > 100; },
+    noHelp = (o) => o.userData.ccOutline || o.isPoints;
+  for (const [g, what] of [[renderGroup, 'Buildings and props'], [instanceGroup, 'Buildings and props'], [standInGroup, 'Buildings and props'], [vehiclePartGroup, 'Vehicles']])
+    for (const o of g.children) {
+      const d = o.userData.render || {}, nm = d.name || nodeOf(o.userData.instanceOf ?? o.userData.uid)?.name || 'surface';
+      if (deletedChunks.has(d.chunk)) continue;
+      add(built.test(nm) ? ['Zombies', 'Built models (last Build)'] : ['Level', d.second_pass || /gel/i.test(nm) ? 'Ground shadows' : /sky/i.test(nm) || dome(o) ? 'Sky' : what],
+          nm, o, { chunk: d.chunk }, renderMode !== 'off', noHelp);
+    }
+  for (const o of ropeGroup.children) add(['Level', 'Ropes'], 'rope', o, null, seen(o), noHelp);
+  for (const o of worldGroup.children) {
+    const w = o.userData.world || {};
+    add(['Collision'], w.name || nodeOf(o.userData.uid)?.name || 'collision', o, null, worldMode !== 'off', noHelp);
+  }
+  for (const o of castGroup.children) { const n = nodeOf(o.userData.castFor); add(['Characters'], `${n?.props?.Type || 'character'} ${n?.props?.Name || n?.name || ''}`.trim(), o, n ? flat(n.props) : null, castGroup.visible, noHelp); }
+  for (const [k, g] of Object.entries(groups)) {
+    if (k === 'zone' || k === 'bound') continue;           // (only markers of what is above)
+    for (const o of g.children) {
+      const n = o.userData.node || nodeOf(o.userData.uid) || {};
+      const ti = k === 'box' || k === 'line' ? o.userData.type?.label : null;
+      add(['Studio objects', KINDS[k].label, ...(ti ? [ti] : [])], n.name || KINDS[k].label, o,
+          { ...flat(n.props), file: n.source || undefined, place: (n.pos || []).map((v) => +(+v).toFixed(3)).join(' ') }, seen(o), noHelp);
+    }
+  }
+  const ZC = { window: 'Windows and boards', door: 'Doors and debris', wall: 'Wall buys', open: 'Zombie spawns', spawn: 'Out-of-bounds spawns',
+    amb: 'Ambience zones', box: 'Mystery boxes', shieldtable: 'Shield tables and parts', shieldpart: 'Shield tables and parts', trap: 'Gatling traps',
+    ending: 'Ending and boss', boss: 'Ending and boss', ladder: 'Ladders', perk: 'Perk machines' };
+  const ZL = { window: 'barricades', door: 'doors', wall: 'walls', open: 'open_spawns', spawn: 'spawns', amb: 'ambience', box: 'boxes',
+    shieldtable: 'shield_tables', shieldpart: 'shield_parts', trap: 'traps', ladder: 'ladders', climb: 'climbs' };
+  for (const o of zmGroup.children) {
+    const z = o.userData.zm, line = o.userData.zmLine;
+    if (z) {
+      const q = z.kind === 'perk' ? z.perk : z.kind === 'ending' ? zmData.ending : zmData?.[ZL[z.kind]]?.[z.i];
+      const data = Array.isArray(q) ? { place: q.slice(0, 3).join(' '), turn: q[3], door: q[4] >= 0 ? q[4] + 1 : undefined, way: q[5] } : flat(q);
+      add(['Zombies', z.kind === 'climb' ? (q?.vault ? 'Vaults' : 'Climbs') : ZC[z.kind] || z.kind],
+          zmName(z) + (z.kind === 'climb' ? (q?.vault ? (z.end ? ' inside' : ' outside') : z.end ? ' top' : ' bottom') : ''), o, data, seen(o));
+    } else if (line) {
+      const [kind, i] = line.split(':');
+      add(['Zombies', kind === 'climb' ? (zmData?.climbs?.[+i]?.vault ? 'Vaults' : 'Climbs') : kind === 'ladder' ? 'Ladders' : 'Doors and debris'],
+          kind === 'climb' ? `${zmName({ kind: 'climb', i: +i })} way` : kind === 'ladder' ? `Ladder ${+i + 1} way` : 'Linked doors', o, null, seen(o));
+    } else add(['Zombies', 'Out-of-bounds spawns'], 'Spawn to its window', o, null, seen(o));
+  }
+  return out;
+}
+async function exportBlend(stem, say) {
+  if (zmShowdown()) await zmLoad();
+  const entries = levelEntries();
+  if (!entries.length) throw new Error('there is nothing in the 3D editor yet: wait till the level has loaded');
+  const { blob } = await levelGlb(stem, entries, (k, n) => say(`Reading ${k} of ${n}…`));
+  say('Blender is making it…');
+  const r = await fetch(`/api/level_blend?name=${encodeURIComponent(stem)}&blender=${encodeURIComponent($('#lvlExportBlender')?.value || '')}`,
+    { method: 'POST', body: blob });
+  if ((r.headers.get('content-type') || '').includes('json')) throw new Error((await r.json()).error_text || r.statusText);
+  const name = r.headers.get('X-RDR-File') || `${stem}.blend`, href = URL.createObjectURL(await r.blob()), a = document.createElement('a');
+  a.href = href; a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(href), 60000);
+  return { name, said: r.headers.get('X-RDR-Said') || '' };
+}
 $('#btnLevelExportCancel').onclick = () => { $('#lvlExportDlg').style.display = 'none'; };
 $('#lvlExportDlg').onclick = (e) => {
   if (e.target === e.currentTarget) e.currentTarget.style.display = 'none';
@@ -12704,6 +17411,14 @@ $('#btnLevelExportGo').onclick = async () => {
   const layout = $('#lvlExportNative')?.checked ? 'native' : 'auto';
   const stem = arc.replace(/[\/\\]/g, '_').replace(/\.DAT$/i, '');
   const fmt = $('#lvlExportFormat')?.value || 'model';
+  if (fmt === 'blend') {
+    try {
+      const r = await exportBlend(stem, (t) => { btn.textContent = t; });
+      toast(`Exported ${r.name}${r.said ? `: ${r.said}` : ''}.`, 'good');
+    } catch (e) { toast('Could not export: ' + e.message, 'bad'); }
+    finally { btn.disabled = false; btn.textContent = was; }
+    return;
+  }
   if (fmt !== 'model') {
     // the level's own files, for the PS2 (.rsc) or made the Xbox's (.xrsc)
     try {
@@ -12774,6 +17489,7 @@ async function refreshLoadShow() {
   const body = $('#lshBody');
   if (!body) return;
   body.style.display = 'none';
+  if ($('#lshSceneSaveTop')) $('#lshSceneSaveTop').style.display = 'none';
   lshInfo = null;
   $('#lshNote').textContent = arc ? 'Reading its load screen…' : 'Pick a single player level.';
   if (!arc) return;
@@ -12934,8 +17650,23 @@ async function refreshLoadShow() {
   };
   $('#lshChar').addEventListener('change', faceNote);
   faceNote();
+  // more characters and props (2026-12-18): the level's, the animation / prop name lists for their fields
+  lshExtras = JSON.parse(JSON.stringify(r.extras || { chars: [], props: [] }));
+  lshExtras.chars = lshExtras.chars || []; lshExtras.props = lshExtras.props || [];
+  lshExtraChars = chars;
+  if ($('#lshAnimNames') && !$('#lshAnimNames').childElementCount) {
+    $('#lshAnimNames').innerHTML = anims.map((a) => `<option value="${a.name}">`).join('');
+  }
+  if ($('#lshPropNames') && !$('#lshPropNames').childElementCount) {
+    api('load_show_props').then((pr) => {
+      $('#lshPropNames').innerHTML = (pr.props || []).map((x) => `<option value="${x.model}">`).join('');
+    }).catch(() => {});
+  }
+  lshRenderExtras();
   lshInitial = lshCollect();
   body.style.display = 'flex';
+  if ($('#lshSceneSaveTop')) $('#lshSceneSaveTop').style.display = '';   // a second Save scene at the top (asked 2026-12-18)
+  refreshLoadSounds();
   lshStartPreview(arc);
 }
 // the live preview (web/loadpreview.js): reads the page's fields every frame, so typed numbers show at once
@@ -12949,7 +17680,134 @@ function lshLive() {
            gap: parseFloat($('#lshLineGap').value) || 0, scale: parseFloat($('#lshLineScale').value) || 0,
            code: $('#lshChar').value || '', clip: $('#lshLoop').value || '', clipEnd: $('#lshEnd').value || '',
            wclipsEnd: { RH: $('#lshWEndRH').value || '', LH: $('#lshWEndLH').disabled ? '' : ($('#lshWEndLH').value || '') },
-           wclips: { RH: $('#lshWLoopRH').value || '', LH: $('#lshWLoopLH').disabled ? '' : ($('#lshWLoopLH').value || '') } };
+           wclips: { RH: $('#lshWLoopRH').value || '', LH: $('#lshWLoopLH').disabled ? '' : ($('#lshWLoopLH').value || '') },
+           extras: lshExtras };
+}
+// ---- more characters and props (2026-12-18): the rows, kept in lshExtras ({chars: [...], props: [...]}, loadhold's
+// get_extras form); the preview reads it every frame, the gizmo writes back into it (lshExtraMoved)
+let lshExtras = { chars: [], props: [] }, lshExtraChars = [], lshPicked = null;
+function lshExtraNum(obj, key, i, step, w, title) {
+  const inp = el('input');
+  inp.type = 'number'; inp.step = step; inp.style.width = (w || 58) + 'px'; inp.title = title;
+  const get = () => (i == null ? obj[key] : (obj[key] || [])[i]);
+  inp.value = get() ?? '';
+  inp.oninput = () => {
+    const v = parseFloat(inp.value);
+    if (i == null) obj[key] = Number.isFinite(v) ? v : 0;
+    else { obj[key] = obj[key] || [0, 0, 0]; obj[key][i] = Number.isFinite(v) ? v : 0; }
+  };
+  inp.dataset.k = key + (i == null ? '' : i);
+  return inp;
+}
+function lshRenderExtras() {
+  const box = $('#lshExtras');
+  if (!box) return;
+  box.innerHTML = '';
+  const lab = (t) => { const x = el('span', 'dim', t); x.style.fontSize = '11px'; return x; };
+  lshExtras.chars.forEach((c, k) => {
+    const row = el('div');
+    row.dataset.kind = 'char'; row.dataset.i = k;
+    row.style.cssText = 'display:flex;gap:4px;align-items:center;flex-wrap:wrap;padding:3px;border:1px solid #333;border-radius:4px';
+    const sel = el('select');
+    sel.style.width = '170px';
+    for (const ch of lshExtraChars) { const o = el('option', null, ch.code + (ch.name ? ' -- ' + ch.name : '')); o.value = ch.code; sel.append(o); }
+    if (!lshExtraChars.some((x) => x.code === c.code)) { const o = el('option', null, c.code); o.value = c.code; sel.prepend(o); }
+    sel.value = c.code;
+    sel.onchange = () => { c.code = sel.value; };
+    const an = el('input');
+    an.setAttribute('list', 'lshAnimNames'); an.style.width = '170px'; an.value = c.anim || ''; an.placeholder = 'loop animation';
+    an.onchange = () => { c.anim = an.value.trim(); };
+    row.append(el('b', null, `${k + 1}`), sel, an, lab('x'), lshExtraNum(c, 'pos', 0, 0.05), lab('y'), lshExtraNum(c, 'pos', 1, 0.05),
+      lab('z'), lshExtraNum(c, 'pos', 2, 0.05), lab('turn'), lshExtraNum(c, 'turn', null, 5, 54, 'degrees about the up axis'),
+      lab('phase'), lshExtraNum(c, 'phase', null, 0.05, 50, 'where in its animation it starts, 0 to 1 (so two of the same are not in step)'),
+      lab('size'), lshExtraNum(c, 'scale', null, 0.05, 50, '1 = its own size'));
+    const pk = el('button', null, '◎'); pk.title = 'Pick it in the preview (the free camera, with the gizmo on it)';
+    pk.onclick = () => lshPickExtra({ kind: 'char', i: k });
+    const rm = el('button', null, '✕'); rm.title = 'Take this character out (Save writes it)';
+    rm.onclick = () => {
+      lshExtras.chars.splice(k, 1);
+      for (const p of lshExtras.props) { if (+p.owner === k + 1) { p.owner = 0; p.bone = ''; } else if (+p.owner > k + 1) p.owner -= 1; }
+      lshRenderExtras();
+    };
+    row.append(pk, rm);
+    box.append(row);
+  });
+  lshExtras.props.forEach((p, k) => {
+    const row = el('div');
+    row.dataset.kind = 'prop'; row.dataset.i = k;
+    row.style.cssText = 'display:flex;gap:4px;align-items:center;flex-wrap:wrap;padding:3px;border:1px solid #333;border-radius:4px';
+    const md = el('input');
+    md.setAttribute('list', 'lshPropNames'); md.style.width = '150px'; md.value = p.model || ''; md.placeholder = 'model (…_lod_01)';
+    md.onchange = () => { p.model = md.value.trim(); };
+    const own = el('select');
+    own.title = 'Who it rides with: the main character or one of the characters above (with a bone: that bone)';
+    own.append(Object.assign(el('option', null, 'main'), { value: '0' }));
+    lshExtras.chars.forEach((c, i) => own.append(Object.assign(el('option', null, `char ${i + 1}`), { value: String(i + 1) })));
+    own.value = String(p.owner || 0);
+    own.onchange = () => { p.owner = +own.value; };
+    const bone = el('input');
+    bone.style.width = '80px'; bone.placeholder = 'bone'; bone.value = p.bone || '';
+    bone.setAttribute('list', 'lshBoneNames');
+    bone.title = 'A bone of its owner to ride (wrist_r = the right hand, wrist_l the left, head, spine_02...): its place and turn are then from that bone';
+    bone.onchange = () => { p.bone = bone.value.trim(); };
+    row.append(el('b', null, 'P' + (k + 1)), md, lab('x'), lshExtraNum(p, 'pos', 0, 0.05), lab('y'), lshExtraNum(p, 'pos', 1, 0.05),
+      lab('z'), lshExtraNum(p, 'pos', 2, 0.05), lab('pitch'), lshExtraNum(p, 'rot', 0, 5, 50), lab('turn'), lshExtraNum(p, 'rot', 1, 5, 50),
+      lab('roll'), lshExtraNum(p, 'rot', 2, 5, 50), lab('size'), lshExtraNum(p, 'scale', null, 0.05, 50), own, bone);
+    const pk = el('button', null, '◎'); pk.title = 'Pick it in the preview (the free camera, with the gizmo on it)';
+    pk.onclick = () => lshPickExtra({ kind: 'prop', i: k });
+    const rm = el('button', null, '✕'); rm.title = 'Take this prop out (Save writes it)';
+    rm.onclick = () => { lshExtras.props.splice(k, 1); lshRenderExtras(); };
+    row.append(pk, rm);
+    box.append(row);
+  });
+  if (!lshExtras.chars.length && !lshExtras.props.length) box.append(el('div', 'dim', 'None yet.'));
+  if ($('#lshAddChar')) $('#lshAddChar').disabled = lshExtras.chars.length >= 4;
+  if ($('#lshAddProp')) $('#lshAddProp').disabled = lshExtras.props.length >= 8;
+  lshMarkPicked();
+}
+// the PS2 keeps the extras in memory for the whole level: how much they take against what the level leaves (KB)
+let lshRoom = null, lshRoomKey = '';
+async function lshUpdateRoom() {
+  const box = $('#lshRoom'), arc = $('#lshLevel')?.value || '';
+  if (!box || !arc) return;
+  const key = arc + JSON.stringify([lshExtras.chars.map((c) => c.code), lshExtras.props.map((p) => p.model)]);
+  if (key === lshRoomKey) return;
+  lshRoomKey = key;
+  if (!lshExtras.chars.length && !lshExtras.props.length) { lshRoom = null; box.textContent = ''; return; }
+  let r;
+  try { r = (await api(`load_show_room?archive=${encodeURIComponent(arc)}&extras=${encodeURIComponent(JSON.stringify(lshExtras))}`)).room; }
+  catch { r = null; }
+  if (key !== lshRoomKey) return;
+  lshRoom = r;
+  box.style.color = r && r.over ? '#e07050' : '';
+  box.textContent = !r ? 'PS2 memory: this level was not measured, so test it there.'
+    : `PS2 memory: these take about ${r.need} KB; this level leaves ${Math.max(0, r.spare)} KB.`
+      + (r.over ? ' Too much: the PS2 level would never finish loading. Take something out (the Xbox has room).' : '');
+}
+setInterval(() => { if ($('#lshRoom')?.offsetParent) lshUpdateRoom(); }, 500);
+function lshMarkPicked() {
+  for (const row of document.querySelectorAll('#lshExtras > div[data-kind]')) {
+    const on = lshPicked && row.dataset.kind === lshPicked.kind && +row.dataset.i === lshPicked.i;
+    row.style.borderColor = on ? '#f0b040' : '#333';
+  }
+}
+function lshPickExtra(sel) {
+  if (!lshPreview) return;
+  if (!$('#lshPrevFree').checked) { $('#lshPrevFree').checked = true; $('#lshPrevFree').onchange(); }
+  lshPreview.pick(sel);
+}
+// the gizmo moved one: its numbers in the row (and in lshExtras, which the preview and Save read)
+function lshExtraMoved(kind, i, v) {
+  const o = kind === 'char' ? lshExtras.chars[i] : lshExtras.props[i];
+  if (!o) return;
+  Object.assign(o, v);
+  const row = document.querySelector(`#lshExtras > div[data-kind="${kind}"][data-i="${i}"]`);
+  if (!row) return;
+  for (const inp of row.querySelectorAll('input[type=number]')) {
+    const k = inp.dataset.k, m = /^(pos|rot)(\d)$/.exec(k);
+    const val = m ? (o[m[1]] || [])[+m[2]] : o[k];
+    if (val != null && document.activeElement !== inp) inp.value = val;
+  }
 }
 function lshStartPreview(arc) {
   if (lshPreview) lshPreview.dispose();
@@ -12965,10 +17823,24 @@ function lshStartPreview(arc) {
         const inp = document.querySelector(`#lshScene input[data-key="CharacterDisplayNamePos"][data-i="${i}"]`);
         if (inp) inp.value = v.toFixed(1);
       }
+    },
+    onExtraPick: (sel) => {
+      lshPicked = sel;
+      lshMarkPicked();
+      if (sel) $('#lshPrevNote').textContent = `${sel.kind === 'char' ? 'Character ' + (sel.i + 1) : 'Prop P' + (sel.i + 1)} picked: `
+        + 'drag the gizmo to move it; G move, R turn, Esc lets go (the film colours are off while one is picked). Save characters and props writes it.';
+    },
+    onExtraMove: lshExtraMoved,
+    // a shot's camera outline clicked in the free view: that shot is the one picked
+    onShotPick: (i) => {
+      $('#lshPrevShot').value = String(i);
+      if (lshPreview) lshPreview.opts.shot = i;
+      $('#lshPrevNote').textContent = `Shot ${i + 1} picked: Set shot from view makes it look from the free camera.`;
     } });
   if (window.RDR) window.RDR.lshPreview = lshPreview;
   const o = lshPreview.opts;
   o.wide = $('#lshPrevWide').checked;
+  o.freeCam = !!($('#lshPrevFree') && $('#lshPrevFree').checked);
   o.film = $('#lshPrevFilm').checked;
   o.keepName = $('#lshPrevKeep').checked;
   o.anim = $('#lshPrevAnim').value || 'loop';
@@ -12995,6 +17867,34 @@ if ($('#lshPrev')) {
     if (lshPreview) lshPreview.opts.loaded = v < 0 ? -1 : v / 100;
   };
   $('#lshPrevWide').onchange = () => { if (lshPreview) lshPreview.opts.wide = $('#lshPrevWide').checked; };
+  $('#lshPrevFree').onchange = () => {
+    const on = $('#lshPrevFree').checked;
+    if (lshPreview) lshPreview.opts.freeCam = on;
+    $('#lshPrevFreeBox').style.display = on ? 'inline-flex' : 'none';
+  };
+  $('#lshPrevFreeReset').onclick = () => lshPreview && lshPreview.resetFreeCam();
+  $('#lshPrevFov').oninput = () => { if (lshPreview) lshPreview.freeFov = +$('#lshPrevFov').value; };
+  $('#lshPrevFromShot').onclick = () => {
+    if (!lshPreview) return;
+    lshPreview.freeCamFromShot(lshPreview.shot);
+    $('#lshPrevFov').value = Math.round(lshPreview.freeFov);
+  };
+  // the picked shot looks from the free camera: its numbers go into the Camera shots table (Save scene writes them)
+  $('#lshPrevSetShot').onclick = () => {
+    if (!lshPreview) return;
+    const n = lshPreview.shot, r = lshPreview.shotFromView();
+    if (!r) { toast('The free camera looks straight up or down: a shot can\'t look from there.', 'bad'); return; }
+    const missing = [];
+    for (const [k, val] of Object.entries(r)) {
+      const inp = document.querySelector(`#lshScene input[data-key="${k}[${n}]"]`);
+      if (inp) inp.value = (+val).toFixed(k === 'FieldOfView' ? 1 : 3);
+      else if (k !== 'Azimuth' || Math.abs(val) > 1e-6) missing.push(k);
+    }
+    $('#lshPrevShot').value = String(n);
+    lshPreview.opts.shot = n;
+    toast(`Shot ${n + 1} looks from the free camera now` + (missing.length ? ` (this level's file has no ${missing.join(', ')} for it)` : '')
+      + '. Save scene writes it.', missing.length ? '' : 'good');
+  };
   $('#lshPrevFilm').onchange = () => { if (lshPreview) lshPreview.opts.film = $('#lshPrevFilm').checked; };
   $('#lshPrevKeep').onchange = () => { if (lshPreview) lshPreview.opts.keepName = $('#lshPrevKeep').checked; };
   // a new character or loop animation picked: the 3D view loads it (before it is saved)
@@ -13057,10 +17957,11 @@ function lshCollect() {
     weapon: { weapon: $('#lshWeapon').value },
     wanims: { wanims: w },
     scene: { scene },
+    extras: { extras: JSON.parse(JSON.stringify(lshExtras)) },
   };
 }
 const LSH_TITLES = { time: 'load screen time', character: 'character', name: 'name', anims: 'animations',
-                     weapon: 'weapon', wanims: 'weapon animations', scene: 'scene' };
+                     weapon: 'weapon', wanims: 'weapon animations', scene: 'scene', extras: 'more characters and props' };
 async function lshSaveSection(section) {
   const arc = $('#lshLevel')?.value || '';
   if (!arc || !lshInfo || !lshInitial) return;
@@ -13070,6 +17971,9 @@ async function lshSaveSection(section) {
   const others = Object.keys(now).filter((k) => k !== section && changed(k));
   if (others.length && confirm(`You also changed: ${others.map((k) => LSH_TITLES[k]).join(', ')}.\n\n`
       + `OK: save all the changes.\nCancel: save only the ${LSH_TITLES[section]}.`)) todo = todo.concat(others);
+  if (todo.includes('extras') && lshRoom && lshRoom.over
+      && !confirm(`These characters and props take about ${lshRoom.need} KB and this level leaves ${Math.max(0, lshRoom.spare)} KB on the PS2: `
+        + 'there it would never finish loading. The Xbox has room.\n\nOK: save them anyway.\nCancel: go back and take something out.')) return;
   const body = { archive: arc };
   for (const k of todo) {
     if (k === 'time') continue;
@@ -13110,11 +18014,114 @@ async function lshSaveSection(section) {
   } catch (e) { return toast(e.message, 'bad'); }
   refreshLoadShow();
 }
+// Level > Load screen > Sounds (2026-12-18): each animation's sound keyframes, named, editable (loadhold.sounds_info)
+let lshSoundLists = {};
+async function lshSoundList(num) {
+  if (lshSoundLists[num]) return lshSoundLists[num];
+  try { const r = await api('load_show_sounds?list=' + num); lshSoundLists[num] = r.sounds || []; }
+  catch { lshSoundLists[num] = []; }
+  return lshSoundLists[num];
+}
+function lshSoundPlay(bd, index) {
+  if (!bd || index < 0) return toast('No sound of the game to play for that one (a level\'s own sound, list 100)', 'warn');
+  const a = $('#lshSoundPlay');
+  a.src = '/api/sound_wav?name=' + encodeURIComponent(bd) + '&index=' + index + '&t=' + Date.now();
+  a.play().catch(e => toast('Could not play it: ' + e.message, 'bad'));
+}
+async function refreshLoadSounds() {
+  const box = $('#lshSounds');
+  if (!box) return;
+  const arc = $('#lshLevel')?.value || '';
+  box.innerHTML = arc ? '<div class="dim">Reading its sounds…</div>' : '';
+  if (!arc) return;
+  let r;
+  try { r = await api('load_show_sounds?archive=' + encodeURIComponent(arc)); } catch (e) { box.textContent = e.message; return; }
+  if (($('#lshLevel')?.value || '') !== arc) return;
+  if (r.error) { box.textContent = r.error; return; }
+  for (const [k, v] of Object.entries(r.lists || {})) lshSoundLists[k] = v;
+  box.innerHTML = '';
+  for (const sl of r.slots) {
+    const sec = document.createElement('div');
+    sec.style.cssText = 'border:1px solid #333;border-radius:4px;padding:6px;margin:6px 0';
+    sec.innerHTML = `<div style="display:flex;gap:8px;align-items:center"><b>${animEsc(sl.title)}</b>
+      <span class="mono dim">${animEsc(sl.clip)}</span><span class="dim" style="font-size:11px">${sl.has_file ? '' : '(no sounds yet)'}</span></div>
+      <div class="lshSndRows" style="display:flex;flex-direction:column;gap:3px;margin-top:4px"></div>
+      <div style="display:flex;gap:8px;margin-top:5px"><button class="lshSndAdd">+ Add a sound</button><button class="lshSndSave">Save sounds</button></div>`;
+    const rows = sec.querySelector('.lshSndRows');
+    const addRow = async (e) => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:6px;align-items:center;flex-wrap:wrap';
+      row.innerHTML = `<label class="dim" style="font-size:12px">frame <input type="number" class="sF" min="0" step="1" style="width:64px"></label>
+        <label class="dim" style="font-size:12px">list <input type="number" class="sL" min="0" step="1" style="width:64px" list="lshSndListNums"></label>
+        <select class="sC" style="width:360px"></select>
+        <button class="sP" title="Play it">▶</button><button class="sX ghost" title="Take this sound out">✕</button>`;
+      const f = row.querySelector('.sF'), l = row.querySelector('.sL'), c = row.querySelector('.sC');
+      f.value = e.frame; l.value = e.list;
+      const fill = async (want) => {
+        const list = await lshSoundList(parseInt(l.value || '0', 10));
+        c.innerHTML = '';
+        let found = false;
+        for (const snd of list) {
+          const o = document.createElement('option');
+          o.value = snd.code; o.dataset.bd = snd.bd; o.dataset.index = snd.index;
+          o.textContent = `${snd.code}  ${snd.name}${snd.note ? ' -- ' + snd.note : ''}`;
+          if (snd.code === want) { o.selected = true; found = true; }
+          c.appendChild(o);
+        }
+        if (!found) {                                   // a number the list does not name (a level's own sound)
+          const o = document.createElement('option');
+          o.value = want; o.dataset.bd = ''; o.dataset.index = -1; o.textContent = `${want}  (this level's own)`;
+          o.selected = true; c.insertBefore(o, c.firstChild);
+        }
+      };
+      await fill(e.code);
+      l.onchange = () => fill(parseInt(c.value || '0', 10));
+      row.querySelector('.sP').onclick = () => { const o = c.selectedOptions[0]; lshSoundPlay(o?.dataset.bd, parseInt(o?.dataset.index ?? '-1', 10)); };
+      row.querySelector('.sX').onclick = () => row.remove();
+      rows.appendChild(row);
+    };
+    for (const e of sl.events) await addRow(e);
+    sec.querySelector('.lshSndAdd').onclick = () => {
+      const last = [...rows.querySelectorAll('.sF')].map(x => parseInt(x.value || '0', 10));
+      addRow({ frame: last.length ? Math.max(...last) + 10 : 1, list: 0, code: 33 });
+    };
+    sec.querySelector('.lshSndSave').onclick = async () => {
+      const events = [...rows.children].map(row => ({ frame: parseInt(row.querySelector('.sF').value || '0', 10),
+        list: parseInt(row.querySelector('.sL').value || '0', 10), code: parseInt(row.querySelector('.sC').value || '0', 10) }));
+      try {
+        await post('load_show_sounds_set', { archive: arc, key: sl.key, events });
+        toast(`${sl.title}: ${events.length} sound(s) saved`, 'good');
+      } catch (e) { return toast(e.message, 'bad'); }
+      refreshLoadShow();
+    };
+    box.appendChild(sec);
+  }
+  if (!$('#lshSndListNums')) {
+    const dl = document.createElement('datalist'); dl.id = 'lshSndListNums';
+    dl.innerHTML = [0, 1, 2, 3, 4, 5, 6, 7, 8, 100].map(n => `<option value="${n}">`).join('');
+    document.body.appendChild(dl);
+  }
+}
 for (const [id, section] of [['#lshSave', 'time'], ['#lshCharSave', 'character'], ['#lshNameSave', 'name'],
-  ['#lshAnimSave', 'anims'], ['#lshWeaponSave', 'weapon'], ['#lshWAnimSave', 'wanims'], ['#lshSceneSave', 'scene']]) {
+  ['#lshAnimSave', 'anims'], ['#lshWeaponSave', 'weapon'], ['#lshWAnimSave', 'wanims'], ['#lshSceneSave', 'scene'],
+  ['#lshSceneSaveTop', 'scene'], ['#lshExtrasSave', 'extras']]) {
   if ($(id)) $(id).onclick = () => lshSaveSection(section);
 }
 if ($('#lshRound')) $('#lshRound').onclick = () => { if (lshInfo) $('#lshSeconds').value = lshInfo.show_length; };
+if ($('#lshAddChar')) $('#lshAddChar').onclick = () => {
+  if (lshExtras.chars.length >= 4) return;
+  const n = lshExtras.chars.length;
+  lshExtras.chars.push({ code: $('#lshChar').value || 'srd', anim: $('#lshLoop').value || 'chr_load_a',
+                         pos: [n % 2 ? -1 : 1, 0, -1 - 0.5 * Math.floor(n / 2)], turn: 0, phase: 0.5, scale: 1 });
+  lshRenderExtras();
+  lshPickExtra({ kind: 'char', i: n });
+};
+if ($('#lshAddProp')) $('#lshAddProp').onclick = () => {
+  if (lshExtras.props.length >= 8) return;
+  lshExtras.props.push({ model: 'rfl_lod_01', pos: [0.6, 1, 0.4], rot: [0, 0, 0], scale: 1, owner: 0, bone: '' });
+  lshRenderExtras();
+  lshPickExtra({ kind: 'prop', i: lshExtras.props.length - 1 });
+};
 if ($('#lshOwn')) $('#lshOwn').onclick = () => { $('#lshSeconds').value = 0; };
 
 async function refreshLevelMusic() {
@@ -13257,6 +18264,11 @@ function renderAreas() {
 // only, and the world is exactly as it was.
 async function reloadLevel(quiet, heavy) {
   if (!level) return;
+  // a reload would draw the files' numbers over the moves not saved yet: they are saved first (that reloads)
+  if (localCount() && !localEdits.saving && localKey(localEdits.where) === localKey(level)) {
+    await savePending();
+    if (!localCount()) return;
+  }
   const key = (level.archive || '') + '|' + (level.area || '');
   const keep = {
     pos: camera.position.clone(), t: controls.target.clone(),
@@ -13274,8 +18286,7 @@ async function reloadLevel(quiet, heavy) {
   // uids are positional, so only restore selections that still exist.
   const alive = keep.sel.filter((u) => meshes.has(u));
   if (alive.length) {
-    select(alive[0]);
-    for (const u of alive.slice(1)) select(u, true);
+    selectMany(alive, false, keep.primary != null && meshes.has(keep.primary) ? keep.primary : alive[0]);
     if (keep.primary != null && meshes.has(keep.primary)) {
       selected = keep.primary;
       // Through syncSelectionUI, not gizmo.attach: this runs after every
@@ -13886,6 +18897,9 @@ function showTab(name) {
     refreshLoadShow();
   }
   if (name === 'cutscenes') window.rdrCutscenes?.open(); else window.rdrCutscenes?.leave();
+  if (name === 'gamemodes') window.rdrShowdown?.openModes();
+  if (name === 'abilities') window.rdrAbilities?.open();
+  if (name === 'sdchars') window.rdrShowdown?.openChars();
   if (name !== 'music') stopLevelMusic();
   if (name === 'music') {
     const sel = $('#musLevel');
@@ -14192,8 +19206,19 @@ function chooseReset(hasXbox) {
       back.remove(); document.removeEventListener('keydown', esc); res(v);
     };
     const esc = (e) => { if (e.key === 'Escape') done(null); };
-    const buttons = hasXbox ? [['Cancel', null, ''], ['PS2 (PCSX2)', 'ps2', 'danger'], ['Xbox (recomp)', 'xbox', 'danger'], ['Both', 'both', 'danger']]
-                            : [['Cancel', null, ''], ['Reset the PS2 disc', 'ps2', 'danger']];
+    // Sync edits on: both consoles carry the same mod, so both go back (the user, 2026-12-17: "Resetting to stock with
+    // Sync edits should reset both to stock")
+    const synced = hasXbox && !!document.querySelector('#syncEdits')?.checked;
+    if (synced) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.style.margin = '0 0 10px';
+      p.textContent = 'Sync edits is on: the PS2 disc and the Xbox game are both reset.';
+      box.append(p);
+    }
+    const buttons = synced ? [['Cancel', null, ''], ['Reset both', 'both', 'danger']]
+      : hasXbox ? [['Cancel', null, ''], ['PS2 (PCSX2)', 'ps2', 'danger'], ['Xbox (recomp)', 'xbox', 'danger'], ['Both', 'both', 'danger']]
+                : [['Cancel', null, ''], ['Reset the PS2 disc', 'ps2', 'danger']];
     for (const [label, v, cls] of buttons) {
       const btn = document.createElement('button'); btn.textContent = label; if (cls) btn.className = cls;
       btn.onclick = () => done(v); row.append(btn);
@@ -14272,7 +19297,7 @@ let pendingRebuild = [];
 
 // Build (top bar, beside Play): everything waiting to go on the working disc in one go -- the archives queued for a
 // rebuild, then the Data Editor's mod files not built yet. Greyed out when there is nothing.
-let buildWaiting = null, building = false;
+let buildWaiting = null, building = false, cancelAsked = false;
 function renderBuildButton(w) {
   const b = $('#btnBuild');
   if (!b) return;
@@ -14280,9 +19305,16 @@ function renderBuildButton(w) {
   const q = (w && w.queued) || [];
   const n = (w && w.data_editor) || 0;
   const xbox = window.rdrPlatform && window.rdrPlatform() === 'xbox';
-  const nothing = !!w && !w.any && !building && !w.running;
-  b.disabled = building || (w && w.running) || nothing;
-  b.textContent = building ? 'Building…' : (xbox ? 'Build (Xbox)' : 'Build (PS2)');
+  const nothing = !!w && !w.any && !building && !w.running && !localCount();   // (moves not saved yet: Build saves them first)
+  // while it builds the button stops it (2026-12-21, the user: "a cancel build button ... to safely stop the build"):
+  // the build stops at its next safe point, before anything is written to the disc / the Xbox game files
+  b.disabled = (!building && ((w && w.running) || nothing)) || cancelAsked;
+  b.textContent = building ? (cancelAsked ? 'Cancelling…' : 'Cancel build') : (xbox ? 'Build (Xbox)' : 'Build (PS2)');
+  b.classList.toggle('danger', building);
+  if (building) {
+    b.title = 'Stop the build at its next safe point: nothing half-written (the disc / the Xbox game files stay as they were)';
+    return;
+  }
   if (nothing) {
     b.title = 'Nothing new to build: the ' + (xbox ? 'Xbox' : 'PS2') + ' game has everything of the mod already';
     return;
@@ -14322,11 +19354,42 @@ function logBar(text, cls) {
 }
 
 // the top Build; -> true when it went through (the Xbox's Play builds first: xboxmode.js)
+async function cancelTopBuild() {
+  if (!building || cancelAsked) return;
+  cancelAsked = true; renderBuildButton(buildWaiting);
+  logBar('Build: cancelling at the next safe point…');
+  try {
+    const r = await post('de_cancel', {});
+    if (r && r.why) toast('The build finishes first: ' + r.why, 'bad');
+  } catch (e) { toast(e.message, 'bad'); }
+}
+// Everything not saved yet, saved before a build reads the project (2026-12-27, the user: "I would rather it saved before
+// building"). -> false: something could not be saved, so nothing is built without it
+let savingFirst = false;
+async function saveBeforeBuild() {
+  if (savingFirst) return false;
+  savingFirst = true;
+  try {
+    if (zmSaving && zmData) { clearTimeout(zmSaving); await zmSend(); }
+    if (!localCount()) return true;
+    logBar('Saving the level before the build…');
+    if (localEdits.saving) await localEdits.saving;
+    if (localCount()) await savePending('before the build');
+    if (!localCount()) { await refreshDiscState(); return true; }
+    logBar('Not built: the level could not be saved first', 'bad');
+    toast(`Not built: ${localCount()} change(s) of the level could not be saved (the reason is in the message before this one). `
+      + 'They are kept here.', 'bad');
+    return false;
+  } finally { savingFirst = false; }
+}
+window.rdrSaveBeforeBuild = saveBeforeBuild;
 async function runTopBuild() {
-  const w = buildWaiting || {};
   const xbox = window.rdrPlatform && window.rdrPlatform() === 'xbox';
-  if (building) return false;
+  if (building) { cancelTopBuild(); return false; }
+  if (!(await saveBeforeBuild()) || building) return false;
+  const w = buildWaiting || {};
   let ok = false;
+  cancelAsked = false;
   building = true; renderBuildButton(w);
   document.body.classList.add('building');
   try {
@@ -14334,6 +19397,7 @@ async function runTopBuild() {
       logBar('Building: rebuilding ' + w.queued.length + ' .dat file(s) with your Studio changes…');
       await rebuildQueuedArchives();
     }
+    if (cancelAsked) throw new Error('cancelled before the build started');
     {
       const route = xbox ? 'de_x_xbox_build' : 'de_build';
       const label = xbox ? 'Build into the Xbox game' : 'Build into the PS2 game';
@@ -14351,7 +19415,9 @@ async function runTopBuild() {
     toast('Build failed: ' + e.message, 'bad');
   } finally {
     building = false;
+    cancelAsked = false;
     document.body.classList.remove('building');
+    renderBuildButton(buildWaiting);
     refreshDiscState();
   }
   return ok;
@@ -14501,6 +19567,7 @@ async function askPs2Downscale() {
 
 async function syncTo(target, quiet) {
   if (building) return false;
+  if (!quiet && (!(await saveBeforeBuild()) || building)) return false;   // (Sync edits by itself: not in the middle of moving things)
   let synced = false;
   const xbox = target === 'xbox';
   const label = xbox ? 'Sync mods to the Xbox game' : 'Sync mods to the PS2 game';
@@ -14703,6 +19770,8 @@ async function appSetupRefresh() {
     const x = await post('de_x_xbox_state', {});
     if ($('#asRecomp')) $('#asRecomp').textContent = x.exe ? x.exe + (x.exe_ok ? '' : '  (not there)') : 'not set';
     if ($('#asRecompAssets')) $('#asRecompAssets').textContent = x.assets ? x.assets + (x.assets_ok ? '' : '  (not there)') : 'not set';
+    if ($('#asRecompBackup')) $('#asRecompBackup').textContent = x.backup
+      ? x.backup + (x.backup_exists ? '' : '  (not there)') + (x.backup_set ? '' : '  (the default)') : 'not set';
   } catch { /* an older server */ }
   $('#asPcsx2Note').textContent = s.pcsx2_ok ? ''
     : 'Play stays off until this points at a real pcsx2.exe.';
@@ -14957,13 +20026,13 @@ async function pickRecompFolder(key) {
   let cur = '';
   try {
     const x = await post('de_x_xbox_state', {});
-    cur = key === 'exe' ? (x.exe || '').split(/[\\/]/).slice(0, -1).join('\\') : (x.assets || '');
+    cur = key === 'exe' ? (x.exe || '').split(/[\\/]/).slice(0, -1).join('\\') : key === 'backup' ? (x.backup || '') : (x.assets || '');
   } catch { /* none set */ }
   const d = await api.pick_any_folder(cur);
   if (!d) return;
   try {
-    const r = await post('de_x_xbox_set', key === 'exe' ? { exe: d } : { assets: d });
-    toast(key === 'exe' ? 'Xbox recomp: ' + d : 'Xbox game files: ' + d, 'good');
+    const r = await post('de_x_xbox_set', key === 'exe' ? { exe: d } : key === 'backup' ? { backup: d } : { assets: d });
+    toast(key === 'exe' ? 'Xbox recomp: ' + d : key === 'backup' ? 'Xbox original disc: ' + d : 'Xbox game files: ' + d, 'good');
     recompToast(r);
   } catch (e) { toast(e.message, 'bad'); }
   appSetupRefresh();
@@ -14972,6 +20041,11 @@ if ($('#asPickRecomp')) $('#asPickRecomp').onclick = () => pickRecompFolder('exe
 if ($('#asPickRecompAssets')) $('#asPickRecompAssets').onclick = () => pickRecompFolder('assets');
 if ($('#asClearRecomp')) $('#asClearRecomp').onclick = async () => {
   try { await post('de_x_xbox_set', { exe: '' }); } catch (e) { return toast(e.message, 'bad'); }
+  appSetupRefresh();
+};
+if ($('#asPickRecompBackup')) $('#asPickRecompBackup').onclick = () => pickRecompFolder('backup');
+if ($('#asClearRecompBackup')) $('#asClearRecompBackup').onclick = async () => {
+  try { await post('de_x_xbox_set', { backup: '' }); } catch (e) { return toast(e.message, 'bad'); }
   appSetupRefresh();
 };
 if ($('#asClearRecompAssets')) $('#asClearRecompAssets').onclick = async () => {
@@ -15740,6 +20814,7 @@ document.addEventListener('fullscreenchange', () => {
 });
 
 $('#btnUndo').onclick = doUndo;
+$('#btnSaveLevel').onclick = () => saveLevelPressed();
 $('#btnRedo').onclick = doRedo;
 $('#gunFilter').oninput = loadGuns;
 $('#btnNwCheck').onclick = checkNewWeapon;
@@ -15877,7 +20952,12 @@ addEventListener('keydown', (e) => {
   }
   if ((e.ctrlKey || e.metaKey) && !typing) {
     if (e.key === 'z') { e.preventDefault(); return doUndo(); }
+    if ((e.key === 's' || e.key === 'S') && !e.shiftKey) { e.preventDefault(); return saveLevelPressed(); }
     if (e.key === 'y' || (e.key === 'Z' && e.shiftKey)) { e.preventDefault(); return doRedo(); }
+    if ((e.key === 'g' || e.key === 'G') && level && $('#tab-editor').classList.contains('on')) {
+      e.preventDefault();
+      return e.shiftKey ? ungroupSelection() : groupSelection();
+    }
     if (e.key === 'a' && level) {
       e.preventDefault();
       const skipped = selectAllVisible();
@@ -15919,6 +20999,10 @@ addEventListener('keydown', (e) => {
       // wrote the same destination -- so ten keypresses moved the object 0.1 m
       // and left ten identical entries in the undo history.
       if (nudgeBusy) return;
+      if (worldSel && worldSel.set) {          // models (and a group): kept here like a drag
+        commitSet(selection.size ? setOfSelection() || worldSel.set : worldSel.set, { s: 1, rot: 0, t: d });
+        return;
+      }
       const changes = [];
       for (const u of selection) {
         const n = nodeOf(u);
@@ -15934,6 +21018,7 @@ addEventListener('keydown', (e) => {
         const lo = frameOffsetOf(u);
         if (o) o.position.set(p[0] + lo[0], p[1] + (o.userData.yOffset || 0) + lo[1], p[2] + lo[2]);
         if (o && trackLayout) o.userData.base = [p[0], p[1] + (o.userData.yOffset || 0), p[2]];
+        followNode(u);
         changes.push({ uid: u, pos: p });
       }
       if (changes.length) {
@@ -15965,9 +21050,15 @@ addEventListener('keydown', (e) => {
   // the number pad's Del/. key frames the selected object (as in Blender) -- with Num Lock off it reports itself as
   // Delete, which must not delete (2026-11-24, the user's)
   if (e.code === 'NumpadDecimal') {
+    // over the Objects list: the list taken to the selected object's row, as Blender's Outliner (2026-12-24, the user:
+    // "press the Del . key, while hovered on the Objects list, take the selection down to the item on the list")
+    // (2026-12-27: the row may be in a closed group, filtered away or of a hidden layer -- then nothing happened)
+    const list = $('#objList');
+    if (list && list.parentElement.matches(':hover') && !$('#inspector').matches(':hover')) { e.preventDefault(); revealInList(); return; }
     if (selected != null) { e.preventDefault(); focusOn(selected); }
     return;
   }
+  if (e.key === 'Delete' && zmSel) { zmDeleteSel(); return; }
   if (e.key === 'Delete' && selected != null) deleteSelected();
   if (e.key === 'Escape') select(null);
 });
@@ -16003,7 +21094,13 @@ const animPupName = (t) => (t.kind !== 'prop' ? t.actor || t.name
   : PUP_THINGS[t.name.replace(/\d+$/, '').toLowerCase()] || (t.actor || t.name).replace(/_lod_\d+$/i, ''));
 const animPupParts = (sh) => sh.tracks.filter((t) => t.kind === 'character' || (t.kind === 'prop' && t.floats >= 6)
   || (t.kind === 'facial' && sh.level === 'fac'));
-const animDataArc = () => (animLoadedArchive === PUP_ARC ? 'SWAT.DAT' : animLoadedArchive);
+// the Studio's own clips (the zombies' swings, walk and lunge), shown as "Custom animations" (2026-12-22, the user);
+// read as SWAT.DAT's -- the server hands them out until a Build has put them there
+const CUSTOM_ARC = '@custom';
+const CUSTOM_LABELS = { 'zmb_walk.anim': 'Zombie walk', 'zmb_swing_r.anim': 'Zombie swing (right arm)',
+  'zmb_swing_l.anim': 'Zombie swing (left arm)', 'zmb_swing_double.anim': 'Zombie double swing',
+  'zmb_lunge.anim': 'Running zombie lunge' };
+const animDataArc = () => (animLoadedArchive === PUP_ARC || animLoadedArchive === CUSTOM_ARC ? 'SWAT.DAT' : animLoadedArchive);
 
 async function initAnimTab() {
   const arcSel = $('#animArc');
@@ -16023,6 +21120,7 @@ async function initAnimTab() {
         arcSel.append(o);
         // the puppet shows (cutscenes): each character's part as a clip (rdrstudio/pupshow.py)
         if (a === 'SWAT.DAT') { const p = el('option', null, 'Puppet shows (cutscenes)'); p.value = PUP_ARC; arcSel.append(p); }
+        if (a === 'SWAT.DAT') { const c = el('option', null, 'Custom animations'); c.value = CUSTOM_ARC; arcSel.append(c); }
       }
     } catch (e) { $('#animMsg').textContent = 'Could not list archives: ' + e.message; }
     arcSel.onchange = () => loadAnimList(arcSel.value);
@@ -16099,6 +21197,18 @@ async function initAnimTab() {
       const f = e.target.files && e.target.files[0];
       e.target.value = '';                 // re-picking the same file must fire
       if (f) importAnimFile(f);
+    };
+    $('#animNewBtn').onclick = () => {
+      if (!animCurrent || animLoadedArchive === PUP_ARC)
+        return toast('Pick a clip of the character first: the new animation takes its skeleton.');
+      if (!$('#animNewName').value.trim()) { $('#animNewName').focus(); return toast('Give the new animation a name first.'); }
+      $('#animNewFile').click();
+    };
+    $('#animNewName').onkeydown = (e) => e.stopPropagation();
+    $('#animNewFile').onchange = (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (f) newAnimFromFile(f);
     };
   }
   if (animLoadedArchive == null) loadAnimList(arcSel.value || 'SWAT.DAT');
@@ -16311,6 +21421,7 @@ function animImportNotes(rep) {
   const out = [];
 
   if (rep.conversion_note) out.push(animEsc(rep.conversion_note));
+  if (rep.skeleton_note) out.push(animEsc(rep.skeleton_note));
   if (rep.snap_note) out.push(animEsc(rep.snap_note));
 
   if (rep.flattened_channel_count) {
@@ -16389,9 +21500,113 @@ async function importPupPart(file, name, bvh) {
   } catch (e) { animIoReport(`<b>Refused.</b><br>${animEsc(e.message)}`, 'bad'); }
 }
 
+// An .fbx's animation, made a BVH of this clip by the Studio (Blender reads the FBX in the background: fbxanim.py),
+// then imported as any BVH (2026-12-17, the user: "import fbx animations"). -> its text, or null (refused, said so).
+async function animFbxToBvh(file, name, isNew) {
+  animIoReport(`Reading ${animEsc(file.name)} in Blender…`);
+  try {
+    const q = `archive=${encodeURIComponent(animLoadedArchive)}&name=${encodeURIComponent(name)}`
+      + ($('#animSkel').value ? `&skeleton=${encodeURIComponent($('#animSkel').value)}` : '')
+      + (isNew ? '&new=1' : '');
+    const r = await (await fetch('/api/anim_fbx?' + q, { method: 'POST', body: await file.arrayBuffer() })).json();
+    if (!r.ok) { animIoReport(`<b>Refused.</b><br>${animEsc(r.error_text || r.error || 'the FBX could not be read')}`, 'bad'); return null; }
+    animFbxNotes = r.notes || [];
+    animFbxZup = !!r.zup;
+    return r.bvh;
+  } catch (e) {
+    animIoReport(`<b>Refused.</b><br>${animEsc(e.message)}`, 'bad');
+    return null;
+  }
+}
+let animFbxNotes = [];
+let animBufOverride = null;
+let animFbxZup = false;
+
+// A brand new clip (animnew.py; 2026-12-18, the user: "Add an option to add brand new animations"): the picked clip's
+// skeleton, the file's motion and length, 30 keys a second, added to this archive under its own name.
+async function newAnimFromFile(file) {
+  const template = animCurrent, archive = animLoadedArchive;
+  const name = $('#animNewName').value.trim();
+  animFbxNotes = [];
+  const text = /\.fbx$/i.test(file.name) ? await animFbxToBvh(file, template, true) : await file.text();
+  if (text == null) return;
+  const body = { archive, template, name, bvh: text, ...(/\.fbx$/i.test(file.name) && animFbxZup ? { zup: true } : {}),
+                 turn: 0, loop: true };
+  await newAnimCheck(file, body, template, archive);
+}
+
+// the check, the preview and Add it -- again whenever Facing changes
+async function newAnimCheck(file, body, template, archive) {
+  animIoReport(`Checking ${animEsc(file.name)}…`);
+  let dry;
+  try { dry = await post('anim_new', { ...body, dry: true }); } catch (e) { return animIoReport(`<b>Refused.</b><br>${animEsc(e.message)}`, 'bad'); }
+  if (!dry.ok) return animIoReport(`<b>Refused.</b><br>${animEsc(dry.error_text || '')}`, 'bad');
+  const notes = [dry.resample_note, dry.conversion_note].filter(Boolean).concat(animFbxNotes.map((n) => 'FBX: ' + n));
+  // see it before it is added: played in the view on the template's skeleton and model (2026-12-18)
+  try {
+    const buf = Uint8Array.from(atob(dry.data_b64), (c) => c.charCodeAt(0)).buffer;
+    await playAnim(template, { name: dry.name, template, buf });
+  } catch (e) { console.warn('preview', e); }
+  animIoReport(`<b>${animEsc(file.name)}</b> → new <b>${animEsc(dry.name)}</b> in ${animEsc(archive)}<br>`
+    + `${dry.keys.toLocaleString()} keys (${dry.seconds} s at 30 a second), ${dry.joints} bones of `
+    + `${animEsc(template)}'s skeleton, ${dry.bytes.toLocaleString()} bytes`
+    + (notes.length ? '<br>' + notes.map((n) => '• ' + animEsc(n)).join('<br>') : '')
+    + '<div class="muted" style="margin-top:5px">Nothing has been written yet. The game plays it where something '
+    + 'names it: a cutscene\'s Add (Level › Cutscenes), a script, a character\'s moves.</div>');
+  // facing: the file's character may face another way than the game's (2026-12-18, the user asked)
+  const fr = el('div');
+  fr.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:6px;font-size:11px';
+  const fs = el('select');
+  fs.style.cssText = 'flex:1;font-size:11px';
+  for (const [v, t] of [[0, 'As made'], [180, 'Turned around (180°)'], [90, '90° left'], [-90, '90° right']]) {
+    const o = el('option', null, t); o.value = String(v); fs.append(o);
+  }
+  fs.value = String(body.turn || 0);
+  fs.title = 'Which way it faces: watch the preview and turn it to face as the game\'s own clips do';
+  fs.onchange = () => { body.turn = +fs.value; newAnimCheck(file, body, template, archive); };
+  fr.append(el('span', 'muted', 'Facing'), fs);
+  $('#animIoReport').append(fr);
+  // loop smoothly: a take cut from a longer one jumps back to its start each loop (2026-12-18, the user's load screen)
+  const lr = el('label');
+  lr.style.cssText = 'display:flex;gap:6px;align-items:center;margin-top:4px;font-size:11px;width:auto';
+  const lc = document.createElement('input');
+  lc.type = 'checkbox';
+  lc.checked = body.loop !== false;
+  lc.onchange = () => { body.loop = lc.checked; newAnimCheck(file, body, template, archive); };
+  lr.append(lc, document.createTextNode('Loop smoothly (stays on its spot, no jump back to the start each loop)'));
+  lr.title = 'For anything that loops (a load screen, an idle): the drift across the ground is taken off and the last '
+    + 'moment eases into the first. Untick for a one-off move that should travel.';
+  $('#animIoReport').append(lr);
+  if (dry.loop_note) {
+    const ln = el('div', 'muted', dry.loop_note);
+    ln.style.cssText = 'font-size:11px;margin-top:2px';
+    $('#animIoReport').append(ln);
+  }
+  const go = el('button', 'primary', 'Add it');
+  go.style.cssText = 'font-size:11px;margin-top:6px;width:100%';
+  go.onclick = async () => {
+    go.disabled = true;
+    go.textContent = 'Adding…';
+    try {
+      const r = await post('anim_new', body);
+      if (!r.ok) return animIoReport(`<b>Refused.</b><br>${animEsc(r.error_text || '')}`, 'bad');
+      animIoReport(`Added <b>${animEsc(r.name)}</b> to ${animEsc(archive)} — ${r.keys} keys. `
+        + (r.on_disc ? 'Ctrl+Z to undo.' : 'It is in your mod; Build (or Play) puts it on the disc.'), 'good');
+      toast(`New animation ${r.name}.`, 'good');
+      refreshHistory();
+      await loadAnimList(archive);                     // in the list at once (it only showed after a restart)
+      window.dispatchEvent(new Event('rdr-clips-changed'));   // and in Level > Cutscenes' Add
+      playAnim(r.name);
+    } catch (e) { animIoReport(`<b>Refused.</b><br>${animEsc(e.message)}`, 'bad'); }
+  };
+  $('#animIoReport').append(go);
+}
+
 async function importAnimFile(file) {
   const name = animCurrent;
-  const text = await file.text();
+  animFbxNotes = [];
+  const text = /\.fbx$/i.test(file.name) ? await animFbxToBvh(file, name) : await file.text();
+  if (text == null) return;
   if (animLoadedArchive === PUP_ARC) return importPupPart(file, name, text);
   // NO euler here. This used to send the EXPORT dropdown's order as an
   // assertion the incoming file had to match, which refused every clip that
@@ -16404,6 +21619,9 @@ async function importAnimFile(file) {
     archive: animLoadedArchive, name, bvh: text,
     skeleton: $('#animSkel').value || undefined,
     label: `import ${name} from ${file.name}`,
+    // an FBX's baked, simplified curves (end bones the most): a channel the clip holds may wobble to 2 degrees and
+    // still count as held
+    ...(/\.fbx$/i.test(file.name) ? { noise_floor: 100 } : {}),
   };
   animIoReport(`Checking ${file.name}…`);
   let dry;
@@ -16435,6 +21653,7 @@ async function importAnimFile(file) {
         + `(${dry.headroom.toLocaleString()} spare`
         + `${dry.compressed ? ', measured compressed' : ''})`)
     + animImportNotesHtml(dry)
+    + (animFbxNotes.length ? '<br>' + animFbxNotes.map((n) => 'FBX: ' + animEsc(n)).join('<br>') : '')
     + ((dry.copies || []).length ? `<br>The same clip in ${dry.copies.map(animEsc).join(', ')} gets it too.` : '')
     + '<div class="muted" style="margin-top:5px">Nothing has been written '
     + 'yet.</div>');
@@ -16475,9 +21694,21 @@ let animTruncated = false;
 
 async function loadAnimList(archive) {
   animLoadedArchive = archive;
+  animAddedRefresh();
   $('#animList').innerHTML = '<div class="pad muted">Loading…</div>';
   $('#animList').style.minHeight = archive === PUP_ARC ? '46vh' : '120px';
   $('#animSkel').innerHTML = '';
+  if (archive === CUSTOM_ARC) {
+    try {
+      animClips = (await api('custom_anims')).clips || [];
+      animTruncated = false;
+      renderAnimList();
+    } catch (e) {
+      $('#animList').innerHTML = '';
+      $('#animMsg').textContent = 'Could not list the custom animations: ' + e.message;
+    }
+    return;
+  }
   if (archive === PUP_ARC) {
     try {
       const [d, cat] = await Promise.all([api('pupshows'), api('levels').catch(() => [])]);
@@ -16592,12 +21823,29 @@ function renderAnimList() {
                        : 'No .anim files in this archive.'));
     return;
   }
-  for (const n of shown) {
+  // the animations you added first, under their own heading (2026-12-18, the user: "show custom animations on the
+  // top of the list")
+  const mine = new Set((animAdded[(animLoadedArchive || '').toUpperCase()] || []).map((x) => x.toLowerCase()));
+  const own = shown.filter((n) => mine.has(n.toLowerCase()));
+  const rest = own.length ? shown.filter((n) => !mine.has(n.toLowerCase())) : shown;
+  const addRow = (n) => {
     const row = el('div', 'row' + (n === animCurrent ? ' sel' : ''));
-    row.append(el('span', 'nm', animLoadedArchive === PUP_ARC ? (animPupLabels[n] || n) : n.replace(/\.anim$/i, '')));
+    row.append(el('span', 'nm', animLoadedArchive === PUP_ARC ? (animPupLabels[n] || n)
+      : animLoadedArchive === CUSTOM_ARC ? `${CUSTOM_LABELS[n] || n.replace(/\.anim$/i, '')} (${n.replace(/\.anim$/i, '')})`
+      : n.replace(/\.anim$/i, '')));
     row.onclick = () => playAnim(n);
     box.append(row);
+  };
+  if (own.length) {
+    const h = el('div', 'pad muted', `Your animations (${own.length})`);
+    h.style.cssText = 'font-size:11px;padding:4px 8px;color:var(--gold)';
+    box.append(h);
+    own.forEach(addRow);
+    const h2 = el('div', 'pad muted', 'The game\'s');
+    h2.style.cssText = 'font-size:11px;padding:6px 8px 4px;border-top:1px solid var(--line)';
+    box.append(h2);
   }
+  rest.forEach(addRow);
   // Say what is on screen and what is not. The old code silently showed the
   // first 1,200 and printed a total that was itself already truncated.
   if (animTruncated)
@@ -16805,9 +22053,52 @@ async function applyAnimModel() {
         : '');
 }
 
-async function playAnim(clip) {
+// preview: {name, template, buf} -- a new animation not added yet, played on its template's skeleton and model
+// the animations the Studio added (new_anims.json): those can be deleted again (2026-12-18, asked)
+let animAdded = {};
+async function animAddedRefresh() {
+  try { animAdded = (await api('anim_added')).added || {}; } catch { animAdded = {}; }
+  animDeleteShow();
+  if (animClips && animClips.length) renderAnimList();
+}
+function animDeleteShow() {
+  const b = $('#animDeleteBtn');
+  if (!b) return;
+  const arc = (animLoadedArchive || '').toUpperCase();
+  b.style.display = animCurrent && (animAdded[arc] || []).includes(String(animCurrent).toLowerCase()) ? '' : 'none';
+  const lb = $('#animLoopBtn');
+  if (lb) lb.style.display = b.style.display;
+}
+if ($('#animLoopBtn')) $('#animLoopBtn').onclick = async () => {
+  const arc = animLoadedArchive, name = animCurrent;
+  if (!arc || !name) return;
+  let r;
+  try { r = await post('anim_smooth_loop', { archive: arc, name }); } catch (e) { return toast(e.message, 'bad'); }
+  if (!r.ok) return toast(r.error_text || 'not smoothed', 'bad');
+  toast(`${name}: ${r.loop_note}. Ctrl+Z takes it back.`, 'good');
+  refreshHistory();
+  playAnim(name);
+};
+if ($('#animDeleteBtn')) $('#animDeleteBtn').onclick = async () => {
+  const arc = animLoadedArchive, name = animCurrent;
+  if (!arc || !name) return;
+  let r;
+  try { r = await post('anim_delete', { archive: arc, name }); } catch (e) { return toast(e.message, 'bad'); }
+  if (r.uses && r.uses.length) {
+    if (!confirm(`${name} is still used by:\n\n${r.uses.join('\n')}\n\nThose would play nothing there (a load screen without its animation can stop the game). Delete it anyway?`)) return;
+  } else if (!confirm(`Delete ${name}? It is taken out of your mod; this cannot be undone.`)) return;
+  try { r = await post('anim_delete', { archive: arc, name, force: true }); } catch (e) { return toast(e.message, 'bad'); }
+  toast(`${name} deleted (${(r.where || []).join(', ') || 'its record'})` + (r.on_disc ? ' -- the copy on the working disc goes at the next build' : ''), 'good');
+  animCurrent = null;
+  await animAddedRefresh();
+  loadAnimList(arc);
+};
+
+async function playAnim(clip, preview) {
+  if (preview) clip = preview.template;
   animCurrent = clip;
   renderAnimList();
+  animDeleteShow();
   const pup = animLoadedArchive === PUP_ARC;
   const arc = animDataArc();
   const msg = $('#animMsg');
@@ -16915,6 +22206,7 @@ async function playAnim(clip) {
         : Promise.resolve(''),
     ]);
 
+    if (preview) animBufOverride = preview.buf;
     animSkelTextLast = skelText || '';
     if (!skelText) {
       msg.innerHTML = 'No matching skeleton. Open it in Files for the curves.';
@@ -16923,7 +22215,9 @@ async function playAnim(clip) {
       return;
     }
 
-    animPlayer = createAnimPlayer($('#animStage'), animBuf, skelText,
+    const playBuf = preview ? preview.buf : animBuf;
+    animBufOverride = null;
+    animPlayer = createAnimPlayer($('#animStage'), playBuf, skelText,
       { order: $('#animEuler').value || 'YZX',
         onFrame: (k) => {
           $('#animScrub').value = k;
@@ -16954,8 +22248,10 @@ async function playAnim(clip) {
          ? ` ${candidates.length - 1} other rig${candidates.length === 2
              ? '' : 's'} available.` : '')
       + (skelNote ? ` ${skelNote}` : '');
-    msg.innerHTML =
-      `Playing <b>${pup ? (animPupLabels[clip] || clip) : clip}</b>: ${i.frames} frames, ${i.channels} channels, `
+    msg.innerHTML = preview
+      ? `Preview of <b>${animEsc(preview.name)}</b> (not added yet) on ${animEsc(clip)}'s skeleton: ${i.keys} keys at `
+        + `${i.keyRate}/s. Add it below, or pick any clip to leave the preview.`
+      : `Playing <b>${pup ? (animPupLabels[clip] || clip) : clip}</b>: ${i.frames} frames, ${i.channels} channels, `
       + `${i.keys} keys at ${i.keyRate}/s. F frames the view.`;
     msg.title = 'If a joint twists, try another Euler order.';
 
@@ -16963,7 +22259,7 @@ async function playAnim(clip) {
     // separately so a model that will not decode leaves the clip playing on
     // the skeleton rather than taking the whole view down with it.
     await fillAnimModels(arc, i.bones, clip, skelSel.value);
-    await animPupAttach(clip);
+    if (!preview) await animPupAttach(clip);
   } catch (e) {
     msg.textContent = 'Could not play this clip: ' + e.message;
     // The note describes the pose on screen; with no pose it must not keep
@@ -16980,9 +22276,12 @@ window.__rdr = {
   get levelEvents() { return levelEvents; }, loadLevelEvents, openSheet,
   castGroup, loadCast, get castInfo() { return castInfo; },
   get pupLayer() { return animPupLayer; }, get animPlayer() { return animPlayer; },
+  playAnim, newAnimFromFile, loadAnimList,   // for tests (2026-12-18)
   get level() { return level; },
   get selected() { return selected; },
   select, buildLevel, reloadLevel, frameLevel,
+  setTrackLayout, get trackLayout() { return trackLayout; },   // for tests (2026-12-18)
+  setTrackView, get trackView() { return trackView; },
 };
 
 // ============================================================== GAME RULES
@@ -18095,11 +23394,15 @@ for (const [sel, contSel, rowSel] of FILTERS) {
     api, post, toast, el, $, saveFile, showTab, withProgress,
     THREE, camera, scene, renderer, controls, meshes, selection,
     nodeOf, select, focusOn, reloadLevel, refreshHistory, renderInspector,
+    savePending, queueSpawnMove, gizmo, worldAnchor, renderGroup, worldGroup, groupSelection, ungroupSelection, objGroups, undoLocal, geomLocal: () => localEdits.geom,
+    selectMany, deleteSelected, get worldSel() { return worldSel; },   // models moved as a set, groups (2026-12-27)
+    get localEdits() { return localEdits; },   // Save Level, Real spawns (2026-12-17)
     showCreatureModel, renderCharacterParts,
     surfacePoint, setPlaceMode, openTextFile, typeInfo, loadCapacity,
     loadLevelByRef, levelQuery, pushChange, pushChanges, renderAttributes, doorPlaceFor, doorAreaName,
     get levelEvents() { return levelEvents; },
     addInspectorSection, watchButtons, loadToc,
+    zm: { group: zmGroup, get sel() { return zmSel; }, get baked() { return zmBaked; }, bakedFor: zmBakedFor, get perks() { return zmPerks; }, gizmo },
     // another tab changed a level's files (Sub Area Links: a door or a level removed): the editor reads them again
     // and the Build button looks again (2026-12-09: a removed door stayed in the 3D editor)
     levelFilesChanged: async (archive) => {
@@ -18114,9 +23417,9 @@ for (const [sel, contSel, rowSel] of FILTERS) {
             deleteFaces: ccDeleteFaces, saveCorners: ccSaveCorners, removeShell: ccRemoveShell, undo: ccUndo,
             artOpacity: applyArtOpacity, panel: renderCollCreator, selectedShell: ccSelectedShell,
             splitAt: ccSplitAt, addPointClick: ccAddPointClick, applyHideOthers: ccApplyHideOthers,
-            keyBind: ccKeyBind, splinePoints: ccSplinePoints, saveSpline: ccSaveSpline,
+            keyBind: ccKeyBind, splinePoints: ccSplinePoints, saveSpline: ccEndSpline,
             addComponent: ccAddComponent, addPanel: renderAddPanel, readObj: ccReadObj, readGlb: ccReadGlb,
-            importAt: ccImportAt, drawStart: ccDrawStart, drawSave: ccDrawSave, boxSelect: ccBoxSelectObjects,
+            importAt: ccImportAt, platformMesh: ccPlatformMesh, drawStart: ccDrawStart, drawSave: ccDrawSave, boxSelect: ccBoxSelectObjects,
             setBoxSel: ccSetBoxSel, modeLabel: ccModeLabel, faceGizmo: ccFaceGizmo },
     get worldInfo() { return worldInfo; },
     get flyState() { return { rmb: rmbDown, keys: [...fly.keys], nav: navMode }; },   // for tests
@@ -18153,6 +23456,14 @@ for (const [sel, contSel, rowSel] of FILTERS) {
       if (!animModelLast || !animPlayer || !animPlayer.modelInfo || !animSkelTextLast) return null;
       return { ...animModelLast, skelText: animSkelTextLast, skelName: $('#animSkel').value,
                order: $('#animEuler').value || 'YZX', archive: animDataArc() };
+    },
+    // Media > Audio > Sound effects (banks): the bank list read again and the open bank opened again (sndmore.js:
+    // a bank made in the Studio renamed, 2026-12-25, the user: "Add a rename option for custom banks")
+    async refreshSoundBanks() {
+      const open = sndBank;
+      sndBanks = []; sndSide = null;
+      await initAudioTab();
+      if (open) loadBank(sndCase[open.toLowerCase()] || open);
     },
     // Add Character (dataeditor.js) reloads the creature list and opens the new one.
     async refreshCreatures(pick) {

@@ -84,15 +84,19 @@ def splits(xhd):
     if xhd[:4] != b'AXHD':
         raise ValueError('not an Xbox sound bank header (AXHD)')
     out = []
-    p = 13
-    while p + 2 <= len(xhd):
+    # (2026-12-24: the table is as long as the header's count says -- a split whose second byte is 0, a silent one,
+    # ended the list there, and a sound added after it was never seen; and a header of the other kind starts it at 15)
+    start, count = _table_at(xhd)
+    for i in range(count):
+        p = start + 2 * i
+        if p + 2 > len(xhd):
+            break
         q = struct.unpack_from('<H', xhd, p)[0]
-        if not (13 < q < len(xhd) - 8) or xhd[q + 1:q + 5] != b'\x7f\x40\x00\x00':
+        if not (start <= q < len(xhd) - 6) or xhd[q + 2:q + 5] != b'\x40\x00\x00':
             break
         n = xhd[q]
         smp = [_sample(xhd, struct.unpack_from('<H', xhd, q + 7 + 2 * k)[0]) for k in range(n)]
         out.append({'lo': xhd[q + 5], 'hi': xhd[q + 6], 'samples': [s for s in smp if s]})
-        p += 2
     return out
 
 
@@ -474,16 +478,18 @@ def encode_xbox(samples):
 def _records(xhd):
     """[(split low key, record offset)] for every sample record of an .xhd."""
     out = []
-    p = 13
-    while p + 2 <= len(xhd):
+    start, count = _table_at(xhd)
+    for i in range(count):
+        p = start + 2 * i
+        if p + 2 > len(xhd):
+            break
         q = struct.unpack_from('<H', xhd, p)[0]
-        if not (13 < q < len(xhd) - 8) or xhd[q + 1:q + 5] != b'\x7f\x40\x00\x00':
+        if not (start <= q < len(xhd) - 6) or xhd[q + 2:q + 5] != b'\x40\x00\x00':
             break
         for k in range(xhd[q]):
             r = struct.unpack_from('<H', xhd, q + 7 + 2 * k)[0]
             if _sample(xhd, r):
                 out.append((xhd[q + 5], r))
-        p += 2
     return out
 
 
@@ -509,3 +515,177 @@ def replace_splits(xhd, xbd, new):
             struct.pack_into('<I', out, r + 34, len(data))
             struct.pack_into('<HIIHHHH', out, r + 40, 1, rate, rate * 36 // 64, 36, 4, 2, 64)
     return bytes(out), bytes(body)
+
+
+# ------------------------------------------------------------------ a NEW sound in an Xbox bank (2026-12-24)
+# The user: "within the bank files add an option to add an entirely new audio file". The .xhd is rebuilt from its
+# records: the header (its count byte at the u16 the header's bytes 6-7 give: 8, so the split table starts at 13), the
+# table of u16 split offsets, then the split and sample records in the file's own order -- a split [count][7f][40 00
+# 00][low key][high key][count x u16 sample offsets], a sample [u32 start][vol][40 00][key][24 bytes][flag][format size]
+# [u32 size][format] (Xbox ADPCM 20 bytes, PCM 16, a silent one 0). The new split goes on the table's end and its
+# split and sample records on the file's end; every offset is moved by the 2 bytes the table grew. Only a header the
+# Studio rebuilds to the game's own bytes is added to (checked first, every time).
+
+_SAMPLE_T = bytes.fromhex("00000000644000" "0d" "62bebc389a995940ff00000017b75138acc5273800000000" "0014" "00000000"
+                          "6900" "0100" "204e0000" "f22b0000" "2400" "0400" "0200" "4000")
+
+
+def _table_at(xhd):
+    """(where the split table starts, how many splits) from an .xhd's header."""
+    co = struct.unpack_from('<H', xhd, 6)[0] if len(xhd) >= 8 else 8
+    if not 8 <= co <= 64 or co + 5 > len(xhd):
+        co = 8
+    return co + 5, xhd[co]
+
+
+def xhd_parse(xhd):
+    """An .xhd as {'head': bytes, 'table': [old split offset], 'blocks': [[kind, old offset, bytes, [old pointers]]]}
+    (kind 'split' or 'sample', in file order). ValueError when it is not one the Studio can rebuild."""
+    if xhd[:4] != b'AXHD':
+        raise ValueError('not an Xbox sound bank header (AXHD)')
+    start, n = _table_at(xhd)
+    table = [struct.unpack_from('<H', xhd, start + 2 * i)[0] for i in range(n)]
+    pos = start + 2 * n
+    splits_at, samples_at = set(table), set()
+    blocks = []
+    while pos < len(xhd):
+        if pos in splits_at:
+            c = xhd[pos]
+            if pos + 7 + 2 * c > len(xhd) or xhd[pos + 2:pos + 5] != b'\x40\x00\x00':
+                raise ValueError('a split record of the bank is not one the Studio knows (at %d)' % pos)
+            ptrs = [struct.unpack_from('<H', xhd, pos + 7 + 2 * k)[0] for k in range(c)]
+            samples_at.update(ptrs)
+            blocks.append(['split', pos, bytes(xhd[pos:pos + 7]), ptrs])
+            pos += 7 + 2 * c
+        elif pos in samples_at:
+            if pos + 38 > len(xhd) or xhd[pos + 5:pos + 7] != b'\x40\x00':
+                raise ValueError('a sample record of the bank is not one the Studio knows (at %d)' % pos)
+            ln = 38 + xhd[pos + 33]
+            blocks.append(['sample', pos, bytes(xhd[pos:pos + ln]), []])
+            pos += ln
+        else:
+            raise ValueError('the bank has bytes the Studio does not know at %d' % pos)
+    if pos != len(xhd):
+        raise ValueError('the bank header ends inside a record')
+    return {'head': bytes(xhd[:start]), 'table': table, 'blocks': blocks}
+
+
+def xhd_build(h):
+    """xhd_parse's dict -> .xhd bytes (offsets worked out anew; a new block's 'old offset' is any unused key)."""
+    start = len(h['head'])
+    pos = start + 2 * len(h['table'])
+    new_at = {}
+    for b in h['blocks']:
+        new_at[b[1]] = pos
+        pos += len(b[2]) + (2 * len(b[3]) if b[0] == 'split' else 0)
+    out = bytearray(h['head'])
+    _co = start - 5
+    out[_co] = len(h['table'])
+    for q in h['table']:
+        out += struct.pack('<H', new_at[q])
+    for b in h['blocks']:
+        out += b[2]
+        if b[0] == 'split':
+            for q in b[3]:
+                out += struct.pack('<H', new_at[q])
+    if len(out) > 0xFFFF:
+        raise ValueError('the bank header would be over 64 KB')
+    return bytes(out)
+
+
+def keys_of(xhd):
+    """Every key a split of the bank covers."""
+    out = set()
+    for sp in splits(xhd):
+        out.update(range(sp['lo'], max(sp['lo'], sp['hi']) + 1))
+    return out
+
+
+def add_split(xhd, xbd, samples, rate, key):
+    """A new sound in an Xbox bank -> (new .xhd, new .xbd): Xbox ADPCM, mono, on the .xbd's end (4-byte aligned), a
+    split at `key` (low = high) with one sample record."""
+    key, rate = int(key), int(rate)
+    if not 0 <= key < 128:
+        raise ValueError('a key is 0 to 127')
+    if not 1000 <= rate <= 48000:
+        raise ValueError('an Xbox sound plays at 1000 to 48000 Hz')
+    h = xhd_parse(xhd)
+    if xhd_build(h) != bytes(xhd):
+        raise ValueError("the bank's header does not rebuild to its own bytes, so nothing is added to it")
+    if len(h['table']) >= 255:
+        raise ValueError('the bank has 255 sounds already')
+    if key in keys_of(xhd):
+        raise ValueError('the bank has a sound at key %d already' % key)
+    data = encode_xbox(samples)
+    body = bytearray(xbd)
+    body += bytes(-len(body) % 4)
+    at = len(body)
+    body += data
+    rec = bytearray(_SAMPLE_T)
+    struct.pack_into('<I', rec, 0, at)
+    rec[7] = key
+    struct.pack_into('<I', rec, 34, len(data))
+    struct.pack_into('<HHIIHHHH', rec, 38, 0x69, 1, rate, rate * 36 // 64, 36, 4, 2, 64)
+    sid, smp = -1, -2                         # keys no old offset has (old offsets are >= 13)
+    h['table'].append(sid)
+    h['blocks'].append(['split', sid, bytes([1, 0x7f, 0x40, 0, 0, key, key]), [smp]])
+    h['blocks'].append(['sample', smp, bytes(rec), []])
+    return xhd_build(h), bytes(body)
+
+
+def blank_bank():
+    """An Xbox bank of no sounds of its own -> (.xhd, .xbd): one short silence at key 0 (as the PS2's blank bank)."""
+    head = b'AXHD' + bytes.fromhex('82010800') + b'\x00' + bytes.fromhex('64400000')
+    h = {'head': head, 'table': [], 'blocks': []}
+    xhd = xhd_build(h)
+    return add_split(xhd, b'', np.zeros(65), 22050, 0)
+
+
+def remove_split(xhd, xbd, key):
+    """A sound added with add_split taken out of an Xbox bank -> (new .xhd, new .xbd, info): the split at exactly
+    `key` (low = high = key), its sample records when no other split uses them, and their bytes cut out of the .xbd
+    when no other sample plays them (the sounds after it start that much sooner). Every other key keeps its sound.
+    (2026-12-24, the user: "Add the option to delete sounds")"""
+    key = int(key)
+    h = xhd_parse(xhd)
+    if xhd_build(h) != bytes(xhd):
+        raise ValueError("the bank's header does not rebuild to its own bytes, so nothing is taken out of it")
+    hit = [b for b in h['blocks'] if b[0] == 'split' and b[2][5] == key and b[2][6] == key and b[1] in h['table']]
+    if not hit:
+        raise ValueError('the bank has no sound of its own at key %d' % key)
+    sp = hit[-1]
+    h['table'].remove(sp[1])
+    h['blocks'].remove(sp)
+    info = dict(samples=0, bytes=0)
+    body = bytes(xbd)
+    for ptr in sp[3]:
+        if any(b[0] == 'split' and ptr in b[3] for b in h['blocks']):
+            continue                                    # another split plays this sample too
+        smp = next((b for b in h['blocks'] if b[0] == 'sample' and b[1] == ptr), None)
+        if smp is None:
+            continue
+        h['blocks'].remove(smp)
+        info['samples'] += 1
+        rec = smp[2]
+        start, size = struct.unpack_from('<I', rec, 0)[0], struct.unpack_from('<I', rec, 34)[0]
+        others = [b for b in h['blocks'] if b[0] == 'sample']
+        starts = [struct.unpack_from('<I', b[2], 0)[0] for b in others]
+        shared = any(s0 <= start < s0 + struct.unpack_from('<I', b[2], 34)[0] or start <= s0 < start + size
+                     for s0, b in zip(starts, others))
+        if shared or not size or start >= len(body):
+            continue                                    # its bytes are another sample's too: they stay
+        end = min([x for x in starts if x > start] or [len(body)])
+        if end < len(body) and (end - start) % 4:
+            continue
+        body = body[:start] + body[end:]
+        ln = end - start
+        info['bytes'] += ln
+        for b in others:
+            s0 = struct.unpack_from('<I', b[2], 0)[0]
+            if s0 > start:
+                r = bytearray(b[2])
+                struct.pack_into('<I', r, 0, s0 - ln)
+                b[2] = bytes(r)
+    if not h['table']:
+        raise ValueError('the bank would have no sound left')
+    return xhd_build(h), body, info

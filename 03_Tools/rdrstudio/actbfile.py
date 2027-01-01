@@ -369,6 +369,7 @@ OP_NAMES = {
     1518: ('Duel timing table', "traced: looks the name up in the level's .duel tables (command 0x87); stock \"enemyA\""),
     1519: ('Start duel', 'traced: starts the duel (command 0x89 -> 0x266350); needs two characters already in the '
                          'duel, so it does nothing in Showdown'),
+    1527: ('Track: on to the next set', 'traced: the track manager lays the set\'s exit piece and goes to the next set (3D editor > View settings > Track...); seen: start_next_tile, traingood_secondsection, traingood_tilecycle'),
     1564: ('Pause duel', 'traced: pauses the duel (command 0x99 -> duel manager +0x81 = 1): its timers stop and '
                          'everyone in it freezes; seen in the duel camera / fire-out actions'),
     1565: ('Resume duel', 'traced: resumes a paused duel (command 0x9A -> +0x81 = 0); seen in the duel lose-health '

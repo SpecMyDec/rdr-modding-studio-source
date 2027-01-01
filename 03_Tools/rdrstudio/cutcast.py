@@ -50,6 +50,10 @@ def is_new(edit):
     return bool(edit and edit.get("new"))
 
 
+# the Studio's project folder (dataeditor sets it): animnew's book of which clip a new animation was made on
+TEMPLATES_HOME = None
+
+
 class Maker:
     """read(name) -> the bytes of a file of swat.dat, or None."""
 
@@ -113,9 +117,12 @@ class Maker:
             if flags & 8 and len(rows) > 1:                # kept at 15 a second: one in between each two
                 rows = _slow(rows, 0.5)
             src = self.owner(name, n, code)
+            # the root's height in a clip is the hips' own (about a metre); the show's track is the ground plus the
+            # skeleton's rest height plus a step from it -- so the clip's height counts as a step from ITS skeleton's
+            # rest (2026-12-18: a standing clip added to a cutscene stood a hip height up in the air)
+            rows[:, 1] -= self.bones(src)[0][2][1]
             if src != code:
-                rows = self.rows_for(rows, src, code)
-                rows[:, 1] += 0.0                          # a step from the rest is the same step on longer legs
+                rows = self.rows_for(rows, src, code)      # a step from the rest is the same step on longer legs
             self._clip[key] = rows
         return self._clip[key]
 
@@ -123,7 +130,11 @@ class Maker:
         """Whose skeleton a clip with so many bones was made on."""
         if len(self.bones(code)) == bones:
             return code
-        for c in (clip.split("_")[0].lower(), BY_BONES.get(bones)):
+        made_on = None
+        if TEMPLATES_HOME:                                 # a new animation: its template says whose it is (2026-12-18)
+            from . import animnew as _AN
+            made_on = _AN.template_of(TEMPLATES_HOME, SWAT, clip if clip.endswith(".anim") else clip + ".anim")
+        for c in ([made_on.split("_")[0].lower()] if made_on else []) + [clip.split("_")[0].lower(), BY_BONES.get(bones)]:
             try:
                 if c and len(self.bones(c)) == bones:
                     return c

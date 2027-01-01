@@ -33,7 +33,7 @@ VENV_PY = os.path.join(VENV, "Scripts", "python.exe")
 
 # Pinned loosely on purpose: these are the versions the build was measured
 # with, and a newer PyInstaller has broken a working freeze before.
-NEED = ["pyinstaller==6.21.0", "pywebview==6.2.1", "pillow", "numpy"]
+NEED = ["pyinstaller==6.21.0", "pywebview==6.2.1", "pillow", "numpy", "imageio-ffmpeg"]   # ffmpeg: Media > Videos
 
 
 def have_venv():

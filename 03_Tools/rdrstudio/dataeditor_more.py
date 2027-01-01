@@ -80,6 +80,15 @@ def recycle(paths, permanent=False):
             elif os.path.exists(p):
                 os.remove(p)
         return
+    if os.name != 'nt':
+        from . import system
+        for p in paths:
+            try:
+                system.to_bin(p)
+            except OSError as ex:
+                raise OSError('%s could not go to the bin (%s). Nothing of it was deleted: choose "Delete permanently" '
+                              'if it may go for good.' % (p, ex.strerror or ex))
+        return
     try:
         import ctypes
         from ctypes import wintypes
@@ -430,6 +439,11 @@ class More:
         p = os.path.join(top, name)
         if os.path.isfile(p):
             return open(p, 'rb').read()
+        # the mod's Master copy (put into every archive that has the file -- Change to another character's): read
+        # before the disc's, or an edit was made on the old file and its copy won over the new one (2026-12-23)
+        pm = os.path.join(self.de.folder_path('master'), name)
+        if arch.lower() != 'master' and os.path.isfile(pm):
+            return open(pm, 'rb').read()
         # a character dropped in as a folder (swat.dat/gbw/gbw.cr): the build puts it at the archive's top
         if os.path.isdir(top):
             for r, _ds, fs in os.walk(top):
@@ -1437,6 +1451,15 @@ class More:
         os.makedirs(folder, exist_ok=True)
 
         def put(name, data):
+            # a character changed into another (Change to another character) has its files in Master: the edit goes
+            # there, one copy -- a second one in swat.dat (the character's old settings with the edit) won over the new
+            # character's and the game crashed in Showdown (2026-12-23, the user's mydr made into dar)
+            master = os.path.join(self.de.folder_path('master'), name)
+            if os.path.isfile(master) and not os.path.isfile(os.path.join(folder, name)):
+                with open(master, 'wb') as fh:
+                    fh.write(data)
+                wrote.append('master/' + name)
+                return
             with open(os.path.join(folder, name), 'wb') as fh:
                 fh.write(data)
             wrote.append('swat.dat/' + name)
@@ -2765,12 +2788,13 @@ class More:
                 choice = c.get('choice') if c.get('sig') == self._level_sig(folder, stem) else None
                 if choice is None and choices.get('_never_ask'):
                     choice = 'keep'                     # every level full size, not asked (the user's choice)
-                forced = size > self.PS2_HEAP_MAX
+                horde = size > self.PS2_HORDE_MAX and self._horde_map(arch)
+                forced = size > self.PS2_HEAP_MAX or horde
                 if forced:
                     choice = 'downscale'                # full size it does not load (PS2_HEAP_MAX): not asked
                 out[arch] = {'archive': arch, 'size': size, 'estimated': est, 'limit': self.PS2_LEVEL_MAX,
                              'choice': choice, 'never_ask': bool(choices.get('_never_ask')), 'forced': forced,
-                             'heap_limit': self.PS2_HEAP_MAX}
+                             'heap_limit': self.PS2_HORDE_MAX if horde else self.PS2_HEAP_MAX}
         return out
 
     def ps2_size_check(self):
@@ -2822,6 +2846,13 @@ class More:
         c = self.ps2_downscale_choices().get(arch) or {}
         stem = 'lvl_' + arch.split('/')[-1][:-4]
         big = next((k for k in files if k.lower().rsplit('/', 1)[-1] == stem + '.rsc'), None)
+        # (a Zombies map gets the horde's budget whatever its size: before 2026-12-24 one over PS2_HEAP_MAX got only the
+        # general fit -- the user's mansion, 9.5 MB, was halved to 6.7 MB and hung loading in Zombies)
+        if big is not None and len(files[big]) > self.PS2_HORDE_MAX and self._horde_map(arch):
+            self._ps2_fit_heap(archive, files, big, log, self.PS2_HORDE_MAX,
+                               'a Survival-based mode (Zombies) plays it: its horde, perk machines and shopkeeper load '
+                               'beside the level')
+            return
         if big is not None and len(files[big]) > self.PS2_HEAP_MAX:
             self._ps2_fit_heap(archive, files, big, log)        # whatever was chosen: full size does not load
             return
@@ -2851,26 +2882,114 @@ class More:
     # bytes requested)", an endless loading screen; with half-size textures (6.42 MB) it loaded and played with 2.5 MB
     # of heap left. Stock Ranch (2.41 MB) leaves 8.4 MB. A bundle over this is made smaller whatever was chosen.
     PS2_HEAP_MAX = 8_000_000
+    # A map a Survival-based mode plays (Zombies) loads far more beside its level: every enemy kind's character (and its
+    # zombified looks), the shopkeeper, the perk machines, the mode's code. Measured in PCSX2 2026-12-23 on the user's
+    # Zombie Test (5 zombie kinds, 8 perk machines): its 5.9 MB bundle ran the heap out loading ("Heap overrun (5728
+    # bytes requested)" -- the endless loading screen the user saw); with half-size textures (3.9 MB) it loaded with
+    # 1.85 MB left, and the match then frees the loading's working memory (10 MB used in play).
+    PS2_HORDE_MAX = 3_500_000   # (tested in PCSX2 2026-12-24: the mansion fitted to 3.43 MB loads in Zombies, 4.3 MB runs the heap out)
 
-    def _ps2_fit_heap(self, archive, files, key, log=print):
+    def _horde_map(self, arch):
+        """True when a Survival-based mode plays this level archive ("lvls_m2/zmtest2.dat" -> map "zmtest")."""
+        try:
+            from . import survival as _sv
+            d = _sv.load(self.de)
+        except Exception:                                       # noqa: BLE001
+            return False
+        stem = arch.lower().rsplit('/', 1)[-1]
+        stem = stem[:-4] if stem.endswith('.dat') else stem
+        stem = stem.rstrip('0123456789')
+        for m in d.get('modes') or []:
+            sv = m.get('survival')
+            if m.get('base') == 'survival' and isinstance(sv, dict):
+                if stem in [str(x).lower() for x in sv.get('maps') or []]:
+                    return True
+        return False
+
+    def _spawn_centre(self, files, key):
+        """Where the players start in a level (its .spwn points' middle; none: the middle of its collision)."""
+        import math
+        stem = key.lower().rsplit('/', 1)[-1][:-4]
+        spwn = next((files[k] for k in files if k.lower().rsplit('/', 1)[-1] == stem + '.spwn'), None)
+        pts = []
+        if spwn:
+            pos = None
+            for ln in spwn.decode('latin-1', 'replace').splitlines():
+                w = ln.split()
+                if w[:1] == ['Position'] and len(w) >= 4:
+                    try:
+                        pts.append(tuple(float(v) for v in w[1:4]))
+                    except ValueError:
+                        pass
+        if pts:
+            return tuple(sum(p[k] for p in pts) / len(pts) for k in range(3))
+        return (0.0, 0.0, 0.0)
+
+    def _ps2_fit_heap(self, archive, files, key, log=print, limit=None, why=''):
         import modconvert as MC
+        limit = limit or self.PS2_HEAP_MAX
         old = len(files[key])
         new, n, factor = None, 0, 2
-        for factor in (2, 4):
+        for factor in ((2, 4, 8) if limit < self.PS2_HEAP_MAX else (2, 4)):
             try:
                 new, n, _before, _after = MC.downscale_level_textures(files[key], factor)
             except Exception as ex:                             # noqa: BLE001
                 log('  %s: WARNING its level bundle is %.1f MB, too big for the PS2 game\'s memory (it hangs loading),'
                     ' and its textures could not be made smaller (%s)' % (archive, old / 1e6, ex))
                 return
-            if len(new) <= self.PS2_HEAP_MAX:
+            if len(new) <= limit:
                 break
         files[key] = new
-        log('  %s: its level bundle (%.1f MB) is too big for the PS2 game\'s memory -- full size it hangs loading '
-            '("Heap overrun") -- so its %d texture(s) were made %s for the PS2 (the level %.1f -> %.1f MB)%s'
-            % (archive, old / 1e6, n, 'half size' if factor == 2 else 'a quarter size', old / 1e6, len(new) / 1e6,
-               '' if len(new) <= self.PS2_HEAP_MAX else '. STILL TOO BIG: it may not load -- leave models or '
-               'collision out of its PS2 export'))
+        thinned = ''
+        if len(new) > limit:
+            # textures alone not enough (2026-12-24, the mansion in Zombies: 9.5 MB, 1.2 MB of it collision): its collision
+            # cut to its biggest faces, floors first, as far as needed (each bound kept: the .bnds is untouched)
+            for budget in (6000,):          # (deeper cuts only after its far models: below)
+                try:
+                    thin, before, after = MC.thin_level_collision(files[key], budget)
+                except Exception as ex:                         # noqa: BLE001
+                    log('  %s: its collision could not be made lighter (%s)' % (archive, ex))
+                    break
+                if after < before:
+                    files[key] = thin
+                    thinned = '; collision %s -> %s faces (its biggest kept, floors first)' % (
+                        format(before, ','), format(after, ','))
+                if len(files[key]) <= limit:
+                    break
+        dropped = ''
+        if len(files[key]) > limit and limit < self.PS2_HEAP_MAX:
+            # a Zombies map still too big (2026-12-24, a mansion: 4.2 MB of imported models that cannot be simplified):
+            # its models farthest from where the players start left out on the PS2 (collision stays: walls still solid)
+            try:
+                centre = self._spawn_centre(files, key)
+                thin, gone, total = MC.drop_far_models(files[key], centre, limit)
+                if gone:
+                    files[key] = thin
+                    dropped = '; %d of its %d models farthest from the players\' start left out on the PS2 (their ' \
+                              'collision kept)' % (gone, total)
+            except Exception as ex:                             # noqa: BLE001
+                log('  %s: its far models could not be left out (%s)' % (archive, ex))
+        if len(files[key]) > limit and limit < self.PS2_HEAP_MAX:
+            for budget in (4500, 3500):
+                try:
+                    thin, before, after = MC.thin_level_collision(files[key], budget)
+                except Exception:                               # noqa: BLE001
+                    break
+                if after < before:
+                    files[key] = thin
+                    thinned = '; collision %s -> %s faces (its biggest kept, floors first)' % (
+                        format(before, ','), format(after, ','))
+                if len(files[key]) <= limit:
+                    break
+        new = files[key]
+        thinned += dropped
+        size_word = {2: 'half size', 4: 'a quarter size', 8: 'an eighth size'}.get(factor, 'smaller')
+        log('  %s: its level bundle (%.1f MB) is too big for the PS2 game\'s memory%s -- full size it hangs loading '
+            '("Heap overrun") -- so its %d texture(s) were made %s for the PS2%s (the level %.1f -> %.1f MB)%s'
+            % (archive, old / 1e6, (' (%s)' % why) if why else '', n, size_word, thinned,
+               old / 1e6, len(new) / 1e6,
+               '' if len(new) <= limit else '. STILL TOO BIG: it may not load -- leave models out of its PS2 export '
+               '(the add-on\'s "Xbox only" collection)'))
 
     def xbox_sweep(self):
         """Every Xbox file in the mods folder, however it got there (Explorer, a Blender export folder, an old
@@ -3203,12 +3322,12 @@ class More:
             p = self.de.home
         elif where == 'saved':
             p = self.saved
+        from . import system
         if os.path.isfile(p):
-            import subprocess
-            subprocess.Popen(['explorer.exe', '/select,', p])
+            system.show_file(p)
         else:
             os.makedirs(p, exist_ok=True)
-            os.startfile(p)                                # noqa: S606
+            system.open_folder(p)
         return p
 
     # ------------------------------------------------------------ Saved Mods
@@ -3250,12 +3369,22 @@ class More:
             for n in os.listdir(src):
                 s = os.path.join(src, n)
                 (shutil.copytree(s, os.path.join(dst, n), dirs_exist_ok=True) if os.path.isdir(s)
-                 else shutil.copyfile(s, os.path.join(dst, n)))
+                 else shutil.copy2(s, os.path.join(dst, n)))    # (dates kept: a build takes the newer of two versions)
 
     @staticmethod
     def _empty(folder, keep=()):
         if os.path.isdir(folder):
             recycle([os.path.join(folder, n) for n in os.listdir(folder) if n not in keep])
+
+    # the mod's own lists, kept beside the mods folder, not in it: a Saved Mod carries them, Reset to stock takes them
+    # away (left, the build right after a reset wrote every door back into the Xbox game -- the user, 2026-12-20:
+    # "the old existing changes for custom sub area doors was still present"). The Studio's settings stay.
+    MOD_SETTINGS = ('cutscenes.json', 'subarea_subdoors.json', 'subarea_loadouts.json', 'subarea_skels.json',
+                    'showdown_modes.json', 'showdown_options.json', 'new_anims.json', 'sound_banks.json',
+                    'survival_perk_props.json', 'survival_perk_models.json', 'zombie_maps.json', 'object_groups.json')
+
+    def _settings_files(self):
+        return [f for f in self.MOD_SETTINGS if os.path.isfile(os.path.join(self.de.home, f))]
 
     def save_mod(self, name):
         self._busy_check('mods')
@@ -3265,6 +3394,11 @@ class More:
             shutil.rmtree(d)
         self._copy_contents(self.de.mods, os.path.join(d, 'RDRMods'))
         self._copy_contents(self.de.workbench, os.path.join(d, 'Workbench'))
+        for f in self._settings_files():
+            os.makedirs(os.path.join(d, 'Settings'), exist_ok=True)
+            shutil.copy2(os.path.join(self.de.home, f), os.path.join(d, 'Settings', f))
+        from . import modfile as MF                 # the perks' pictures, the Xbox's own versions of files ... (2026-12-27)
+        MF.save_beside(self.de.home, self.de.cache, os.path.join(d, 'Settings'))
         with open(os.path.join(d, 'mod.ini'), 'w', encoding='utf-8') as fh:
             fh.write('# a Mod saved in the RDR Modding Studio (DISC > Data Editor)\nsaved=%s\n'
                      % time.strftime('%Y-%m-%d %H:%M'))
@@ -3283,7 +3417,20 @@ class More:
         copies = [os.path.join(self.de.workbench, d) for d in ('Flash screens', 'HUD text')
                   if os.path.isdir(os.path.join(self.de.workbench, d))]
         n_copies = sum(len(fs) for c in copies for _r, _d, fs in os.walk(c))
+        # the Level > Cutscenes choices (which movies play in real time, the edits): left, the build right after the
+        # reset put them all back -- the user, 2026-12-17: "Resetting to stock doesn't seem to actually reset the Xbox
+        # version back to stock". Kept: in the Saved Mod when there is one, and beside it under a dated name.
+        # The same for every list of the mod kept beside the mods folder (MOD_SETTINGS): the doors between areas, their
+        # weapons and characters, Showdown's modes ... -- in the Saved Mod (save_mod copies them) and beside it, dated.
+        def cuts_aside(saved_name):
+            stamp = time.strftime('%Y-%m-%d %H%M%S')
+            for f in self._settings_files():
+                src = os.path.join(self.de.home, f)
+                keep = os.path.join(self.de.home, '%s before reset %s.json' % (f[:-5], stamp))
+                os.replace(src, keep)
+                self.de._log('  %s taken out too (kept as %s)' % (f, os.path.basename(keep)))
         if not files and not n_copies:
+            cuts_aside(None)
             return None, 0
         saved = None
         if save:
@@ -3305,6 +3452,7 @@ class More:
                 except Exception:                                   # noqa: BLE001
                     pass
         name = saved
+        cuts_aside(saved)
         self._empty(self.de.mods)
         os.makedirs(os.path.join(self.de.mods, 'Master'), exist_ok=True)
         if copies:
@@ -3327,6 +3475,18 @@ class More:
         self._copy_contents(os.path.join(d, 'RDRMods'), self.de.mods)
         self._copy_contents(os.path.join(d, 'Workbench'), self.de.workbench)
         os.makedirs(os.path.join(self.de.mods, 'Master'), exist_ok=True)
+        # the mod's own lists: its own (an older Saved Mod has its cutscenes.json beside RDRMods), the others away
+        for f in self.MOD_SETTINGS:
+            have = next((p for p in (os.path.join(d, 'Settings', f), os.path.join(d, f)) if os.path.isfile(p)), None)
+            here = os.path.join(self.de.home, f)
+            if have:
+                shutil.copy2(have, here)
+            elif os.path.isfile(here):
+                recycle([here])
+        from . import modfile as MF
+        if not MF.load_beside(os.path.join(d, 'Settings'), self.de.home, self.de.cache, recycle):
+            self.de._log('%s was saved by an older Studio: the perk pictures, weapon extras and the Xbox\'s own versions of '
+                         'files are not in it, and stay as they are here' % name)
         self._set_current(name)
         return name
 
@@ -3338,30 +3498,41 @@ class More:
         return True
 
     def export_mod(self):
-        """The Mod as one .rdrmod (a zip: the mods folder's layout, mod.ini, Workbench/), as the app writes it."""
+        """The Mod as one .rdrmod (a zip: the mods folder's layout, mod.ini, Workbench/, as the app writes it, and the
+        mod's own lists in Settings/ -- modfile.py)."""
+        from . import modfile as MF
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
-            for root, sub in ((self.de.mods, ''), (self.de.workbench, 'Workbench/')):
-                for r, _ds, fs in os.walk(root):
-                    for f in fs:
-                        full = os.path.join(r, f)
-                        z.write(full, sub + os.path.relpath(full, root).replace(os.sep, '/'))
-            z.writestr('mod.ini', '# a Mod exported from the RDR Modding Studio (DISC > Data Editor)\nexported=%s\n'
-                       % time.strftime('%Y-%m-%d %H:%M'))
+            MF.write(z, self.de.home, self.de.mods, self.de.workbench, self.MOD_SETTINGS, cache=self.de.cache)
         return buf.getvalue()
 
     def import_mod(self, name, data):
-        """A .rdrmod: its .dat folders into the mods folder, its Workbench into a new Workbench folder."""
+        """A .rdrmod: its .dat folders into the mods folder, its Workbench into a new Workbench folder, its lists
+        (Settings/, modfile.py) into the project's."""
+        from . import modfile as MF
         self._busy_check('mods')
         stem = _clean_name(os.path.splitext(os.path.basename(name or 'Imported mod'))[0])
-        z = zipfile.ZipFile(io.BytesIO(data))
+        try:
+            z = zipfile.ZipFile(io.BytesIO(data))
+        except zipfile.BadZipFile:
+            raise ValueError('%s is not a mod file, or it did not download whole: get it again' % (name or 'That file'))
+        if 'manifest.json' in z.namelist():
+            raise ValueError('%s is a mod pack (Build & share): the Import mod button at the top of the window adds it' % name)
+        # an emptied project still has the name of the Saved Mod that holds what was in it (Reset to stock): the next Save
+        # would write this mod over that one (2026-12-31)
+        was = self.current()
+        if was and not any(fs for _r, _d, fs in os.walk(self.de.mods)) and any(
+                fs for _r, _d, fs in os.walk(os.path.join(self.saved, was, 'RDRMods'))):
+            self._set_current('')
         mods = wb = xbox = 0
+        got = set()
+        times, made = MF.times_of(z)
         root = os.path.abspath(self.de.mods)
         for i in z.infolist():
             if i.is_dir():
                 continue
             parts = [x for x in i.filename.replace('\\', '/').split('/') if x not in ('', '.', '..')]
-            if not parts or parts == ['mod.ini']:
+            if not parts or parts == ['mod.ini'] or parts[0].lower() == 'settings':
                 continue
             if parts[0].lower() == 'workbench':
                 out = self.de._safe('/'.join([stem] + parts[1:]), self.de.workbench)
@@ -3370,15 +3541,24 @@ class More:
                 if parts[0].lower() == 'master':
                     parts[0] = 'Master'
                 out = self.de._safe('/'.join(parts), root)
+                got.add('/'.join(parts).lower())
                 mods += 1
                 if os.path.splitext(parts[-1])[1].lower() in XBOX_EXTS:
                     xbox += 1
             os.makedirs(os.path.dirname(out), exist_ok=True)
             with open(out, 'wb') as fh:
                 fh.write(z.read(i))
+            if i.filename in times:             # (a build takes the newer of a file's PS2 and Xbox versions)
+                os.utime(out, ns=(times[i.filename],) * 2)
+        MF.put_made(self.de.cache, made)
         note = '%s: %d mod file(s) into the mods folder' % (name, mods) + (
             ', its Workbench (%d) into Workbench\\%s' % (wb, stem) if wb else '')
-        if xbox:
+        lists, aside = MF.read_settings(z, self.de.home, got, self.MOD_SETTINGS)
+        if lists:
+            note += ', its settings (%d lists)' % lists
+            if aside:
+                note += '; what they replaced is in %s' % aside
+        if xbox and not lists:
             note += ('. %d are Xbox files: the PS2 game does not use them (convert the Mod with the RDR Data Editor '
                      'app\'s Convert Mod first)' % xbox)
         return note
@@ -3522,6 +3702,31 @@ class More:
 
     # ---- the Data Editor per console (2026-11-28, the user's): with Game: Xbox picked the archives' files are the Xbox
     # game's (.xtex, .xmod ...), and any file can be made its other-console counterpart's ("Match to the other console")
+
+    def search_names(self, text, platform=None, most=1000):
+        """Every file of the game's archives whose name has `text` in it (Data Editor > Working disc's Find, 2026-12-17:
+        "search files by name in .dat files"): the PS2 disc's, or with the Xbox picked, the Xbox game's.
+        -> {results: [{archive, name}], total}; * and ? work as wildcards."""
+        import fnmatch
+        want = (text or '').strip().lower()
+        if not want:
+            return {'results': [], 'total': 0}
+        pat = want if any(c in want for c in '*?') else '*' + want + '*'
+        if (platform or self._platform()) == 'xbox':
+            g = self._xbox_game()
+            if g is None:
+                raise ValueError('The Xbox game files are not set (Settings: the Xbox game)')
+            arcs = {a: [n for n in r.get('names', []) if not n.endswith('/')] for a, r in g.archives.items()}
+        else:
+            index, _dats, _h = self.de.index()
+            arcs = {a: r.get('names', []) for a, r in index['archives'].items()}
+        out = []
+        for a in sorted(arcs):
+            for n in arcs[a]:
+                if fnmatch.fnmatch(n.lower().rsplit('/', 1)[-1], pat) or fnmatch.fnmatch(n.lower(), pat):
+                    out.append({'archive': a, 'name': n})
+        out.sort(key=lambda r: (r['name'].lower(), r['archive']))
+        return {'results': out[:most], 'total': len(out)}
 
     def archive_names_for(self, archive, platform=None):
         """The names in a game archive: the PS2 disc's, or with the Xbox picked, the Xbox game's."""
@@ -4461,6 +4666,22 @@ class More:
         """{wave index: [{name, note}]} of one bank (the names its definition gives each sound)."""
         idx = self._sound_index()
         out = {}
+        try:                        # a bank made in the Studio (sndbanks): the names of the one it is a copy of
+            from . import sndbanks
+            m = re.match(r'snd_(\d+)\.bd$', bd.lower())
+            first = sndbanks.source_of(self.de, int(m.group(1))) if m else None
+            if first is not None and bd.lower() not in idx['banks']:
+                mine = sndbanks.made(self.de).get(int(m.group(1)), {})
+                src = 'snd_%02d.bd' % first
+                g, short = self._bank_label(src, idx['titles'].get(src, ''))
+                title = (mine.get('name') or 'New bank') + ' (a copy of %s)' % short
+                for r in idx['banks'].get(src, []):
+                    lst = out.setdefault(str(r['index']), [])
+                    if all(x['name'] != r['name'] for x in lst):
+                        lst.append({'name': r['name'], 'note': r['note']})
+                return {'bd': bd.lower(), 'title': title, 'group': 'Your new banks', 'full': title, 'names': out}
+        except Exception:                                       # noqa: BLE001
+            pass
         for r in idx['banks'].get(bd.lower(), []):
             lst = out.setdefault(str(r['index']), [])
             if all(x['name'] != r['name'] for x in lst):
@@ -4761,6 +4982,16 @@ class More:
         return _TTFS['list']
 
     def _ttf_dirs(self):
+        if os.name != 'nt':
+            # Linux: the fonts lie in folders of their own under these; each is a place, named by its number
+            from . import system
+            out = [('added', os.path.join(self.de.home, 'Fonts'))]
+            for root in ('/usr/share/fonts', '/usr/local/share/fonts', os.path.join(system.data_home(), 'fonts'),
+                         os.path.join(os.path.expanduser('~'), '.fonts')):
+                for d, _dirs, files in os.walk(root):
+                    if any(f.lower().endswith(('.ttf', '.otf', '.ttc')) for f in files):
+                        out.append(('sys%d' % len(out), d))
+            return out
         win = os.environ.get('WINDIR', r'C:\Windows')
         local = os.environ.get('LOCALAPPDATA', '')
         return [('added', os.path.join(self.de.home, 'Fonts')), ('sys', os.path.join(win, 'Fonts')),
@@ -4969,6 +5200,11 @@ def handle_get(h, route, q):
             return 200, {'names': m.archive_names_for(one('archive', ''), one('platform') or None)}, None
         except ValueError as ex:
             return 400, {'error': str(ex)}, None
+    if route == 'de_x_search_names':                           # Find: a file's name in every archive of the game
+        try:
+            return 200, m.search_names(one('q', ''), one('platform') or None), None
+        except ValueError as ex:
+            return 400, {'error': str(ex)}, None
     if route == 'de_x_tree':
         return 200, m.tree(one('where', 'workbench')), None
     if route == 'de_x_saved':
@@ -5015,6 +5251,28 @@ def handle_get(h, route, q):
     return None
 
 
+def _levels_again(st):
+    """The mods folder is another mod's now: its levels read again, and the undo steps of its levels dropped. -> how many"""
+    from . import zombieclips
+    zombieclips.use(zombieclips.HOME)                       # (it can bring zombie clips of its own)
+    dropped = 0
+    try:
+        with st.lock:
+            j = st.journal
+            if j is not None:
+                keep = [e for e in j.entries if st._mods_folder_of(e.archive) is None]
+                dropped = len(j.entries) - len(keep)
+                j.entries = keep
+                j.redo_stack = []
+                if hasattr(j, 'bases'):
+                    j.bases = {}
+                j._autosave(force=True)
+            st._levels = {}
+    except Exception:                                       # noqa: BLE001
+        pass
+    return dropped
+
+
 def handle_post(h, route, body):
     from .studio import _data_editor
     de = _data_editor(h.studio)
@@ -5022,6 +5280,38 @@ def handle_post(h, route, body):
     g = body.get
     if route in LOCAL_ONLY and h.client_address[0] not in ('127.0.0.1', '::1', 'localhost'):
         return dict(ok=False, error_text='Opening folders works only in the Studio on this computer.')
+    if route == 'de_x_replace_one_undo':                    # ... and back: what that change wrote taken out
+        import hashlib as _hl
+        code = str(g('target', '')).strip().lower()
+        removed = 0
+        for tgt in ('m' + code, code):
+            man = os.path.join(de.cache, 'replace_one_%s.json' % tgt)
+            try:
+                old = json.load(open(man, encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            for key, sha in old.items():
+                path = os.path.join(de.mods, *key.split('/'))
+                try:
+                    if _hl.sha1(open(path, 'rb').read()).hexdigest() == sha:
+                        os.remove(path)
+                        removed += 1
+                except OSError:
+                    pass
+            os.remove(man)
+        return dict(ok=True, removed=removed)
+    if route == 'de_x_replace_one':                         # Showdown editor: a character changed into another
+        try:
+            code = str(g('target', '')).strip().lower()
+            cands = ['m' + code, code]      # the Showdown character (mjck) before the story one (jck)
+            humans = {t[0] for t in de.humanoid_characters()}
+            tgt = next((c for c in cands if c in humans), None)
+            if not tgt:
+                return dict(ok=False, error_text='%s is not a humanoid character this can change' % code)
+            return dict(ok=True, target=tgt, **de.replace_all_characters(g('source', ''), dry=bool(g('dry')),
+                                                                         kinds=g('kinds'), only=[tgt]))
+        except ValueError as ex:
+            return dict(ok=False, error_text=str(ex))
     if route == 'de_x_replace_all':                         # Creatures > Replace All Characters
         try:
             return dict(ok=True, **de.replace_all_characters(g('source', ''), dry=bool(g('dry')), kinds=g('kinds')))
@@ -5062,6 +5352,11 @@ def handle_post(h, route, body):
                 return r
             except ValueError as ex:
                 return dict(X.state(), ok=False, error_text=str(ex))
+        if route == 'de_x_xbox_fresh':   # Play: nothing changed since the last good Xbox build -> no build first
+            try:
+                return dict(ok=True, fresh=bool(X.fresh()))
+            except Exception as ex:                                 # noqa: BLE001
+                return dict(ok=True, fresh=False, why=str(ex))
         if route == 'de_x_xbox_play':
             try:
                 return X.play()
@@ -5124,27 +5419,13 @@ def handle_post(h, route, body):
         # the editor's view of the levels the mods folder holds is now another mod's (2026-11-29: TEST2's floor changed
         # under the open level at the next edit, and Ctrl+Z could have written the old mod's files into the new one):
         # its levels read again, and the undo steps of mods-folder levels dropped (the working disc's kept)
-        dropped = 0
-        st = h.studio
-        try:
-            with st.lock:
-                j = st.journal
-                if j is not None:
-                    keep = [e for e in j.entries if st._mods_folder_of(e.archive) is None]
-                    dropped = len(j.entries) - len(keep)
-                    j.entries = keep
-                    j.redo_stack = []
-                    if hasattr(j, 'bases'):
-                        j.bases = {}
-                    j._autosave(force=True)
-                st._levels = {}
-        except Exception:                                       # noqa: BLE001
-            pass
+        dropped = _levels_again(h.studio)
         return dict(ok=True, name=name, undo_dropped=dropped)
     if route == 'de_x_mod_delete':
         return dict(ok=m.delete_mod(g('name', ''), bool(g('permanent'))))
     if route == 'de_x_mod_import':
-        return dict(ok=True, note=m.import_mod(g('name', ''), base64.b64decode(g('data') or '')))
+        note = m.import_mod(g('name', ''), base64.b64decode(g('data') or ''))
+        return dict(ok=True, note=note, undo_dropped=_levels_again(h.studio))      # (as a loaded Mod: its levels read again)
     if route == 'de_x_hud_open':
         return dict(ok=True, **m.hud_open(g('archive', ''), g('name', '')))
     if route == 'de_x_pck_open':

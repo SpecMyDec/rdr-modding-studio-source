@@ -93,12 +93,20 @@ FEATURES = [
      "Story > New (or Bounty Hunter): left / right turn the pages, X begins the chapter shown. The game saves from there on, as it does after any chapter."),
     ("turbo", "Turbo", "The whole game runs at twice the speed, to get through a level or a cutscene quickly. Voices keep their own speed.",
      "R3+X. (Slow-Mo wins while both are on.)"),
+    # 2026-12-17: put on by the Data Editor's build when real time cutscenes are in it (codemods_rtshow); END
+    ("rtshow", "Real Time Cutscenes As Movies", "A movie played as its cutscene holds the level as the movie did: nothing moves, the level's music waits, and the screen is black until everybody is in place.",
+     "Nothing to press. Added by the Data Editor's build with real time cutscenes."),
+    # 2026-12-18: put on by the Data Editor's build when Showdown > Gamemodes has Survival-based modes
+    # (codemods_survival + its C in 03_Tools/ps2code/survival); END
+    ("survival", "Showdown Survival", "Showdown's Survival modes: waves of enemies round by round, the store between rounds, solo play, one team for every player, Keep Inventory and the round panel (the Studio's Showdown > Gamemodes).",
+     "Nothing to press. Added by the Data Editor's build when there is a Survival-based mode."),
 ]
 KEYS = [f[0] for f in FEATURES]
 # set by the Data Editor's build, not ticked in the Code Mods tab
-AUTO_KEYS = ("lineup2", "lineup2bg", "alttex", "colseum", "unlocknew", "loadhold")
+AUTO_KEYS = ("lineup2", "lineup2bg", "alttex", "colseum", "unlocknew", "loadhold", "rtshow", "survival")
 # the rows "unlocknew" unlocks (unlockables.csv names the mod added), set for a build by `controls`
 UNLOCKNEW_NAMES = []
+SURVIVAL_CONFIG = b""                # survival.ps2_config: the modes' table the Survival code reads
 RESEARCH_KEYS = ["hitlog", "memwatch"]
 CORE_KEYS = [k for k in KEYS if k not in RESEARCH_KEYS]
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "02_Modded", "research_config.json")
@@ -195,9 +203,10 @@ class controls:
         self.mapping = mapping or {}
 
     def __enter__(self):
-        global UNLOCKNEW_NAMES
-        self.saved = (dict(TOGGLE), dict(CTRL), list(UNLOCKNEW_NAMES))
+        global UNLOCKNEW_NAMES, SURVIVAL_CONFIG
+        self.saved = (dict(TOGGLE), dict(CTRL), list(UNLOCKNEW_NAMES), SURVIVAL_CONFIG)
         UNLOCKNEW_NAMES = list(self.mapping.get("_unlocknew") or [])
+        SURVIVAL_CONFIG = bytes(self.mapping.get("_survival") or b"")
         for k in ("noclip", "freeze", "camlock", "slowmo", "turbo"):
             if self.mapping.get(k):
                 mask(self.mapping[k])                           # a name that is not a button: refused here
@@ -209,8 +218,9 @@ class controls:
         return self
 
     def __exit__(self, *exc):
-        global UNLOCKNEW_NAMES
+        global UNLOCKNEW_NAMES, SURVIVAL_CONFIG
         UNLOCKNEW_NAMES = self.saved[2]
+        SURVIVAL_CONFIG = self.saved[3]
         TOGGLE.clear()
         TOGGLE.update(self.saved[0])
         CTRL.clear()
@@ -1060,7 +1070,11 @@ def build(img, feats):
     if "noclip" in feats:
         parts.append(("mover", *build_mover(img)))
     if "freeze" in feats:
-        parts.append(("freeze", *build_freeze(img)))
+        fw, fh = build_freeze(img)
+        parts.append(("freeze", fw, [] if "rtshow" in feats else fh))      # both at one place: rtshow passes on to it
+    if "rtshow" in feats:
+        from . import codemods_rtshow as CR
+        parts.append(("real time cutscenes", *CR.build(img, "freeze" in feats, "fastred" in feats)))
     if "camlock" in feats:
         parts.append(("camera lock", *build_camlock(img)))
     if "cheatsmenu" in feats:
@@ -1074,7 +1088,8 @@ def build(img, feats):
     if any(k in feats for k in DAMAGE_KEYS):
         parts.append(("damage", *build_damage(img, "godmode" in feats, "onehitkill" in feats, "dmgx2" in feats, "hardmode" in feats)))
     if "fastred" in feats:
-        parts.append(("fast Red", *build_fastred(img)))
+        sw, sh = build_fastred(img)
+        parts.append(("fast Red", sw, [] if "rtshow" in feats else sh))
     if "unlockall" in feats:
         parts.append(("unlock everything", *build_unlockall(img)))
     if "moneyx5" in feats:
@@ -1093,6 +1108,9 @@ def build(img, feats):
     if "loadhold" in feats:
         from . import codemods_loadhold as CH
         parts.append(("load screen time", *CH.build(img)))
+    if "survival" in feats and SURVIVAL_CONFIG:
+        from . import codemods_survival as CS
+        parts.append(("Showdown Survival", *CS.build(img, SURVIVAL_CONFIG)))
     if any(k in ROW_LABEL for k in feats):
         mw, mh = build_menu(img, feats)
         parts.append(("cheat menu", mw, mh))

@@ -8,7 +8,7 @@ import * as THREE from 'three';
 import { OrbitControls } from './OrbitControls.js';
 import { TransformControls } from './TransformControls.js';
 import { PupLayer, loadShow } from './pupscene.js';
-import { flyCam, lookAhead, typing } from './flycam.js';
+import { flyCam, lookAhead, typing, navFly, flySpeed } from './flycam.js';
 import { sceneGlb } from './sceneglb.js';
 import { cameraPanel, castPanel, newCutscene, ownPanel } from './cutpanel.js';
 
@@ -169,6 +169,7 @@ function makeView(show, d, data) {
   v.size = size;
   v.ro.observe(box);
   v.fly = flyCam({ el: renderer.domElement, camera, controls, take: freeLook, draw: v.draw, still: () => !v.playing,
+                   busy: () => !!v.gizmo.axis,
                    active: () => view === v && $('#tab-cutscenes').classList.contains('on') });
   wireStage(v, box);
   return v;
@@ -236,7 +237,7 @@ function wireStage(v, box) {
   let down = null;
   el3.addEventListener('pointerdown', (e) => {
     down = [e.clientX, e.clientY];
-    if (e.button === 0 && !v.gizmo.axis) v.controls.enabled = !$('#cutCam').checked;
+    if (e.button === 0 && !v.gizmo.axis) v.controls.enabled = !$('#cutCam').checked && !navFly();
   }, true);
   el3.addEventListener('pointermove', () => {
     if (!v.fly.looking && !v.playing && !$('#cutCam').checked) requestAnimationFrame(() => view?.draw());
@@ -378,6 +379,9 @@ async function openShow(show) {
   } catch (e) { if (mine === loading) fail(e); }
 }
 
+// Sound on or off (the tick box beside Play, kept between sessions)
+const soundOn = () => $('#cutSound')?.checked !== false;
+
 // the whole sound at once: played from the server directly it could not be gone into, and began again after every pause
 async function sound(v) {
   try {
@@ -387,6 +391,7 @@ async function sound(v) {
     if (view !== v) { URL.revokeObjectURL(url); return; }
     v.audio = new Audio(url);
     v.audio.url = url;
+    v.audio.muted = !soundOn();
     if (v.playing) play(true);                            // started before it was there: in step from here
   } catch { /* played without */ }
 }
@@ -536,16 +541,18 @@ async function exportScene() {
   if (!v) return;
   b.disabled = true;
   try {
-    await v.layer.set({ people: true, things: true });
+    const withMap = $('#cutExportMap') ? $('#cutExportMap').checked : $('#cutMap').checked;
+    if (withMap && !v.layer.want.map) $('#cutMsg').textContent = 'Reading the map for the export…';
+    await v.layer.set({ people: true, things: true, map: withMap });
     const blob = await sceneGlb(v.layer, (t) => { $('#cutMsg').textContent = t; });
     const a = el('a');
     a.href = URL.createObjectURL(blob);
     a.download = v.show + '.glb';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    $('#cutMsg').textContent = `${v.show}.glb, ${(blob.size / 1e6).toFixed(1)} MB${v.layer.want.map ? ', with the map' : ' (tick Map first to have the level in it)'}. `
+    $('#cutMsg').textContent = `${v.show}.glb, ${(blob.size / 1e6).toFixed(1)} MB${v.layer.want.map ? ', with the map' : ' (tick "with the map" to have the level in it)'}. `
       + 'In Blender set 30 fps, then File > Import > glTF 2.0. Keep the names. Back: File > Export > glTF 2.0 with Include > Cameras ticked, then Import scene.';
-  } catch (e) { fail(e); } finally { b.disabled = false; v.layer.set({ things: $('#cutThings').checked }); }
+  } catch (e) { fail(e); } finally { b.disabled = false; v.layer.set({ things: $('#cutThings').checked, map: $('#cutMap').checked }); }
 }
 
 async function importScene(file) {
@@ -838,6 +845,21 @@ window.rdrCutscenes = {
       $('#cutCam').onchange = () => view?.draw();
       $('#cutMap').onchange = () => showMap(view);
       $('#cutThings').onchange = () => view?.layer.set({ things: $('#cutThings').checked });
+      const fs = $('#cutFlySpeed');
+      if (fs) {
+        const say = () => { $('#cutFlySpeedSay').textContent = fs.value + '×'; };
+        fs.onfocus = () => { fs.value = String(flySpeed()); say(); };
+        fs.value = String(flySpeed()); say();
+        fs.oninput = () => { try { localStorage.setItem('rdr.flySpeed', fs.value); } catch { /* no storage */ } say(); };
+      }
+      const snd = $('#cutSound');
+      if (snd) {
+        snd.checked = localStorage.getItem('rdr.cutSound') !== '0';
+        snd.onchange = () => {
+          localStorage.setItem('rdr.cutSound', snd.checked ? '1' : '0');
+          if (view?.audio) view.audio.muted = !snd.checked;
+        };
+      }
     }
     if (info) return;
     $('#cutMsg').textContent = 'Reading the cutscenes…';

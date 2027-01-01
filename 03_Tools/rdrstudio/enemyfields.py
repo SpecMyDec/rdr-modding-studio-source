@@ -480,6 +480,43 @@ def smallest_block(nodes):
     return min(nodes, key=block_size) if nodes else None
 
 
+LOOK_KEYS = ("TextureVariation", "WhichHead")
+
+
+def other_look(node, lines, changes):
+    """{key: None} for the look lines that go when the Type becomes another character: a skin and a head number are
+    the character's own. Of the disc's 792 level enemies 278 wear a skin of their own character, 512 none, 2 another's
+    -- a new enemy cloned from a gravedigger kept "TextureVariation gwk04" whatever it was made into (2026-12-19)."""
+    want, old = changes.get("Type"), node.props.get("Type")
+    if not want or str(want).lower() == str(old or "").lower():
+        return {}
+    return {k: None for k in LOOK_KEYS if k in lines and k not in changes}
+
+
+def fit_weapons(lines, changes, count):
+    """{field: value} for the weapon lines when the character knows `count` weapons (its .ars' NumTypes). The game reads
+    that many numbers off WeaponList: with more there it loses its place and never reads the rest of the block, the
+    spawn point too -- a gravedigger (9) made into a Buffalo Soldier (2) stood at the level's origin for ever
+    (2026-12-19). Fewer is fine: none of the disc's 414 level enemies with an .ars has more, many have fewer."""
+    now = changes.get("WeaponList")
+    if now is None:
+        now = lines["WeaponList"].tokens if "WeaponList" in lines else []
+    now = [str(v) for v in (now if isinstance(now, (list, tuple)) else str(now).split())]
+    out = {}
+    if count and len(now) > count:
+        cut = now[:count]
+        if not any(v != "0" for v in cut) and any(v != "0" for v in now):
+            cut[0] = "1"                                    # it had a weapon: the first its character knows
+        out["WeaponList"] = cut
+    start = changes.get("StartWeapon", lines["StartWeapon"].value if "StartWeapon" in lines else None)
+    try:
+        if count and int(float(str(start).split()[0])) >= count:
+            out["StartWeapon"] = 0
+    except (TypeError, ValueError, IndexError):
+        pass
+    return out
+
+
 def new_block(data, node, name, changes, eol=None):
     """The bytes of a new Enemy block cloned from `node` with fields replaced.
 
@@ -494,6 +531,7 @@ def new_block(data, node, name, changes, eol=None):
         eol = b"\r\n" if b"\r\n" in block else b"\n"
     lines = parse_block(data, node.span)
     todo = dict(changes)
+    todo.update(other_look(node, lines, todo))
     todo["Name"] = name
     edits = edits_for(data, node.span, todo, lines, eol)
     # Rebase file offsets onto the block, which is what gets spliced.

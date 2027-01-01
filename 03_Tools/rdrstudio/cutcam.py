@@ -7,6 +7,8 @@ A change is one entry of the edit's moves (pupshow.edit_iani), track "camera":
   curve   "smooth" (default: a spline) or "straight"
   speed   "times" (default: at each point when it says) or "even" (as fast all the way from the first to the last)
   soft    true: sets off and comes to rest gently
+  pace    0.25 .. 4: how fast it goes along the path (1 as the points' times say; 2 there in half the time, then waits
+          at the last point; 0.5 half way by the shot's end)
   look    {track, up}                                     turned to someone or something, so much above their middle
   follow  {track}                                         carried along with them
   shake   {size 0..1, speed}
@@ -77,11 +79,12 @@ def along(m):
     """frame -> the camera's seven values on the path."""
     pts = _points(m)
     straight, even, soft = m.get("curve") == "straight", m.get("speed") == "even", bool(m.get("soft"))
+    pace = min(4.0, max(0.25, float(m.get("pace") or 1)))
     if len(pts) == 1:
         return lambda k: list(pts[0][1])
     lo, hi = pts[0][0], pts[-1][0]
     if not even and not soft:
-        return lambda k: _at(pts, k, straight)
+        return lambda k: _at(pts, lo + (k - lo) * pace, straight)
     n = max(64, (hi - lo) * 2)
     fs = [lo + (hi - lo) * i / float(n) for i in range(n + 1)]
     if even:                                               # how far along at each moment, to go as far in each
@@ -92,7 +95,7 @@ def along(m):
             was = now
 
     def go(k):
-        u = min(1.0, max(0.0, (k - lo) / float(hi - lo)))
+        u = min(1.0, max(0.0, (k - lo) * pace / float(hi - lo)))
         if soft:
             u = _smooth(u)
         if not even or far[-1] <= 1e-6:

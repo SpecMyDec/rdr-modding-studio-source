@@ -484,7 +484,7 @@ const RENAMES = [
   ['#btnExport', 'Export…'],
   ['#btnImport', 'Import…'],
   ['#animExportBtn', 'Export BVH…'],
-  ['#animImportBtn', 'Import BVH…'],
+  ['#animImportBtn', 'Import BVH / FBX…'],
   ['#btnSaveText', 'Apply'],
   ['#btnSaveMod', 'Save a version…'],
 ];

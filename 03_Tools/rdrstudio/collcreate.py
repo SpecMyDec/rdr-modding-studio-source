@@ -194,9 +194,26 @@ class FolderStore:
         self.bnds = sorted(f for lf, f in have.items() if lf.startswith(stem + "_") and lf.endswith(".bnds"))
         self.before = {}
 
+    # hold(): the files read and changed in memory, written once by release() -- many pieces put in one after the other
+    # (2026-12-27: 175 door states rewrote a 21 MB bundle each, minutes a map)
+    held = None
+
+    def hold(self):
+        self.held, self._dirty = {}, []
+
+    def release(self):
+        held, dirty, self.held = self.held, self._dirty, None
+        for name in dirty:
+            self.write(name, held[name])
+
     def read(self, name):
+        if self.held is not None and name in self.held:
+            return self.held[name]
         with open(os.path.join(self.folder, name), "rb") as f:
-            return f.read()
+            data = f.read()
+        if self.held is not None:
+            self.held[name] = data
+        return data
 
     writer = None        # Studio.write for a level only the mods folder has: journalled (Ctrl+Z)
 
@@ -205,6 +222,11 @@ class FolderStore:
             self.writer(name, data)
             return
         p = os.path.join(self.folder, name)
+        if self.held is not None and os.path.exists(p):         # (a new file is made at once: the folder is listed)
+            self.held[name] = data
+            if name not in self._dirty:
+                self._dirty.append(name)
+            return
         if name not in self.before:
             self.before[name] = open(p, "rb").read() if os.path.exists(p) else None
         tmp = p + ".tmp"
@@ -245,6 +267,15 @@ def mods_folder(de, archive):
         if f.lower() == fname.lower() and os.path.isdir(os.path.join(top, f)):
             return os.path.join(top, f)
     return None
+
+
+def list_boxes(text, name):
+    """A .lvl's text with the box file `name` in its Boxes list."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    m = re.search(r"(?im)^\s*Boxes\s*\{", text)
+    if m:
+        return text[:m.end()] + nl + name + " " + text[m.end():]
+    return text.rstrip() + nl + "Boxes " + nl + "{ " + nl + name + " " + nl + "} " + nl
 
 
 def level_stem(archive):

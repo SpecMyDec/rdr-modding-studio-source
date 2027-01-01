@@ -486,15 +486,60 @@ def _gather_area(rsc, area_tag, mats, places, collision, surfaces, tiles,
                 runs.append((mats.resolve(area_tag, rsc, table, slot, None),
                              list(tris)))
 
+            anim = _zone_clip(rsc, c.index, mesh)
             for origin, node_name, rot9, trans3 in instances(c.index):
                 nm = node_name or "MOD0_%d" % c.index
                 objects.append(dict(
                     name="%s__surface__%s" % (area_tag, _safe(nm)),
                     kind="surface", verts=placed(mesh["verts"], rot9, trans3),
-                    uvs=uvs, colors=cols, runs=runs, offset=origin))
+                    uvs=uvs, colors=cols, runs=runs, offset=origin,
+                    # a moving part's skeleton and clip, for the .glb (only where its model stands as authored)
+                    anim=anim if rot9 is None and trans3 is None else None))
             counters["surface_meshes"] += 1
 
     return objects
+
+
+def _zone_clip(rsc, index, mesh):
+    """A moving part's skeleton and looping clip (the SAN0 + SKE0 right after its model; movingpart.py), for the
+    .glb: {bones: [{name, parent, local}], values: [[...] a frame], vertex_bones} or None. 2026-12-17, the user:
+    "importing/exporting map models and have it include the skeletons of objects"."""
+    ch = rsc.chunks
+    if index + 2 >= len(ch) or ch[index + 1].tag != "SAN0" or ch[index + 2].tag != "SKE0":
+        return None
+    try:
+        from . import movingpart as MP
+        san, ske = rsc.raw(index + 1), rsc.raw(index + 2)
+        za = MP._za()
+        a = za.read_san0(san)
+        if a["channels"] == 6:
+            bones = [dict(name="root", parent=-1, local=list(za.read_ske0(ske)["pivot"]))]
+        else:
+            sk = MP.skin_info(san, ske, precision=6)
+            if not sk:
+                return None
+            bones = sk["bones"]
+        nv = len(mesh["verts"])
+        vb = list(mesh.get("bones") or [])
+        vb = [min(max(0, int(b)), len(bones) - 1) for b in vb] if len(vb) == nv else [0] * nv
+        return dict(bones=bones, values=[list(v) for v in a["values"]], vertex_bones=vb, name=a["name"])
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def _quat_yzx(a, b, c):
+    """The game's rotation Ry(b) . Rz(c) . Rx(a) as a glTF quaternion (x, y, z, w)."""
+    import math
+
+    def mul(p, q):
+        x1, y1, z1, w1 = p
+        x2, y2, z2, w2 = q
+        return (w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2, w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2, w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2)
+    qx = (math.sin(a / 2), 0.0, 0.0, math.cos(a / 2))
+    qy = (0.0, math.sin(b / 2), 0.0, math.cos(b / 2))
+    qz = (0.0, 0.0, math.sin(c / 2), math.cos(c / 2))
+    return mul(qy, mul(qz, qx))
 
 
 def _unique_names(objects):
@@ -694,12 +739,13 @@ def write_glb(path, area_objects, area_offsets, mats, tex_dir, header_lines):
     meshes, nodes = [], []
     mesh_cache = {}
     nprim = nvert = ntri = 0
+    skins, animations, joint_children = [], [], set()
 
     for objs, (aoff, _lo, _hi) in zip(area_objects, area_offsets):
         for o in objs:
             # A tile chunk placed several times shares one decoded mesh, so it
             # is written once and instanced by node translation.
-            key = (id(o["verts"]), id(o["runs"]))
+            key = (id(o["verts"]), id(o["runs"])) if not o.get("anim") else ("anim", id(o))
             mi = mesh_cache.get(key)
             if mi is None:
                 verts = o["verts"]
@@ -721,6 +767,13 @@ def write_glb(path, area_objects, area_offsets, mats, tex_dir, header_lines):
                                 _ARRAY_BUFFER)
                     attrs["COLOR_0"] = b.accessor(cv, _U8, len(o["colors"]),
                                                   "VEC4", normalized=True)
+                if o.get("anim"):
+                    # each corner follows one bone, as the game draws it
+                    jv = b.view(b"".join(struct.pack("<4B", vb, 0, 0, 0)
+                                         for vb in o["anim"]["vertex_bones"]), _ARRAY_BUFFER)
+                    attrs["JOINTS_0"] = b.accessor(jv, _U8, len(verts), "VEC4")
+                    wv = b.view(struct.pack("<4f", 1.0, 0.0, 0.0, 0.0) * len(verts), _ARRAY_BUFFER)
+                    attrs["WEIGHTS_0"] = b.accessor(wv, _F32, len(verts), "VEC4")
                 prims = []
                 for mtl, run in o["runs"]:
                     if not run:
@@ -741,7 +794,10 @@ def write_glb(path, area_objects, area_offsets, mats, tex_dir, header_lines):
                 nprim += len(prims)
             t = [aoff[i] + o["offset"][i] for i in range(3)]
             n = dict(name=o["name"], mesh=mi)
-            if any(t):
+            an = o.get("anim")
+            if an:
+                n["skin"] = _glb_skin(b, nodes, skins, animations, joint_children, o["name"], an, t)
+            elif any(t):
                 n["translation"] = t
             nodes.append(n)
 
@@ -764,7 +820,10 @@ def write_glb(path, area_objects, area_offsets, mats, tex_dir, header_lines):
     # The parents are pure grouping -- no mesh, no transform -- so every child
     # keeps the translation it already had and nothing moves.
     surf_kids, coll_kids = [], []
+    bone_roots = [sk["skeleton"] for sk in skins]
     for i, n in enumerate(nodes):
+        if i in joint_children or i in bone_roots:
+            continue                    # bones go under MOVING_PARTS (Blender makes that node the armature)
         (coll_kids if "__collision__" in n.get("name", "")
          else surf_kids).append(i)
     roots = []
@@ -773,6 +832,9 @@ def write_glb(path, area_objects, area_offsets, mats, tex_dir, header_lines):
         roots.append(len(nodes) - 1)
     if coll_kids:
         nodes.append(dict(name="COLLISION", children=coll_kids))
+        roots.append(len(nodes) - 1)
+    if bone_roots:
+        nodes.append(dict(name="MOVING_PARTS", children=bone_roots))
         roots.append(len(nodes) - 1)
     if not roots:
         roots = list(range(len(nodes)))
@@ -785,6 +847,17 @@ def write_glb(path, area_objects, area_offsets, mats, tex_dir, header_lines):
         accessors=b.accessors, bufferViews=b.views,
         buffers=[dict(byteLength=len(b.buf))],
     )
+    if skins:
+        # ONE animation: Blender plays every moving part together (an animation each went into separate actions,
+        # one playing at a time)
+        doc.update(skins=skins)
+        if animations:
+            samplers, channels = [], []
+            for a in animations:
+                base = len(samplers)
+                samplers += a["samplers"]
+                channels += [dict(sampler=c["sampler"] + base, target=c["target"]) for c in a["channels"]]
+            doc["animations"] = [dict(name="moving_parts", samplers=samplers, channels=channels)]
     if textures:
         doc.update(images=images, textures=textures,
                    samplers=[dict(wrapS=10497, wrapT=10497, magFilter=9729,
@@ -802,7 +875,56 @@ def write_glb(path, area_objects, area_offsets, mats, tex_dir, header_lines):
         f.write(binblob)
     return dict(path=path, bytes=total, meshes=len(meshes), nodes=len(nodes),
                 primitives=nprim, verts=nvert, tris=ntri,
-                materials=len(gmaterials), textures=len(textures))
+                materials=len(gmaterials), textures=len(textures),
+                skeletons=len(skins))
+
+
+def _glb_skin(b, nodes, skins, animations, joint_children, name, an, shift):
+    """One moving part's bones (glTF joints: the game's own skeleton, the root at its pivot), its skin and its looping
+    clip (30 a second; root position + rotation, the other bones' rotations; the game's Ry . Rz . Rx). -> skin index.
+    The mesh keeps the level's coordinates: the bones carry the area's shift."""
+    import struct
+    bones, vals = an["bones"], an["values"]
+    first = len(nodes)
+    world = []
+    for k, bo in enumerate(bones):
+        loc = list(bo["local"])
+        if bo["parent"] < 0:
+            loc = [loc[i] + shift[i] for i in range(3)]
+            world.append(loc)
+        else:
+            pw = world[bo["parent"]]
+            world.append([pw[i] + bo["local"][i] for i in range(3)])
+        nodes.append(dict(name="%s__bone_%s" % (name, bo["name"] or k), translation=loc))
+    for k, bo in enumerate(bones):
+        if bo["parent"] >= 0:
+            par = nodes[first + bo["parent"]]
+            par.setdefault("children", []).append(first + k)
+            joint_children.add(first + k)
+    ibm = b"".join(struct.pack("<16f", 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -w[0], -w[1], -w[2], 1) for w in world)
+    ib = b.accessor(b.view(ibm), _F32, len(bones), "MAT4")
+    skins.append(dict(name=name, joints=list(range(first, first + len(bones))), inverseBindMatrices=ib,
+                      skeleton=first))
+    if vals:
+        n = len(vals)
+        times = [f / 30.0 for f in range(n + 1)]            # one more key: the first again, so it loops cleanly
+        frames = vals + [vals[0]]
+        ta = b.accessor(b.view(struct.pack("<%df" % len(times), *times)), _F32, len(times), "SCALAR",
+                        [0.0], [times[-1]])
+        samplers, channels = [], []
+
+        def chan(node, path, data, kind):
+            v = b.view(b"".join(struct.pack("<%df" % len(x), *x) for x in data))
+            samplers.append(dict(input=ta, output=b.accessor(v, _F32, len(data), kind), interpolation="LINEAR"))
+            channels.append(dict(sampler=len(samplers) - 1, target=dict(node=node, path=path)))
+        chan(first, "translation", [[f[i] + shift[i] for i in range(3)] for f in frames], "VEC3")
+        chan(first, "rotation", [_quat_yzx(f[3], f[4], f[5]) for f in frames], "VEC4")
+        for k in range(1, len(bones)):
+            o = 6 + 3 * (k - 1)
+            if all(len(f) > o + 2 for f in frames):
+                chan(first + k, "rotation", [_quat_yzx(f[o], f[o + 1], f[o + 2]) for f in frames], "VEC4")
+        animations.append(dict(name=name.split("__")[-1], samplers=samplers, channels=channels))
+    return len(skins) - 1
 
 
 # --------------------------------------------------------------------- api

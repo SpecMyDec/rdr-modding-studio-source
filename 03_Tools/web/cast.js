@@ -20,6 +20,9 @@ import { call, notBuilt, renderProblem, renderPlan, openSheet, closeSheet,
 let A = null;
 const castCache = new Map();     // archive -> cast payload
 let placing = null;              // {type, table, label} while placing a new enemy
+// when a placed enemy comes (enemyspawn.py): a group nobody calls never appears, so it either joins one of the
+// level's waves or gets a group of its own and a rule that calls it -- at the start, after some seconds, on a flag
+let spawnPick = { when: 'start', seconds: 20, flag: '', group: '' };
 
 const FIELDS = [
   ['Type', 'Character', 'pick', 'cast.characters', true],
@@ -265,6 +268,18 @@ function control(f, cast, onChange) {
       }
       sel.append(o);
     }
+    // every other character of the game (charbring.py): picked, its files are copied into this level with it
+    if (f.options_from === 'cast.characters' && (cast.others || []).length) {
+      const og = document.createElement('optgroup');
+      og.label = 'From other levels (their files come in with them)';
+      for (const c of cast.others) {
+        const o = el('option', null, c.label || c.id);
+        o.value = c.id;
+        if (String(c.id).toLowerCase() === String(cur ?? '').toLowerCase()) { o.selected = true; seen = true; }
+        og.append(o);
+      }
+      sel.append(og);
+    }
     if (cur != null && cur !== '' && !seen) {
       // Never silently drop a value the file actually holds.
       const o = el('option', null, `${cur}  (not in this archive)`);
@@ -439,6 +454,7 @@ async function buildCard(host, node, opts) {
   more.append(sum, rest);
   card.append(more);
   card.append(planHost);
+  arrival(card, lv, node, cast);
 
   const acts = el('div');
   acts.style.cssText = 'margin-top:8px;display:flex;gap:6px;align-items:center';
@@ -525,7 +541,77 @@ function watchInspector() {
   sync();
 }
 
+// when an enemy placed here comes, changed afterwards (2026-12-19): only one with a group of its own has a moment
+async function arrival(card, lv, node, cast) {
+  if (!/^placed\d+$/i.test(node.props?.Group || node.group || '')) return;
+  const r = await call(`enemy_when?archive=${encodeURIComponent(lv.archive)}&area=${encodeURIComponent(lv.area || '')}&uid=${node.uid}`);
+  const d = r.data || r;
+  if (!d.own) return;
+  const box = el('div');
+  box.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px;font-size:12px';
+  const sel = el('select');
+  sel.append(new Option('At the level\'s start', 'start'), new Option('After some seconds', 'after'), new Option('When a flag is set', 'flag'));
+  const secs = el('input');
+  secs.type = 'number'; secs.min = '1'; secs.step = '1'; secs.style.width = '60px'; secs.value = d.seconds > 1 ? d.seconds : 20;
+  const flag = el('select');
+  flag.style.maxWidth = '180px';
+  for (const f of cast.flags || []) flag.append(new Option(f, f));
+  if (d.flag) flag.value = d.flag;
+  sel.value = d.when;
+  const shows = () => {
+    secs.style.display = sel.value === 'after' ? '' : 'none';
+    flag.style.display = sel.value === 'flag' ? '' : 'none';
+  };
+  shows();
+  const save = async () => {
+    shows();
+    const w = await call('enemy_when', 'POST', { archive: lv.archive, area: lv.area, manifest: lv.manifest, uid: node.uid, dry: false,
+      spawn: { when: sel.value, seconds: Math.max(1, +secs.value || 1), flag: sel.value === 'flag' ? flag.value : null } });
+    const ok = w.ok !== false && !w.problem;
+    A.toast(ok ? 'When it comes: changed.' : (w.problem?.message || 'Not changed'), ok ? 'good' : 'bad');
+  };
+  sel.onchange = secs.onchange = flag.onchange = save;
+  box.title = 'It is called in at this moment, or as soon after as the game has room for one more (15 people at once, Red among them).';
+  box.append(el('span', 'muted', 'Comes'), sel, secs, flag);
+  card.append(box);
+}
+
 // ------------------------------------------------------- place a new enemy
+
+// "Comes": when the next enemy placed appears (kept between placements)
+function spawnControls(cast) {
+  const box = el('div');
+  box.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 6px;font-size:12px';
+  const sel = el('select');
+  sel.title = 'An enemy only appears when the level calls its group. Join one of the level\'s waves, '
+    + 'or give it its own and pick when it comes.';
+  sel.append(new Option('At the level\'s start', 'start'), new Option('After some seconds', 'after'),
+             new Option('When a flag is set', 'flag'));
+  for (const w of cast.waves || [])
+    sel.append(new Option(`With the wave ${w.name} (${w.count})`, 'wave:' + w.name));
+  const secs = el('input');
+  secs.type = 'number'; secs.min = '1'; secs.step = '1'; secs.style.width = '60px';
+  secs.value = spawnPick.seconds;
+  const flag = el('select');
+  flag.style.maxWidth = '180px';
+  for (const f of cast.flags || []) flag.append(new Option(f, f));
+  const sync = () => {
+    const v = sel.value;
+    spawnPick.when = v.startsWith('wave:') ? 'wave' : v;
+    spawnPick.group = v.startsWith('wave:') ? v.slice(5) : '';
+    spawnPick.seconds = +secs.value || 20;
+    spawnPick.flag = flag.value;
+    secs.style.display = spawnPick.when === 'after' ? '' : 'none';
+    flag.style.display = spawnPick.when === 'flag' ? '' : 'none';
+  };
+  sel.value = spawnPick.when === 'wave' ? 'wave:' + spawnPick.group : spawnPick.when;
+  if (!sel.value) sel.value = 'start';
+  if (spawnPick.flag) flag.value = spawnPick.flag;
+  sel.onchange = secs.oninput = flag.onchange = sync;
+  sync();
+  box.append(el('span', 'muted', 'Comes'), sel, secs, flag);
+  return box;
+}
 
 function beginPlace(type, table, label) {
   placing = { type, table, label };
@@ -559,16 +645,22 @@ async function doPlace(point) {
   const lv = A.level;
   const p = [+point.x.toFixed(3), +point.y.toFixed(3), +point.z.toFixed(3)];
   const type = placing.type, table = placing.table, label = placing.label;
+  const sp = spawnPick;
   const body = { archive: lv.archive, area: lv.area, pos: p, angle: 0,
                  type, table, name: null, file: null, template_uid: null,
-                 fields: null };
+                 fields: null,
+                 group: sp.when === 'wave' ? sp.group : null,
+                 spawn: { when: sp.when, seconds: +sp.seconds || 0, flag: sp.flag || null } };
+  const comes = sp.when === 'wave' ? `with the wave ${sp.group}`
+    : sp.when === 'after' ? `${sp.seconds} s into the level`
+    : sp.when === 'flag' ? `once ${sp.flag || '(no flag picked)'} is set` : 'as the level begins';
   const sheet = openSheet({
     title: 'Place a new enemy',
     subject: {
       title: `${label} at ${p[0]}, ${p[1]}, ${p[2]}`,
       where: `${lv.archive.split('/').pop().replace(/\.DAT$/i, '')}`
              + " ▸ this level's enemy list",
-      format: `Character ${type} · Behaviour ${table}`,
+      format: `Character ${type} · Behaviour ${table} · Comes ${comes}`,
       // Nothing placed by this path has ever been booted in the game. A plan
       // that fits is not a game that runs.
       rung: 'untested',
@@ -787,7 +879,10 @@ async function buildLibrary() {
       nb.style.fontSize = '11px';
       pane.append(nb);
     }
-    const items = which === 'chars' ? cast.characters : cast.behaviours;
+    const items = which === 'chars'
+      ? [...cast.characters, ...(cast.others || []).map((c) => ({ ...c, elsewhere: true }))]
+      : cast.behaviours;
+    if (which === 'chars') pane.append(spawnControls(cast));
     const hint = el('div', 'muted', which === 'chars'
       ? `${items.length} characters in this archive — pick one, then click the ground`
       : `${items.length} behaviours in this archive`);
@@ -802,7 +897,11 @@ async function buildLibrary() {
       row.append(el('span', 'nm', it.label || it.id));
       if (it.used) row.append(el('span', 'tag', `${it.used} here`));
       if (it.borrowed) row.append(el('span', 'tag', 'model: ' + it.render));
-      row.title = it.file + (it.states
+      if (it.elsewhere) {
+        row.append(el('span', 'tag', 'from another level'));
+      }
+      row.title = it.elsewhere ? 'Not in this level yet: placing it copies its files into the level'
+        : it.file + (it.states
         ? '\n' + Object.entries(it.states).map(([k, v]) => `${k}: ${v}`).join('\n')
         : '');
       if (which === 'chars') {

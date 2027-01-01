@@ -6,6 +6,7 @@
 // its place in the level. Its camera: position, rotation (Y, then X, then Z; it looks down -Z) and the field of view.
 
 import * as THREE from 'three';
+import { loadFx } from './showfx.js';
 import { parseSkeleton, bindPositions, faceMorphs, setFace } from './anim3d.js';
 
 export async function loadShow(show) {
@@ -22,7 +23,8 @@ async function person(t, redraw) {
   const [text, rig] = await Promise.all([
     fetch(`/api/rig_skel?archive=SWAT.DAT&skel=${skelName}&name=${encodeURIComponent(t.code)}`)
       .then((r) => (r.ok ? r.text() : '')),
-    fetch(`/api/character_rig?archive=SWAT.DAT&name=${file}&lod=0&skel=${skelName}&skel_archive=SWAT.DAT&face=1`)
+    fetch(`/api/character_rig?archive=SWAT.DAT&name=${file}&lod=0&skel=${skelName}&skel_archive=SWAT.DAT&face=1`
+      + (t.head ? `&head=${t.head}` : ''))   // the level's WhichHead (+1): the Sev men's own heads, hats
       .then((r) => r.json()),
   ]);
   if (!text || !rig.positions) return null;
@@ -143,22 +145,73 @@ function shadowBy(m, tex) {
   m.needsUpdate = true;
 }
 
+// a node's place: its 3x3 turn (column-major, as app.js applyMatrix reads it) and position
+function placeAt(obj, rot, pos) {
+  if (rot && rot.length === 9) {
+    const m = new THREE.Matrix4();
+    m.set(rot[0], rot[3], rot[6], pos[0], rot[1], rot[4], rot[7], pos[1], rot[2], rot[5], rot[8], pos[2], 0, 0, 0, 1);
+    m.decompose(obj.position, obj.quaternion, obj.scale);
+  } else obj.position.set(pos[0], pos[1], pos[2]);
+}
+
+let shade = null;
+const shadeMat = () => shade || (shade = new THREE.MeshBasicMaterial({
+  color: 0x000000, transparent: true, opacity: 0.35, depthWrite: false, side: THREE.DoubleSide,
+  polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));
+
 // The last few levels read are kept (several thousand triangles each). What is kept is the shapes and pictures only: each
 // view puts up its own copy. One copy for all moved out of the Animations tab's view when the Cutscenes tab drew the same
 // level, and the box stayed ticked with no map there (the user's report, 2026-12-16).
 const maps = new Map();
 async function levelModel(place, redraw) {
   const all = await Promise.all([place, ...(place.also || [])].map((p) => readLevel(p, redraw)));
-  const group = new THREE.Group(), zones = new Map();
+  const group = new THREE.Group(), zones = new Map(), whole = new Map();
+  // a thing's broken state (crack02.. with a clip of its own: the mansion roof's gate) is there but not seen until the
+  // show moves it; then its unbroken self (crack01 .. of the same name) goes. A piece of two bones (the mansion's chair:
+  // its seat on joint2) is skinned: the show's 9 values turn both.
+  const base = (n) => (n.toLowerCase().match(/crack0\d(.*?)(?:_anim)?_\d+$/) || [])[1] || null;
   for (const l of all) {
     for (const p of l.parts) {
-      const mesh = new THREE.Mesh(p.geo, p.mats);
+      let mesh, bones = null;
+      const sk = p.anim?.kind === 'skinned' && p.anim.skin?.bones?.length === 2 && p.anim.vertex_bones;
+      if (sk && p.anim.vertex_bones.length === p.geo.attributes.position.count) {
+        const n = p.geo.attributes.position.count, idx = new Uint16Array(n * 4), w = new Float32Array(n * 4);
+        for (let i = 0; i < n; i++) { idx[i * 4] = p.anim.vertex_bones[i] ? 1 : 0; w[i * 4] = 1; }
+        p.geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(idx, 4));
+        p.geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(w, 4));
+        const root = new THREE.Bone(), j2 = new THREE.Bone();
+        root.add(j2);
+        root.position.set(...p.anim.skin.bones[0].local);
+        j2.position.set(...p.anim.skin.bones[1].local);
+        mesh = new THREE.SkinnedMesh(p.geo, p.mats);
+        mesh.add(root);
+        mesh.updateMatrixWorld(true);
+        mesh.bind(new THREE.Skeleton([root, j2]));
+        bones = [root, j2];
+      } else mesh = new THREE.Mesh(p.geo, p.mats);
       mesh.renderOrder = p.order;
       group.add(mesh);
-      if (/anim/i.test(p.name)) zones.set(p.name.toLowerCase(), { mesh, pivot: p.pivot });
+      if (p.spots && !bones) {
+        p.spots.spots.forEach((s, k) => {
+          let to = mesh;
+          if (k > 0 || !p.spots.original) {
+            to = new THREE.Mesh(p.geo, p.mats);
+            to.renderOrder = p.order;
+            group.add(to);
+          }
+          placeAt(to, s.rot, s.pos);
+        });
+      }
+      const broken = /crack0[2-9]/i.test(p.name);
+      if (broken) mesh.visible = false;
+      else if (/crack01/i.test(p.name) && base(p.name)) {
+        const b = base(p.name);
+        whole.has(b) ? whole.get(b).push(mesh) : whole.set(b, [mesh]);
+      }
+      if (/anim/i.test(p.name)) zones.set(p.name.toLowerCase(), { mesh, pivot: p.pivot, bones, broken, base: base(p.name) });
     }
   }
-  return { group, zones, count: group.children.length };
+  return { group, zones, whole, count: group.children.length };
 }
 
 async function readLevel(place, redraw) {
@@ -194,7 +247,7 @@ async function readLevel(place, redraw) {
   };
   for (const m of g.meshes) {
     const name = m.name || '';
-    if (/crack0[2-9]/i.test(name) || (only && !only.test(name))) continue;      // a thing's broken states are not there yet
+    if ((/crack0[2-9]/i.test(name) && !/anim/i.test(name)) || (only && !only.test(name))) continue;   // broken states: only those a clip moves
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(m.positions, 3));
     const lit = !!m.lit && m.colors?.length === m.positions.length;
@@ -203,11 +256,34 @@ async function readLevel(place, redraw) {
     if (uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(m.uvs, 2));
     geo.setIndex(m.indices);
     const runs = m.groups?.length ? m.groups : [{ start: 0, count: m.indices.length, texture: m.texture }];
+    // a shadow of no picture and no light (Tombstone's zone_alpha_02_barShadows, Fort Mercer's zone_churchShade): the
+    // game lays it dark and see-through; as a white plain surface it was a white shadow (the user, 2026-12-17)
+    const flatShade = !m.second_pass && !lit && /shad/i.test(name) && runs.every((p) => p.texture == null);
     const list = runs.map((p, i) => {
       geo.addGroup(p.start, p.count, i);
-      return mat(uv ? p.texture ?? null : null, !!m.second_pass, lit, p.colour, p.faint);
+      return flatShade ? shadeMat() : mat(uv ? p.texture ?? null : null, !!m.second_pass, lit, p.colour, p.faint);
     });
-    parts.push({ name, geo, mats: list, order: m.second_pass ? 1 : 0, pivot: m.anim?.pivot || null });
+    parts.push({ name, geo, mats: list, order: m.second_pass || flatShade ? 1 : 0, pivot: m.anim?.pivot || null, anim: m.anim || null,
+                 chunk: m.chunk });
+  }
+  // pieces the level keeps at the world's origin and places with its nodes (Ranch's junk and glass, the Bridge's
+  // cannons, Coach's stagecoach): moved where the nodes put them, copies for the others -- as the 3D editor does
+  // (app.js addInstanceCopies). Drawn at the origin, they stood in a pile at 0,0 in every cutscene (the user, 2026-12-17).
+  if (!place.set) {
+    try {
+      const lv = await (await fetch('/api/level?' + q)).json();
+      const moved = (n) => Math.hypot(...(n.pos || [0, 0, 0])) > 1e-6;
+      const ofNode = (n) => { const r = n.props?.resourceIndex; return r == null || r === '' ? null : Math.round(+r) - 1; };
+      const authored = new Set((lv.nodes || []).filter((n) => !moved(n)).map(ofNode).filter((c) => c != null));
+      const at = new Map();
+      for (const n of lv.nodes || []) {
+        const c = ofNode(n);
+        if (c == null || !moved(n)) continue;
+        if (!at.has(c)) at.set(c, { original: !authored.has(c), spots: [] });
+        at.get(c).spots.push({ rot: n.rot, pos: n.pos });
+      }
+      for (const p of parts) p.spots = at.get(p.chunk) || null;
+    } catch { /* drawn as stored */ }
   }
   const out = { parts };
   maps.set(key, out);
@@ -232,7 +308,7 @@ export class PupLayer {
 
   // the cast changed: those who are still the same stay, the others are read anew
   async recast(d, data) {
-    const sig = (t) => [t.name, t.kind, t.code, t.actor, t.floats, t.of].join('|'), now = new Map(d.tracks.map((t) => [sig(t), t]));
+    const sig = (t) => [t.name, t.kind, t.code, t.head, t.actor, t.floats, t.of].join('|'), now = new Map(d.tracks.map((t) => [sig(t), t]));
     for (const kind of ['people', 'things']) {
       if (!this[kind]) continue;
       const stay = [];
@@ -302,6 +378,11 @@ export class PupLayer {
     };
     await Promise.all([get('people', person, (t) => t.kind === 'character' && t.code),
                        get('things', thing, (t) => t.kind === 'prop')]);
+    if (this.want.things && !this.fxAsked) {               // its effects go with the weapons and things (showfx.js)
+      this.fxAsked = true;
+      const fx = await loadFx(this);
+      if (this.gone) fx?.dispose(); else { this.fx = fx; this.pose(this.k || 0); this.redraw?.(); }
+    }
     if (this.want.map && !this.level && (this.d.place?.archive || this.d.place?.set)) {
       this.level = await levelModel(this.d.place, this.redraw);
       if (this.gone) return;
@@ -315,6 +396,7 @@ export class PupLayer {
     this.k = k = Math.max(0, Math.min(this.frames - 1, k));
     const base = k * this.d.stride, shot = this.shotAt(k);
     const shown = new Set(this.d.shots.length ? this.d.shots[shot].shown : this.d.tracks.map((t) => t.name));
+    this.fx?.pose(k, this.want.things);
     for (const kind of ['people', 'things']) {
       for (const a of this[kind] || []) {
         a.group.visible = this.want[kind] && shown.has(a.track.name) && a.track.name !== this.except;
@@ -332,6 +414,24 @@ export class PupLayer {
         const z = this.level.zones.get((t.actor || '').toLowerCase());
         if (!z?.pivot) continue;
         const o = base + t.offset, a = this.data;
+        if (z.broken) {                                   // seen from the frame the show first moves it (the blast)
+          if (z.from == null || z.fromOf !== this.d) {
+            z.fromOf = this.d;
+            const stride = this.d.stride, n = Math.floor(a.length / stride), t0 = t.offset;
+            z.from = n;
+            for (let f = 1; f < n; f++)
+              if ([0, 1, 2, 3, 4, 5].some((k) => Math.abs(a[f * stride + t0 + k] - a[t0 + k]) > 1e-3)) { z.from = f; break; }
+          }
+          const on = base / this.d.stride >= z.from;
+          z.mesh.visible = on;
+          for (const w of this.level.whole.get(z.base) || []) w.visible = !on;
+        }
+        if (z.bones && t.floats >= 9) {                   // two bones: the root where the show has it, the second turned on it
+          z.bones[0].position.set(a[o], a[o + 1], a[o + 2]);
+          z.bones[0].rotation.set(a[o + 3], a[o + 4], a[o + 5], 'YZX');
+          z.bones[1].rotation.set(a[o + 6], a[o + 7], a[o + 8], 'YZX');
+          continue;
+        }
         z.mesh.rotation.set(a[o + 3], a[o + 4], a[o + 5], 'YZX');
         this.off.set(...z.pivot).applyEuler(z.mesh.rotation);
         z.mesh.position.set(a[o] - this.off.x, a[o + 1] - this.off.y, a[o + 2] - this.off.z);
@@ -378,6 +478,7 @@ export class PupLayer {
 
   dispose() {
     this.gone = true;
+    this.fx?.dispose();
     this.group.removeFromParent();
     for (const a of [...(this.people || []), ...(this.things || [])]) a.dispose();
   }

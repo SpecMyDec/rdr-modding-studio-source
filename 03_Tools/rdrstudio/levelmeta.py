@@ -412,6 +412,220 @@ def tiles(game, archive):
     return out
 
 
+def parse_track(raw):
+    """A track level's .til (`Tiles { palette }  Map { sets N, then per set: size M, Random R, M names }`) ->
+    {tiles: [names], sets: [{random, pieces}]}, or None when it is not one (a piece's own .til lists attached zones)."""
+    t = raw.decode("latin-1")
+    blocks = {label: body for label, body in _blocks(t)}
+    if "Map" not in blocks:
+        return None
+    tiles_ = [l.split()[0] for l in blocks.get("Tiles", "").splitlines() if l.strip()]
+    sets, cur = [], None
+    for line in blocks["Map"].splitlines():
+        p = line.split()
+        if not p or p[0] == "sets":
+            continue
+        if p[0] == "size":
+            cur = dict(random=0, pieces=[])
+            sets.append(cur)
+        elif p[0] == "Random" and cur is not None:
+            cur["random"] = int(p[1])
+        elif cur is not None:
+            cur["pieces"].append(p[0])
+    return dict(tiles=tiles_, sets=sets)
+
+
+def track_text(raw, sets):
+    """The .til with its Map's sets replaced, everything before and after the block kept as it was. The game's own
+    files come back byte for byte."""
+    t = raw.decode("latin-1")
+    m = re.search(r"(?m)^[ \t]*Map[^\n]*\n[ \t]*\{[^\n]*\n", t)
+    end = t.index("}", m.end())
+    end = t.rfind("\n", 0, end) + 1
+    nl = "\r\n" if "\r\n" in t else "\n"
+    body = t[m.end():end]
+    f = re.search(r"(?m)^([ \t]*)sets[ \t]+\d+([ \t]*)\r?$", body)
+    ind, tail = (f.group(1), f.group(2)) if f else ("", "")
+    n = re.search(r"(?m)^([ \t]*)(?!sets\b|size\b|Random\b)\S+([ \t]*)\r?$", body)
+    nind, ntail = (n.group(1), n.group(2)) if n else (ind, tail)
+    out = "%ssets %d%s%s" % (ind, len(sets), tail, nl)
+    for st in sets:
+        out += "%ssize %d%s%s%sRandom %d%s%s" % (ind, len(st["pieces"]), tail, nl, ind, st["random"], tail, nl)
+        out += "".join(nind + p + ntail + nl for p in st["pieces"])
+    return (t[:m.end()] + out + t[end:]).encode("latin-1")
+
+
+def check_track(sets, tiles_):
+    """-> what is wrong with these sets (the game would stop or leave a hole), or None. A set's first piece is laid
+    once on the way in and its last once on the way out (it is the next set's first: the same piece); the ones between
+    loop, so each set needs at least one between."""
+    have = {x.lower() for x in tiles_}
+    if not sets:
+        return "a track needs at least one set"
+    for k, st in enumerate(sets):
+        if st["random"] not in (0, 1, 2):
+            return "set %d: the order is 0 (as listed), 1 (random) or 2 (random, no repeats close together)" % (k + 1)
+        if len(st["pieces"]) < 3:
+            return "set %d: an entry piece, at least one between and an exit piece (3 or more)" % (k + 1)
+        for p in st["pieces"]:
+            if p.lower() not in have:
+                return "set %d: %s is not one of this level's pieces" % (k + 1, p)
+        if st["random"] == 2 and len({p.lower() for p in st["pieces"][1:-1]}) < 5:
+            return ("set %d: with no repeats the game picks a piece that is not laid out now, and five are at a time: "
+                    "it needs at least 5 different pieces between its first and last" % (k + 1))
+        if k and st["pieces"][0].lower() != sets[k - 1]["pieces"][-1].lower():
+            return "set %d starts with %s, but set %d ends with %s: they are the same piece in the track (the seam)" % (
+                k + 1, st["pieces"][0], k, sets[k - 1]["pieces"][-1])
+    return None
+
+
+def speeds_text(raw, values):
+    """The .znv with the given numbers ({key: number}) -- keys the file has only; its layout kept."""
+    t = raw.decode("latin-1")
+    for key, v in values.items():
+        t, n = re.subn(r"(?m)^([ \t]*%s[ \t]+)-?[\d.]+" % re.escape(key), lambda m: m.group(1) + "%f" % float(v), t, count=1)
+        if not n:
+            raise ValueError("%s is not in this level's speed file" % key)
+    return t.encode("latin-1")
+
+
+SPEED_KEYS = ("Velocity0", "Velocity1", "VelApproachRate")
+
+
+def track(game, archive):
+    """What the Track window edits: {file, tiles, sets, speed_file, speeds: {key: number}}, or None (no track)."""
+    for fn in _find(game, archive, ".til"):
+        raw = _raw(game, archive, fn)
+        d = parse_track(raw) if raw else None
+        if not d:
+            continue
+        out = dict(file=fn, speed_file=None, speeds={}, **d)
+        for zn in _find(game, archive, ".znv"):
+            txt = _text(game, archive, zn) or ""
+            got = {k: float(m.group(1)) for k in SPEED_KEYS for m in [re.search(r"(?m)^\s*%s\s+(-?[\d.]+)" % k, txt)] if m}
+            if got:
+                out.update(speed_file=zn, speeds=got)
+                break
+        return out
+    return None
+
+
+def piece_copy(files, piece, new):
+    """A track piece's own files ({name: bytes}, every <piece>.* / <piece>_*) under another name: `lvl_x_tile_tgh12` ->
+    `lvl_x_tile_mine1`, its short name (tgh12) changed in the file names and in every zone, bound, line and box name
+    in them, so the copy has seams, rails and collision of its own. Its attached zones stay with the original (a zone
+    rides one piece). -> {new name: bytes}."""
+    short, nshort = piece.split("_tile_")[-1], new.split("_tile_")[-1]
+    out = {}
+    for name, data in files.items():
+        low = name.lower()
+        if not (low.startswith(piece.lower() + ".") or low.startswith(piece.lower() + "_")) or low.endswith(".til"):
+            continue
+        nm = new.lower() + low[len(piece):]
+        if low.endswith((".rsc", ".xrsc")):
+            out[nm] = data
+            continue
+        t = data.decode("latin-1")
+        out[nm] = re.sub(r"(?<![a-zA-Z0-9])%s(?![0-9])" % re.escape(short), nshort, t, flags=re.I).encode("latin-1")
+    return out
+
+
+def tile_attachments(game, archive):
+    """{tile module (lowercase): {file, zones}} -- a track piece's own `<tile>.til`: `NumAttachedZones N { names }`,
+    zones from other files the track manager carries with that piece (read from the game 2026-12-18: its loader
+    0x193388 reads it after the piece's .znes/.bnds/.lnes). Railroaded: the breakable fence posts of tgh10..16."""
+    out = {}
+    for fn in _find(game, archive, ".til"):
+        txt = _text(game, archive, fn)
+        if not txt or not re.match(r"\s*NumAttachedZones\b", txt):
+            continue
+        names = [l.strip() for l in txt.split("{", 1)[-1].split("}", 1)[0].splitlines() if l.strip()]
+        out[fn.lower()[:-4]] = dict(file=fn, zones=names)
+    return out
+
+
+def attachments_text(names):
+    """A track piece's .til from its attached zone names (the game's own layout: tab-indented, CRLF)."""
+    body = "".join("\t%s\r\n" % n for n in names)
+    return ("NumAttachedZones %d\r\n{\r\n%s}\r\n" % (len(names), body)).encode("ascii")
+
+
+CAR_LISTS = ("NumDamageZones", "NumWindows", "NumZoneGuns")
+
+
+def train_cars(game, archive):
+    """{car module (lowercase): {file, driver, lists{NumDamageZones/NumWindows/NumZoneGuns: [short names]}, count}} --
+    each TrainCar .veh (read from the PS2 game 2026-12-18: reader 0x45D950 takes TrainCar, Driver?, NumBounds,
+    NumDamageZones?, NumWindows?, NumZoneGuns? IN THAT ORDER, a missing optional one skipped). At level start the
+    train manager (0x45DF40) looks every listed name up as zone_<name>_<NN>, NN = which copy of this car in the
+    train (01 for the first), and links that zone to the car; a name with no such zone makes the game LOOP FOREVER
+    (0x45E0A8). count = how many copies of the car the .trn has."""
+    counts = {}
+    for t in consist(game, archive):
+        for c in t["cars"]:
+            counts[c["name"].lower()] = counts.get(c["name"].lower(), 0) + 1
+    out = {}
+    for fn in _find(game, archive, ".veh"):
+        raw = _raw(game, archive, fn)
+        car = parse_car(raw) if raw else None
+        if car is None:
+            continue
+        mod = fn.lower()[:-4]
+        out[mod] = dict(file=fn, driver=car["driver"], lists=car["lists"], count=counts.get(mod, 0))
+    return out
+
+
+def _raw(game, archive, name):
+    t = _text(game, archive, name)
+    return t.encode("latin-1") if isinstance(t, str) else t
+
+
+def parse_car(raw):
+    """A TrainCar .veh's Driver and three zone lists (None for any other .veh, e.g. the stagecoach's RailVehicle)."""
+    t = raw.decode("latin-1") if isinstance(raw, (bytes, bytearray)) else raw
+    if not t.lstrip().startswith("TrainCar"):
+        return None
+    m = re.search(r"^Driver[ \t]+(\S+)", t, re.M)
+    lists = {}
+    for k in CAR_LISTS:
+        mk = re.search(k + r"[ \t]+(\d+)[^\n]*\n\{(.*?)\}", t, re.S)
+        lists[k] = [l.strip() for l in mk.group(2).split("\n") if l.strip()] if mk else []
+    return dict(driver=m.group(1) if m else None, lists=lists)
+
+
+def car_text(raw, lists):
+    """raw .veh with the given zone lists ({key: [names]}, a key left out = unchanged) rewritten in the game's own
+    layout; every other byte kept (writing a car's lists back unchanged gives all 51 of the game's TrainCar .veh
+    files byte for byte). A list the file lacks is added after the ones the game reads before it."""
+    t = raw.decode("latin-1") if isinstance(raw, (bytes, bytearray)) else raw
+    nl = "\r\n" if "\r\n" in t else "\n"
+    for k in CAR_LISTS:
+        names = lists.get(k)
+        if names is None:
+            continue
+        mk = re.search(k + r"[ \t]+(\d+)([^\n]*\n)\{(.*?)\}", t, re.S)
+        if mk:
+            lines = [l for l in mk.group(3).split("\n") if l.strip()]
+            ind = re.match(r"[ \t]*", lines[0]).group(0) if lines else ""
+            new = "%s %d%s{%s%s}" % (k, len(names), mk.group(2), nl, "".join(ind + n + nl for n in names))
+            t = t[:mk.start()] + new + t[mk.end():]
+        elif names:
+            block = "%s %d%s{%s%s}%s" % (k, len(names), nl, nl, "".join(n + nl for n in names), nl)
+            pos = None
+            for a in reversed(CAR_LISTS[:CAR_LISTS.index(k)]):
+                ma = re.search(a + r"[ \t]+\d+[^\n]*\n\{.*?\}[^\n]*\n?", t, re.S)
+                if ma:
+                    pos = ma.end()
+                    break
+            if pos is None:
+                mb = re.search(r"NumBounds[^\n]*\n\{.*?\n\}[^\n]*\n?", t, re.S)
+                pos = mb.end() if mb else len(t)
+            if pos > 0 and not t[:pos].endswith("\n"):
+                block = nl + block
+            t = t[:pos] + block + t[pos:]
+    return t.encode("latin-1")
+
+
 def train_speed(game, archive):
     """`.znv`: how fast the world moves past a train level."""
     for fn in _find(game, archive, ".znv"):
@@ -555,6 +769,7 @@ def frames(game, archive, level):
 
     lens = module_lengths(level)
     seams = seam_deltas(level)          # preferred: exact, and in three axes
+    attach = tile_attachments(game, archive)
     out = []
 
     for ti, t in enumerate(tl):
@@ -579,8 +794,11 @@ def frames(game, archive, level):
                 derived_from = "its rail-spline length"
             set_i = slot // t["per_set"] if t["per_set"] else 0
             in_set = slot % t["per_set"] if t["per_set"] else slot
-            # The last `random_tail` slots of a set may be swapped at runtime.
-            maybe = t["per_set"] and in_set >= t["per_set"] - t["random_tail"]
+            # Random (read from the game, 2026-12-18; the track manager's picker 0x198348): 0 = in order; 1 = a random
+            # middle entry of the set each time; 2 = a random middle entry not laid out now (no repeats). A set's
+            # first and last entries are its fixed entry and exit pieces (the last is the next set's first, the seam).
+            maybe = bool(t["random_tail"]) and t["per_set"] and 0 < in_set < t["per_set"] - 1
+            attached = (attach or {}).get(name.lower(), {}).get("zones", [])
             out.append(dict(
                 id="tile:%d:%d" % (ti, slot),
                 kind="tile", label="%s · slot %d of %d" % (name, slot + 1,
@@ -597,8 +815,10 @@ def frames(game, archive, level):
                        % (derived_from, length,
                           ", climbing %.1f m" % step[1] if abs(step[1]) > 0.5
                           else "",
-                          " — this slot is inside the Random tail, so the game "
-                          "may substitute another tile at runtime" if maybe else "")),
+                          " — the set is Random: the game picks a middle piece of the set at random here"
+                          if maybe else "")),
+                # zones from other files that ride this piece (its own <tile>.til, NumAttachedZones)
+                attached=list(attached),
             ))
             px += step[0]
             py += step[1]
@@ -780,6 +1000,9 @@ def everything(game, archive, level=None):
         spawn_groups=spawn_points(game, archive),
         consist=consist(game, archive),
         tiles=tiles(game, archive),
+        tile_attached=tile_attachments(game, archive),
+        train_cars=train_cars(game, archive),
+        track=track(game, archive),
         speed=train_speed(game, archive),
         frames=(frames(game, archive, level) if level is not None else []),
         ropes=ropes(game, archive),

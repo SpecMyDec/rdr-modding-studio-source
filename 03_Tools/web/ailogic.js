@@ -1232,6 +1232,9 @@ export function init(bridge) {
   window.addEventListener('keydown', (e) => {
     if (e.altKey && e.key === 'ArrowLeft' && inAi()) { e.preventDefault(); navBack(); }
   });
+  // other pages open a file here (the 3D editor's Real spawns: "when they appear", 2026-12-18)
+  A.openStateFile = async (arc, name) => { if (A.showTab) A.showTab('ailogic'); await EDITORS.logic.show(arc, name); };
+  A.openActionFile = async (arc, name) => { if (A.showTab) A.showTab('aiaction'); await EDITORS.action.show(arc, name); };
   onPanel((panel) => {
     CUR_PANEL = panel;
     if (panel === 'ailogic') EDITORS.logic.initPanel();

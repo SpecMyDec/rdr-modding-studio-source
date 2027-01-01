@@ -396,6 +396,32 @@ def path_segments(text):
     return out
 
 
+def cut_paths(text, tris):
+    """A path file's text with every stretch that runs into the collision triangles (a machine set down on it) taken
+    out; the rest of its line stays, as one line or two. -> (text, stretches taken out)."""
+    g = _Grid(tris)
+    off = lambda p: tuple(float(v) for v in p)
+    lines, cut = [], 0
+    run = []
+    for a, b, _jump in path_segments(text):
+        if run and run[-1] != a:
+            lines.append(run)
+            run = []
+        if any(g.blocked((a[0], a[1] + h, a[2]), (b[0], b[1] + h, b[2])) for h in (0.4, 1.0)):
+            cut += 1
+            if len(run) > 1:
+                lines.append(run)
+            run = []
+            continue
+        run = run or [off(a)]
+        run.append(off(b))
+    if len(run) > 1:
+        lines.append(run)
+    if not cut:
+        return text, 0
+    return rewrite_paths(text, lines, replace=True, prefix="line_navPath_keep")[0], cut
+
+
 MERGE = 0.11           # metres: points this near on every axis are one point of the graph
 
 
@@ -500,3 +526,247 @@ def fit_nav(files):
             notes.append('%s: its AI nav graph held %s segments / points, its path file %s: made again from the path '
                          'file (the game froze as the AI started)' % (stem, nav_counts(have), nav_counts(nav)))
     return notes
+
+
+# ---- the AI's rooms and the view file (2026-12-27)
+#
+# The game finds a character's way from its ROOM (a box_AIROOM_ box, by its feet): record i of lvl_<x>_view belongs to
+# room i -- a grid over the box, each cell naming the path points a character standing there starts from. A level without
+# them has no way anywhere: every zombie out of a straight line to the player stood still (the Mansion, 2026-12-26). The
+# file is the same on both consoles, but for the bundle's padding.
+
+ROOM_RE = r'(?m)^Box\s+(box_AIROOM_(?!Low_placeholder_)\S+)\s*\{'
+OUR_ROOM = 'box_AIROOM_High_svroom%02d_01'
+
+
+def room_boxes(text):
+    """[(name, centre, (width, height, depth), plain)] of a .bxes text's AI rooms (no placeholders); plain: not turned."""
+    import re
+    out = []
+    for m in re.finditer(ROOM_RE, text):
+        blk = text[m.end():].split('Box ', 1)[0]
+        size = [re.search(r'\b%s\s+(\S+)' % k, blk) for k in ('width', 'height', 'depth')]
+        mat = re.search(r'matrix\s*\{([^}]*)\}', blk)
+        v = [float(x) for x in mat.group(1).split()] if mat else []
+        if len(v) < 12 or not all(size):
+            continue
+        plain = all(abs(v[i] - (1.0 if i in (0, 4, 8) else 0.0)) < 1e-4 for i in range(9))
+        out.append((m.group(1), tuple(v[9:12]), tuple(float(x.group(1)) for x in size), plain))
+    return out
+
+
+def view_rooms(view):
+    """(records, highest path point named) of a view bundle, or None."""
+    import struct
+    try:
+        if view[12:16] != b'RSV0':
+            return None
+        base = struct.unpack_from('<I', view, 8)[0]
+        n, at, top = struct.unpack_from('<I', view, base)[0], base + 4, -1
+        for _i in range(n):
+            _x, _y, _z, ptr, count, cap = struct.unpack_from('<3fIHH', view, at)
+            for q in struct.unpack_from('<%dI' % count, view, base + ptr):
+                k = struct.unpack_from('<H', view, base + q)[0]
+                if k != 0xFFFF:
+                    top = max(top, k)
+            at = base + ptr + 4 * max(count, cap)
+        return n, top
+    except struct.error:
+        return None
+
+
+def nav_points(nav):
+    import struct
+    _eo, _ne, _ce, no, nn, _cn = struct.unpack_from('<I2HI2H', nav, 0x80)
+    return [struct.unpack_from('<3f', nav, 0x80 + no + 16 * i) for i in range(nn)]
+
+
+def build_view(records):
+    """The view bundle (PS2 .rsc bytes; xbox_nav pads it for the Xbox) of [(cells along x, along z, [path point of each
+    cell, row after row along z, or 0xFFFF])]."""
+    import struct
+    at = 4 + sum(0x14 + 4 * len(g) for _x, _z, g in records)
+    at = (at + 15) & ~15
+    used = sorted({k for _x, _z, g in records for k in g})
+    where = {k: at + 12 * i for i, k in enumerate(used)}
+    b = bytearray(struct.pack('<I', len(records)))
+    for nx, nz, g in records:
+        b += struct.pack('<3fIHH', nx, 0, nz, len(b) + 0x14, len(g), len(g))
+        b += struct.pack('<%dI' % len(g), *[where[k] for k in g])
+    b += bytes(at - len(b))
+    for k in used:
+        b += struct.pack('<HHIHH', k, 0, 0, 0, 0)
+    b += bytes(-len(b) % 16)
+    head = bytearray(0x80)
+    struct.pack_into('<4sII4sI', head, 0, b'RSC0', 1, 0x80, b'RSV0', 0x80 + len(b))
+    return bytes(head + b)
+
+
+def pad_view(view, xbox):
+    """A view bundle padded as this console's (the Xbox: a multiple of 0x80), its size word too."""
+    import struct
+    size = struct.unpack_from('<I', view, 16)[0]
+    out = bytearray(view[:size]) if size <= len(view) else bytearray(view)
+    step = 0x80 if xbox else 16
+    out += bytes(-len(out) % step)
+    struct.pack_into('<I', out, 16, len(out))
+    return bytes(out)
+
+
+def _reach(tris, points, margin=4.0):
+    """{(i, j, layer): (x, y, z)} of the ground a metre apart round the path points, and {the same: the path point nearest
+    on foot} for all of it that can be walked to from one."""
+    from collections import deque
+    g = _Grid(tris, 2.0)
+    x0, z0 = min(p[0] for p in points) - margin, min(p[2] for p in points) - margin
+    x1, z1 = max(p[0] for p in points) + margin, max(p[2] for p in points) + margin
+    nodes, edges = _lattice(g, (x0, z0, x1, z1), 1.0, 1.7, 0.6, 1.2)
+    adj = {}
+    for a, b in edges:
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    by = {}
+    for n in nodes:
+        by.setdefault(n[:2], []).append(n)
+    own, todo = {}, deque()
+    near = []
+    for k, p in enumerate(points):
+        i, j = int(round(p[0] - x0)), int(round(p[2] - z0))
+        for n in (n for di in (-1, 0, 1) for dj in (-1, 0, 1) for n in by.get((i + di, j + dj), ())):
+            q = nodes[n]
+            if abs(q[1] - p[1]) < 0.8:
+                near.append((math.dist(p, q), k, n))
+    for _d, k, n in sorted(near):
+        if n not in own:
+            own[n] = k
+            todo.append(n)
+    while todo:
+        n = todo.popleft()
+        for o in adj.get(n, ()):
+            if o not in own:
+                own[o] = own[n]
+                todo.append(o)
+    return nodes, own
+
+
+def _floors(ys, cells):
+    """Heights (from, to) to cut the ground into rooms at, so that a room has one floor under any spot: [(low, high)]."""
+    lo, top, out = min(ys) - 0.7, max(ys), []
+    cuts = sorted(set(round(y, 1) for y in ys))
+    few = max(12, len(cells) // 200)
+    while len(out) < 7:
+        over = sorted(y for c in cells.values() for y in c[1:] if any(lo <= w < y for w in c))
+        over = [y for y in over if y >= lo]
+        if len(over) <= few:
+            break
+        # under the second floor, where the least ground is
+        hi = over[few]
+        spots = [h for h in cuts if hi - 1.6 <= h <= hi and h > lo + 1.0] or [hi]
+        cut = min(spots, key=lambda h: (sum(1 for y in ys if abs(y - h + 0.3) < 0.3), -h)) - 0.3
+        if cut <= lo + 0.5:
+            cut = hi - 0.3
+        out.append((lo, cut))
+        lo = cut
+    out.append((lo, max(top, lo) + 4.0))
+    return out
+
+
+def rooms_and_view(tris, nav, boxes=None, most=None):
+    """Rooms over all the ground the paths of a nav bundle reach, and their view. boxes: the level's own plain rooms to
+    use instead ([(name, centre, size)]). most: the bytes a view may have (the cells made bigger until it fits).
+    -> (the rooms' .bxes text or None for boxes, view bytes, [(name, share of its cells with a path point)])."""
+    points = nav_points(nav)
+    nodes, own = _reach(tris, points)
+    ground = [(nodes[n], k) for n, k in own.items()]
+    if not ground:
+        return None
+    rooms = []
+    if boxes:
+        for name, c, z in boxes:
+            rooms.append((name, c[0] - z[0] / 2, c[1] - z[1] / 2, c[2] - z[2] / 2, z[0], z[1], z[2]))
+    else:
+        cells = {}
+        for (i, j, _l), _k in own.items():
+            cells.setdefault((i, j), []).append(nodes[(i, j, _l)][1])
+        for c in cells.values():
+            c.sort()
+        for lo, hi in _floors([p[1] for p, _k in ground], cells):
+            on = [p for p, _k in ground if lo <= p[1] < hi]
+            if not on:
+                continue
+            x0, x1 = math.floor(min(p[0] for p in on)) - 1, math.ceil(max(p[0] for p in on)) + 1
+            z0, z1 = math.floor(min(p[2] for p in on)) - 1, math.ceil(max(p[2] for p in on)) + 1
+            nx, nz = max(1, math.ceil((x1 - x0) / 200.0)), max(1, math.ceil((z1 - z0) / 200.0))
+            for a in range(nx):
+                for b in range(nz):
+                    w, d = (x1 - x0) / nx, (z1 - z0) / nz
+                    rooms.append((OUR_ROOM % (len(rooms) + 1), x0 + a * w, lo, z0 + b * d, w, hi - lo, d))
+    cell = 1.0
+    while True:
+        records, told = [], []
+        for name, x, y, z, w, h, d in rooms:
+            nx, nz = max(1, int(round(w / cell))), max(1, int(round(d / cell)))
+            grid = {}
+            for p, k in ground:
+                if y - 0.05 <= p[1] < y + h and x - 2 <= p[0] <= x + w + 2 and z - 2 <= p[2] <= z + d + 2:
+                    grid.setdefault((int(math.floor(p[0] - x)), int(math.floor(p[2] - z))), []).append((p, k))
+            out = []
+            for j in range(nz):
+                for i in range(nx):
+                    cx, cz = x + (i + 0.5) * w / nx, z + (j + 0.5) * d / nz
+                    out.append(_nearest(grid, cx - x, cz - z, cx, cz))
+            records.append((nx, nz, out))
+            told.append((name, sum(1 for k in out if k != 0xFFFF) / float(len(out))))
+        view = build_view(records)
+        if most is None or len(view) <= most or cell > 6:
+            break
+        cell *= 1.25
+    text = None
+    if not boxes:
+        nl = '\r\n'
+        text = 'NumBoxes %d %s%s' % (len(rooms), nl, nl) + nl.join(nl.join([
+            'Box %s {' % name, '\twidth %f' % w, '\theight %f' % h, '\tdepth %f' % d, '\tmatrix', '\t{',
+            '\t\t1.000000\t0.000000\t0.000000', '\t\t0.000000\t1.000000\t0.000000',
+            '\t\t0.000000\t0.000000\t1.000000', '\t\t%f\t%f\t%f' % (x + w / 2, y + h / 2, z + d / 2),
+            '\t}', '\tattributes 0 {', '\t}', '}', '']) for name, x, y, z, w, h, d in rooms)
+    return text, view, told
+
+
+def _nearest(grid, gx, gz, cx, cz, far=12):
+    """The path point of the ground nearest (cx, cz): rings of metre cells round it, 12 m at most."""
+    i, j = int(math.floor(gx)), int(math.floor(gz))
+    best, d2 = 0xFFFF, None
+    for r in range(far + 1):
+        if d2 is not None and d2 <= (r - 1) ** 2:
+            break
+        ring = [(i, j)] if r == 0 else [(i + a, j + b) for a in range(-r, r + 1) for b in ((-r, r) if abs(a) < r else range(-r, r + 1))]
+        for c in ring:
+            for p, k in grid.get(c, ()):
+                v = (p[0] - cx) ** 2 + (p[2] - cz) ** 2
+                if (d2 is None or v < d2) and v < far * far:
+                    best, d2 = k, v
+    return best
+
+
+def move_view(view, was, now):
+    """A view's path points named by an older nav bundle's numbers, given the new one's (paths cut round a machine: the
+    points that stayed have other numbers; one that went: the nearest left). -> bytes"""
+    import struct
+    old, new = nav_points(was), nav_points(now)
+    if not new:
+        return view
+    at = {tuple(round(v, 2) for v in p): i for i, p in enumerate(new)}
+    to = [at.get(tuple(round(v, 2) for v in p)) for p in old]
+    to = [t if t is not None else min(range(len(new)), key=lambda i: math.dist(old[k], new[i])) for k, t in enumerate(to)]
+    out = bytearray(view)
+    base = struct.unpack_from('<I', view, 8)[0]
+    n, h, seen = struct.unpack_from('<I', view, base)[0], base + 4, set()
+    for _i in range(n):
+        ptr, count, cap = struct.unpack_from('<IHH', view, h + 12)
+        seen |= set(struct.unpack_from('<%dI' % count, view, base + ptr))
+        h = base + ptr + 4 * max(count, cap)
+    for q in seen:
+        k = struct.unpack_from('<H', view, base + q)[0]
+        if k < len(to):
+            struct.pack_into('<H', out, base + q, to[k])
+    return bytes(out)

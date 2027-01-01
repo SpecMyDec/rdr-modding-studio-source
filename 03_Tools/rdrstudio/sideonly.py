@@ -15,6 +15,7 @@ With Sync edits on, an edit goes to both at once (its entry, if any, dropped) an
 """
 from __future__ import annotations
 
+import time
 import json
 import os
 
@@ -59,7 +60,15 @@ class XboxLayer:
         tmp = self.idx + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as fh:
             json.dump(ents, fh, indent=1, sort_keys=True)
-        os.replace(tmp, self.idx)
+        # another program (a virus scan, the search index) may hold the file for a moment: Windows refuses the swap then, and
+        # a whole build stopped on it (2026-12-27)
+        for k in range(40):
+            try:
+                return os.replace(tmp, self.idx)
+            except PermissionError:
+                if k == 39:
+                    raise
+                time.sleep(0.05 + 0.01 * k)
 
     def path(self, key):
         return os.path.join(self.root, *key.split('/'))

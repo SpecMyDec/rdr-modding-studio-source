@@ -55,7 +55,7 @@ FORMAT = "rdrmodpack/1"
 # mods stay format 1, so they keep working in every Studio that has packs.
 FORMAT_CODE = "rdrmodpack/2"
 CODE_VERSION = 1
-STUDIO_VERSION = "2.5.0"
+STUDIO_VERSION = "2.6.0"
 GAME = "SLUS-20500"
 SUFFIX = ".rdrmodpack.zip"
 MAX_UNPACKED = 1 << 30
@@ -253,8 +253,10 @@ def read_pack(raw):
     try:
         manifest = json.loads(z.read("manifest.json").decode("utf-8"))
     except (KeyError, ValueError) as ex:
+        # a whole Mod (.rdrmod, Data Editor > Export Mod) renamed to .zip: the page imports it as one (2026-12-31)
+        whole = any(n == "mod.ini" or n.startswith("Settings/") for n in z.namelist())
         raise Refusal("bad_request", "That zip is not an RDR Modding Studio "
-                      "mod pack: no readable manifest.json.", "", str(ex))
+                      "mod pack: no readable manifest.json.", "", str(ex), **(dict(rdrmod=True) if whole else {}))
     if (not isinstance(manifest, dict)
             or manifest.get("format") not in (FORMAT, FORMAT_CODE)
             or not isinstance(manifest.get("files"), list)):

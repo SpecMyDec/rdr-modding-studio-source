@@ -12,6 +12,8 @@ const deg = (r) => (r * 180) / Math.PI, rad = (d) => (d * Math.PI) / 180;
 const round = (x, n = 100) => Math.round(x * n) / n;
 
 let choices = null;
+// a new animation added (Animations tab): the lists are read again (2026-12-18)
+window.addEventListener('rdr-clips-changed', () => { choices = null; });
 export async function getChoices() {
   if (!choices) {
     choices = (async () => {
@@ -109,13 +111,11 @@ export async function castPanel(ctx) {
       const models = { ...(d.models || {}), [t.name]: model };
       return store({ models });
     };
+    // one list: the weapons, then every other model of the game (the user: "Model should just show everything")
     const list = [...known].map(([m, n]) => [m, `${n.slice(0, 3).join(', ')}${n.length > 3 ? ' …' : ''}`, 'Weapons']);
-    if (!known.has(now)) list.unshift([now, now]);
-    host.append(label('Model', pick(list, now, set), 'What is drawn there'));
-    const free = Object.assign(el('input'), { value: now, style: 'flex:1;min-width:0' });
-    free.setAttribute('list', 'cutThingsList');
-    free.onchange = () => { if (c.things.includes(free.value)) set(free.value); else say(`The game has no model named ${free.value}.`); };
-    host.append(label('or any thing', free, 'Every model of the game: type to search'));
+    for (const m of c.things || []) if (!known.has(m)) list.push([m, m, 'Things']);
+    if (now && !list.some(([m]) => m === now)) list.unshift([now, now]);
+    host.append(label('Model', pick(list, now, set), 'What is drawn there: a weapon or any model of the game'));
     if (mine) {
       const who = [['', 'Stands where it is put'], ...d.tracks.filter((x) => x.kind === 'character' && x.floats).map((x) => [x.name, `In ${x.actor || x.name}'s hand`])];
       host.append(label('Where', pick(who, mine.hold?.who || '', (w) => added((e) => {
@@ -225,6 +225,37 @@ export function cameraPanel(ctx) {
     m.path = [...(m.path || []).filter((p) => p[0] !== ctx.frame()), [ctx.frame(), ctx.here()]].sort((p, q) => p[0] - q[0]);
   }), 'The camera passes here, with this view and lens, at the picture you are on. Two or more make its way'),
   btn('Stand still here', () => change((m) => { m.path = [[from, ctx.here()]]; }), 'For the whole shot the camera is where you are now'));
+  // the scene's own camera as points to change: where its way bends most, until the points follow it within 10 cm
+  // (the user, 2026-12-17: "edit the camera on its splines, edit the splines and the way the camera moves")
+  const cam = v.layer?.cam, camAt = (k) => { const o = k * d.stride + cam.offset; return Array.from(v.data.slice(o, o + 7)); };
+  const turnGap = (a, b) => Math.abs(((a - b + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
+  const keyFrames = () => {
+    const last = Math.min(to, v.frames - 1), keys = [from, last];
+    for (let n = 0; n < 24; n++) {
+      let worst = 0, at = -1;
+      for (let s = 0; s + 1 < keys.length; s++) {
+        const a = keys[s], b = keys[s + 1], p0 = camAt(a), p1 = camAt(b);
+        for (let k = a + 1; k < b; k++) {
+          const p = camAt(k), u = (k - a) / (b - a);
+          let e = 0;
+          for (let j = 0; j < 3; j++) e = Math.max(e, Math.abs(p[j] - (p0[j] + (p1[j] - p0[j]) * u)));
+          for (let j = 3; j < 6; j++) e = Math.max(e, 2 * turnGap(p[j], p0[j] + (p1[j] - p0[j]) * u));
+          if (e > worst) { worst = e; at = k; }
+        }
+      }
+      if (worst < 0.1 || at < 0) break;
+      keys.push(at);
+      keys.sort((x, y) => x - y);
+    }
+    return keys;
+  };
+  if (cam) row(btn('Points from the scene\'s camera', () => change((m) => {
+    m.path = keyFrames().map((k) => [k, camAt(k)]);
+    if (!m.curve) m.curve = 'smooth';
+  }), 'The shot\'s own camera made into points along its way: drag them in the view, change their times, add or take away'),
+  btn('A point on the way here', () => change((m) => {
+    m.path = [...(m.path || []).filter((p) => p[0] !== ctx.frame()), [ctx.frame(), camAt(ctx.frame())]].sort((p, q) => p[0] - q[0]);
+  }), 'A point where the scene\'s camera is at this picture (not your view): then drag it'));
 
   if (way?.path) {
     way.path.forEach((p, i) => {
@@ -247,6 +278,11 @@ export function cameraPanel(ctx) {
       box.append(label('Way', pick([['smooth', 'Smooth curve'], ['straight', 'Straight lines']], way.curve || 'smooth', (x) => change((m) => { m.curve = x; }))));
       box.append(label('Speed', pick([['times', 'By the points\' times'], ['even', 'Even all the way']], way.speed || 'times', (x) => change((m) => { m.speed = x; }))));
       box.append(tick(way.soft, 'Sets off and stops gently', (on) => change((m) => { if (on) m.soft = true; else delete m.soft; })));
+      const pace = Object.assign(el('input'), { type: 'range', min: -2, max: 2, step: 0.25, value: Math.log2(way.pace || 1), style: 'flex:1' });
+      const ps = el('span', 'muted', `${(way.pace || 1).toFixed(2).replace(/\.?0+$/, '')}×`);
+      pace.oninput = () => { ps.textContent = `${(2 ** +pace.value).toFixed(2).replace(/\.?0+$/, '')}×`; };
+      pace.onchange = () => change((m) => { const f = 2 ** +pace.value; if (Math.abs(f - 1) < 1e-3) delete m.pace; else m.pace = f; });
+      row(el('span', null, 'Speed along it'), pace, ps).title = 'How fast the camera goes along its way: faster, it waits at the last point; slower, it gets so far by the shot\'s end';
     }
   }
   const who = d.tracks.filter((t) => t.floats >= 6 && t.kind !== 'camera' && t.kind !== 'facial').map((t) => [t.name, t.kind === 'character' ? t.actor || t.name : t.name]);

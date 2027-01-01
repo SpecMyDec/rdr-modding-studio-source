@@ -133,6 +133,53 @@ def stock_char(s, archive):
         return ''
 
 
+def xbox_own(s, archive, name):
+    """The unedited Xbox game's file of that name in the level's archive, else in SWAT.DAT -> bytes or None."""
+    from .studio import _data_editor_for
+    de = _data_editor_for(s)
+    if de is None:
+        return None
+    key = ('xbox_own', id(de))
+    if key not in _cache:
+        from .dataeditor_more import more
+        _cache[key] = more(de)._xbox_game()
+    g = _cache[key]
+    if g is None:
+        return None
+    for a in (archive.lower(), 'swat.dat'):
+        data = g.get(a, name.lower())
+        if data is not None:
+            return data
+    return None
+
+
+def as_side(s, archive, name, text):
+    """A PS2-format text file of the mod (.lsh, .film) as the game picked reads it. The two games' load screens have
+    their own sky, sun and horizon colours, place for the name and film colours (2026-12-19: 30 of 35 levels), so with
+    Game: Xbox this is the Xbox's own file with the mod's changes laid over it, as the Xbox build makes it."""
+    try:
+        if text is None or not s._xbox_side():
+            return text
+        import modconvert as MC
+        stem, ext = name.rsplit('.', 1)
+        own = xbox_own(s, archive, stem + MC.EXT['.' + ext.lower()])
+        if own is None:
+            return text
+        clean = None
+        for a in (archive, 'SWAT.DAT'):
+            try:
+                clean = s.vanilla.archive(a).read(name)
+                break
+            except Exception:                                   # noqa: BLE001
+                continue
+        mine = text.encode('latin-1')
+        if clean is None or clean == mine:
+            return (own if clean is not None else mine).decode('latin-1')
+        return MC.merge_keys(clean, mine, own)[0].decode('latin-1')
+    except Exception:                                           # noqa: BLE001
+        return text
+
+
 def info(s, archive):
     name, text = read(s, archive)
     if not is_single_player(archive):
@@ -140,14 +187,15 @@ def info(s, archive):
                 'note': 'Only single player levels: a Showdown map keeps the game\'s own load screen.'}
     if text is None:
         return {'archive': archive, 'single': True, 'file': name, 'note': 'This level has no load screen file (.lsh).'}
+    shown = as_side(s, archive, name, text)        # the scene's numbers as the game picked has them
     char = re.search(r'^\s*CharacterDisplayName\s+(.+?)\s*$', text, re.M)
     return dict({'archive': archive, 'single': True, 'file': name, 'seconds': min_time(text),
-                 'show_length': show_length(text), 'max': MAX_SECONDS,
+                 'show_length': show_length(shown), 'max': MAX_SECONDS,
                  'character': char.group(1) if char else '', 'char_code': char_code(text),
                  'stock_char': stock_char(s, archive),
                  'presets': [{'code': c, 'name': p['name'], 'used': p['used']} for c, p in presets(s).items()],
-                 'lines': get_lines(text), 'max_lines': MAX_LINES},
-                **anim_info(s, text))
+                 'lines': get_lines(text), 'max_lines': MAX_LINES, 'extras': get_extras(text)},
+                **dict(anim_info(s, text), scene=scene_fields(shown)))
 
 
 def set_time(s, archive, seconds):
@@ -483,6 +531,11 @@ def _swat(s, name):
     (a character an earlier build put there), else the game's own."""
     from .studio import _data_editor_for
     de = _data_editor_for(s)
+    lay = _layer(s)
+    if lay is not None:                                         # Game: Xbox, Sync edits off: the Xbox's own (a new clip)
+        has, data = lay.read('SWAT.DAT', name)
+        if has and data is not None:
+            return data
     if de is not None:
         top = os.path.join(de.mods, 'swat.dat')
         if os.path.isdir(top):
@@ -501,6 +554,43 @@ def _swat(s, name):
     raise KeyError(name)
 
 
+def _layer(s):
+    """The Xbox's own layer (sideonly.XboxLayer) when Game: Xbox is picked, else None."""
+    try:
+        return s._xbox_layer() if s._xbox_side() else None
+    except Exception:                                           # noqa: BLE001
+        return None
+
+
+def _layer_swat_names(s):
+    """SWAT.DAT files only the Xbox's layer has (a new animation made with Game: Xbox and Sync edits off, 2026-12-18:
+    it never showed in the load screen's lists, not even after a build and a restart)."""
+    lay = _layer(s)
+    if lay is None:
+        return []
+    return [e['name'] for e in lay.entries().values()
+            if str(e.get('archive', '')).upper() == 'SWAT.DAT' and not e.get('gone') and e.get('name')]
+
+
+def _fresh(s):
+    """What the lists depend on that can change while the Studio runs: the working disc, the Xbox layer, new clips."""
+    from .studio import _data_editor_for
+    out = []
+    for p in (getattr(s, 'modded_path', None),):
+        try:
+            out.append(os.path.getmtime(p))
+        except (OSError, TypeError):
+            out.append(0)
+    lay = _layer(s)
+    out.append(lay.stamp() if lay is not None else '')
+    de = _data_editor_for(s)
+    try:
+        out.append(os.path.getmtime(os.path.join(de.home, 'new_anims.json')) if de is not None else 0)
+    except OSError:
+        out.append(0)
+    return tuple(out)
+
+
 def _mod_swat_names(s):
     from .studio import _data_editor_for
     de = _data_editor_for(s)
@@ -513,10 +603,10 @@ def _mod_swat_names(s):
     return out
 
 
-def _disc_names(disc):
+def _disc_names(disc, fresh=None):
     if disc is None:
         return []
-    key = ('names', id(disc))
+    key = ('names', id(disc), fresh)
     if key not in _cache:
         try:
             _cache[key] = [e.name for e in disc.archive('SWAT.DAT')]
@@ -530,8 +620,8 @@ def _swat_names(s):
     out, seen = [], set()
     # the working disc itself too (s.game): with Game: Xbox picked s.disc is the stock disc and the .dat folders, and a
     # character an earlier build put on the working disc (gbw) was missing from the list (2026-12-02)
-    for n in (_disc_names(getattr(s, 'vanilla', None)) + _disc_names(_working(s))
-              + _mod_swat_names(s)):
+    for n in (_disc_names(getattr(s, 'vanilla', None)) + _disc_names(_working(s), _fresh(s))
+              + _mod_swat_names(s) + _layer_swat_names(s)):
         if n.lower() not in seen:
             seen.add(n.lower())
             out.append(n)
@@ -645,7 +735,7 @@ def anim_skel(s, clip, channels=None):
 
 def anim_list(s):
     """Every human body clip in SWAT.DAT (and the mods folder's): [{name, skel, pose}] -- poses first."""
-    key = ('anims', id(_discs(s)), id(_working(s)), tuple(sorted(_mod_swat_names(s))))
+    key = ('anims', id(_discs(s)), id(_working(s)), tuple(sorted(_mod_swat_names(s))), _fresh(s))
     if key in _cache:
         return _cache[key]
     pl = poses(s)
@@ -808,7 +898,7 @@ def _channels(s, clip):
 
 def weapon_anim_list(s):
     """Every clip a weapon can play (6 or 9 channels): [{name, bones}] -- the load screen ones first."""
-    key = ('wanims', id(_discs(s)), id(_working(s)), tuple(sorted(_mod_swat_names(s))))
+    key = ('wanims', id(_discs(s)), id(_working(s)), tuple(sorted(_mod_swat_names(s))), _fresh(s))
     if key in _cache:
         return _cache[key]
     used = set()
@@ -843,10 +933,12 @@ def fitted_weapon(s, clip, wtype):
 
 
 def apply(s, archive, code=None, loop=None, end=None, name=None, own_pose=False, weapon=None, wanims=None,
-          pose_weapon=True, scene=None, lines=None, line_gap=0.0, line_scale=0.0):
+          pose_weapon=True, scene=None, lines=None, line_gap=0.0, line_scale=0.0, extras=None):
     """The level's load screen: any human character (code; own_pose: one of the game's seven with its own pose and
     weapon), any body animation as the loop / end, any name. A clip made for another skeleton is rebuilt for the
-    character's and added to the level's .dat folder with the .lsh (Sync puts them in the game). -> info."""
+    character's and added to the level's .dat folder with the .lsh (Sync puts them in the game). extras: {'chars':
+    [...], 'props': [...]} (get_extras' form): more characters and props (each character's clip fitted the same way).
+    -> info."""
     if not is_single_player(archive):
         raise ValueError('only single player levels have a load screen character')
     fname, text = read(s, archive)
@@ -915,6 +1007,24 @@ def apply(s, archive, code=None, loop=None, end=None, name=None, own_pose=False,
     out = set_keys(out, vals)
     if lines is not None:                                     # the extra lines under the name (2026-12-09)
         out = set_lines_text(out, lines, line_gap or 0.0, line_scale or 0.0)
+    if extras is not None:                                    # more characters and props (2026-12-18)
+        chars = []
+        for k, c in enumerate(extras.get('chars') or []):
+            ccode = str(c.get('code') or '').lower()
+            if not _human(skel_bones(s, char_skel(s, ccode) or '')):
+                raise ValueError('character %d: %s is not a character the load screen can show' % (k + 1, ccode))
+            use, files = fitted(s, base_clip(s, str(c.get('anim') or '')), ccode)
+            add.update(files)
+            chars.append(dict(c, code=ccode, anim=use))
+        who = [(vals.get('CharacterType') or _values(out).get('CharacterType') or '').lower()] + [c['code'] for c in chars]
+        for k, p in enumerate(extras.get('props') or []):      # a bone its owner has (the hand is wrist_r, not hand_r)
+            bone, owner = str(p.get('bone') or '').lower(), int(_f(p.get('owner')))
+            if bone and 0 <= owner < len(who):
+                have = [b.lower() for b in skel_bones(s, char_skel(s, who[owner]) or '') or []]
+                if have and bone not in have:
+                    raise ValueError('prop %d: %s has no bone %s (its hands are wrist_r and wrist_l, its head is head)'
+                                     % (k + 1, who[owner], bone))
+        out = set_extras_text(out, chars, extras.get('props') or [])
     # another character than the level's own: the level's own one's model loaded too (its player's face morphs)
     shown = (vals.get('CharacterType') or _values(out).get('CharacterType') or '').lower()
     own = stock_char(s, archive)
@@ -924,10 +1034,14 @@ def apply(s, archive, code=None, loop=None, end=None, name=None, own_pose=False,
     out = set_keep(out, '')
     label = 'Load screen: %s' % archive
     if add:
+        # 2026-12-19: through the side that is picked (doorwork._put: new files too). This always wrote the Xbox's way,
+        # so with Game: PS2 and Sync edits off a clip rebuilt for another skeleton, and the .lsh naming it, went into
+        # the Xbox's own files only and the PS2 kept the old load screen
+        from .doorwork import _put
         grp = s.journal.new_group()
         for fn, data in add.items():
-            s._xbox_write(archive, fn, data, label, grp)
-        s._xbox_write(archive, fname, out.encode('latin-1'), label, grp)
+            _put(s, archive, fn, data, label, grp)
+        _put(s, archive, fname, out.encode('latin-1'), label, grp)
     elif out != text:
         s.write(archive, fname, out.encode('latin-1'), label)
     return dict(info(s, archive), rebuilt=sorted(f for f in add if f.endswith('.anim')))
@@ -1019,3 +1133,330 @@ def scene_values(cur, scene):
         # whole numbers stay whole (Complexity, the toggles), the rest as the game writes them
         out[key] = ' \t'.join(v if '.' not in h else '%f' % float(v) for v, h in zip(vals, have))
     return out
+
+
+# ------------------------------------------------------------------------------- the load screen's sounds
+# (2026-12-18, asked: "change the sounds of load screens") A load screen sounds by its animations: each clip's .animsnd
+# is a list of keyframes, the frame and the sound -- Value the sound list (snd_<n>.csv: 0 the game's own, 100 the
+# level's reserved ones ...), Value2 its Code there (chr_load_a: list 0, 33/34 gun movement, 35 gun catch). Edited, a
+# load screen's clip is copied as "<clip>_snd" into the level's .dat folder with its own sounds (other levels keep theirs),
+# as a clip rebuilt for another skeleton is; one that is already the level's own copy gets its sounds changed in place.
+SOUND_SLOTS = (('CharacterAnimLoop', 'Character loop'), ('CharacterAnimLoopEnd', 'Character end'),
+               ('WeaponAnimLoopRH', 'Weapon loop'), ('WeaponAnimLoopEndRH', 'Weapon end'),
+               ('WeaponAnimLoopLH', 'Left weapon loop'), ('WeaponAnimLoopEndLH', 'Left weapon end'))
+SOUND_LISTS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 100)      # offered first; any other list can be typed
+
+
+def parse_animsnd(data):
+    """[{frame, list, code}] of an .animsnd."""
+    text = (data or b'').decode('latin-1') if isinstance(data, (bytes, bytearray)) else (data or '')
+
+    def row(key):
+        m = re.search(r'^\s*%s\s+([^\n]*)$' % key, text, re.M)
+        return [float(v) for v in m.group(1).split()] if m else []
+    fr, va, v2 = row('Frame'), row('Value'), row('Value2')
+    n = min(len(fr), len(va), len(v2))
+    return [{'frame': int(round(fr[i])), 'list': int(round(va[i])), 'code': int(round(v2[i]))} for i in range(n)]
+
+
+def write_animsnd(events):
+    """An .animsnd as the game's own are written."""
+    ev = sorted(({'frame': int(e['frame']), 'list': int(e['list']), 'code': int(e['code'])} for e in events),
+                key=lambda e: e['frame'])
+    if not ev:
+        return b'NumKeyframes 0\nanimsnd {\n  Frame \n  Value \n  Value2 \n}\n'
+    j = lambda vals: ' '.join(vals) + ' '
+    return ('NumKeyframes %d\nanimsnd {\n  Frame %s\n  Value %s\n  Value2 %s\n}\n' % (
+        len(ev), j(str(e['frame']) for e in ev), j('%f' % e['list'] for e in ev), j('%f' % e['code'] for e in ev))).encode()
+
+
+def sound_list(s, num):
+    """[{code, name, note, bd, index}] of one sound list (snd_<num>.csv, its PS2 rows; a code once, its first sound)."""
+    import csv
+    import io
+    try:
+        raw = _swat(s, 'snd_%02d.csv' % num if num < 10 else 'snd_%d.csv' % num)
+    except KeyError:
+        return []
+    idx = {}
+    try:
+        from .studio import _data_editor_for
+        de = _data_editor_for(s)
+        from .dataeditor_more import more as _more
+        idx = _more(de)._sound_index()['by_name'] if de is not None else {}
+    except Exception:                                           # noqa: BLE001
+        idx = {}
+    out, seen = [], set()
+    for f in csv.reader(io.StringIO(raw.decode('latin-1'))):
+        if len(f) < 2 or not f[0] or f[0].startswith('#') or f[0] in ('SAMPLES', 'MaxCode'):
+            continue
+        try:
+            code = int(f[1])
+        except ValueError:
+            continue
+        plat = f[16].strip().upper() if len(f) > 16 else ''
+        if plat == 'XBOX' or code in seen:
+            continue
+        seen.add(code)
+        note = (f[15] if len(f) > 15 and f[15] not in ('0', '') else (f[17] if len(f) > 17 else '')).strip()
+        hit = (idx.get(f[0].lower()) or [None])[0]
+        out.append({'code': code, 'name': f[0], 'note': note, 'bd': hit['bd'] if hit else '', 'index': hit['index'] if hit else -1})
+    return sorted(out, key=lambda r: r['code'])
+
+
+def _clip_file(s, archive, name):
+    """A clip's file: the level's own copy first, then SWAT.DAT's -> (bytes, 'level' | 'swat') or (None, None)."""
+    from .studio import _level_file_any
+    try:
+        data = _level_file_any(s, archive, name)
+    except Exception:                                           # noqa: BLE001
+        data = None
+    if data is not None:
+        try:
+            if data != _swat(s, name):
+                return data, 'level'
+        except KeyError:
+            return data, 'level'
+    try:
+        return _swat(s, name), 'swat'
+    except KeyError:
+        return data, ('level' if data is not None else None)
+
+
+def sounds_info(s, archive):
+    """{slots: [{key, title, clip, events: [{frame, list, code, name, note, bd, index}]}], lists: {num: [...]}}."""
+    _fname, text = read(s, archive)
+    if text is None:
+        raise ValueError('%s has no load show file (.lsh)' % archive)
+    v = _values(text)
+    lists, slots = {}, []
+    for key, title in SOUND_SLOTS:
+        clip = (v.get(key) or '').strip('"')
+        if clip.lower() in _NONE:
+            continue
+        data, _where = _clip_file(s, archive, clip + '.animsnd')
+        evs = parse_animsnd(data) if data else []
+        for e in evs:
+            if e['list'] not in lists:
+                lists[e['list']] = sound_list(s, e['list'])
+            hit = next((r for r in lists[e['list']] if r['code'] == e['code']), None)
+            e.update(name=hit['name'] if hit else '?', note=hit['note'] if hit else '', bd=hit['bd'] if hit else '',
+                     index=hit['index'] if hit else -1)
+        slots.append({'key': key, 'title': title, 'clip': clip, 'events': evs, 'has_file': data is not None})
+    for n in SOUND_LISTS:
+        if n not in lists:
+            lists[n] = sound_list(s, n)
+    return {'archive': archive, 'slots': slots, 'lists': {str(k): r for k, r in sorted(lists.items())}}
+
+
+def set_sounds(s, archive, key, events):
+    """The sounds of one of the load screen's clips (SOUND_SLOTS key): a level copy "<clip>_snd" with them, or the
+    level's own copy changed. -> sounds_info."""
+    if key not in dict(SOUND_SLOTS):
+        raise ValueError('%r is not one of the load screen animations' % key)
+    for e in events:
+        f, l, c = int(e['frame']), int(e['list']), int(e['code'])
+        if f < 0 or l < 0 or c < 0:
+            raise ValueError('a frame, a sound list and a sound number are 0 or more')
+    fname, text = read(s, archive)
+    if text is None:
+        raise ValueError('%s has no load show file (.lsh)' % archive)
+    clip = (_values(text).get(key) or '').strip('"')
+    if clip.lower() in _NONE:
+        raise ValueError('that animation is not on this load screen')
+    from .doorwork import _put                                 # new or not, either console (the mod / the disc)
+    label, grp = 'Load screen sounds: %s' % archive, s.journal.new_group()
+    if clip.lower().endswith('_snd') or _is_level_copy(s, clip):
+        _put(s, archive, clip + '.animsnd', write_animsnd(events), label, grp)
+        return sounds_info(s, archive)
+    new = clip + '_snd'
+    anim, _w = _clip_file(s, archive, clip + '.anim')
+    if anim is None:
+        raise ValueError('%s.anim is not in the game' % clip)
+    _put(s, archive, new + '.anim', anim, label, grp)
+    _put(s, archive, new + '.animsnd', write_animsnd(events), label, grp)
+    # the load show's change in a group of its own, after the new files': one undo puts the level's own clip back on
+    # its load screen (a new file has no earlier copy to go back to, and a group with one could not be undone at all)
+    _put(s, archive, fname, set_keys(text, {key: new}).encode('latin-1'), label, s.journal.new_group())
+    return sounds_info(s, archive)
+
+
+def _is_level_copy(s, clip):
+    """A clip the Studio made for one level's load screen (rebuilt for another skeleton or weapon): not in SWAT.DAT."""
+    try:
+        _swat(s, clip + '.anim')
+        return False
+    except KeyError:
+        return True
+
+
+# ------------------------------------------------------------------------------------------------ more characters, props
+# (2026-12-18) Extra1..4 (more characters) and Prop1..8 (models), one text value each, in the main character's own
+# space (metres, y up):  ExtraN "<code>,<loop animation>,<x>,<y>,<z>,<turn degrees>[,<phase 0..1>[,<scale>]]"
+#                        PropN  "<model>,<x>,<y>,<z>,<pitch>,<turn>,<roll>[,<scale>[,<owner 0 main / 1-4>[,<bone>]]]"
+# The PS2 reads them with the "loadhold" code mod (codemods_loadextras.py, C in 03_Tools/ps2code/loadextras); the
+# Xbox's .xlsh is left without them.
+EXTRA_RE = re.compile(r'^[ \t]*(Extra|Prop)(\d+)[ \t]+(\S*)[^\n]*\n?', re.M)
+NAME_OK = re.compile(r'^[A-Za-z0-9_]{1,39}$')
+
+
+def _f(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def get_extras(text):
+    """{'chars': [{code, anim, pos [x,y,z], turn, phase, scale}], 'props': [{model, pos, rot [pitch, turn, roll], scale,
+    owner, bone}]} of a load show file (in their slot order; empty slots left out)."""
+    chars, props = {}, {}
+    for m in EXTRA_RE.finditer(text or ''):
+        kind, k, v = m.group(1), int(m.group(2)), m.group(3).split(',')
+        if kind == 'Extra' and len(v) >= 2 and v[0] and v[1]:
+            g = lambda i, d=0.0: _f(v[i], d) if len(v) > i else d       # noqa: E731
+            chars[k] = {'code': v[0], 'anim': v[1], 'pos': [g(2), g(3), g(4)], 'turn': g(5), 'phase': g(6),
+                        'scale': g(7, 1.0)}
+        elif kind == 'Prop' and v and v[0]:
+            g = lambda i, d=0.0: _f(v[i], d) if len(v) > i else d       # noqa: E731
+            props[k] = {'model': v[0], 'pos': [g(1), g(2), g(3)], 'rot': [g(4), g(5), g(6)], 'scale': g(7, 1.0),
+                        'owner': int(g(8)), 'bone': v[9] if len(v) > 9 else ''}
+    return {'chars': [chars[k] for k in sorted(chars) if 1 <= k <= 4],
+            'props': [props[k] for k in sorted(props) if 1 <= k <= 8]}
+
+
+def set_extras_text(text, chars, props):
+    """The load show text with its extra characters and props set (the old ones taken out first)."""
+    from . import codemods_loadextras as LX
+    chars, props = list(chars or []), list(props or [])
+    if len(chars) > LX.NX:
+        raise ValueError('at most %d more characters on a load screen' % LX.NX)
+    if len(props) > LX.NP:
+        raise ValueError('at most %d props on a load screen' % LX.NP)
+    lines = []
+    for k, c in enumerate(chars):
+        for key in ('code', 'anim'):
+            if not NAME_OK.match(str(c.get(key) or '')):
+                raise ValueError('character %d: a %s of letters, digits and _ (got %r)' % (k + 1, key, c.get(key)))
+        lines.append('Extra%d %s' % (k + 1, LX.extra_text(c['code'], c['anim'], c.get('pos') or (0, 0, 0),
+                                                         _f(c.get('turn')), _f(c.get('phase')),
+                                                         _f(c.get('scale'), 1.0) or 1.0)))
+    for k, p in enumerate(props):
+        if not NAME_OK.match(str(p.get('model') or '')):
+            raise ValueError('prop %d: a model name of letters, digits and _ (got %r)' % (k + 1, p.get('model')))
+        bone = str(p.get('bone') or '')
+        if bone and not NAME_OK.match(bone):
+            raise ValueError('prop %d: a bone name of letters, digits and _ (got %r)' % (k + 1, bone))
+        owner = int(_f(p.get('owner')))
+        if not 0 <= owner <= len(chars):
+            raise ValueError('prop %d: carried by character %d, which is not there' % (k + 1, owner))
+        lines.append('Prop%d %s' % (k + 1, LX.prop_text(p['model'], p.get('pos') or (0, 0, 0),
+                                                       p.get('rot') or (0, 0, 0), _f(p.get('scale'), 1.0) or 1.0,
+                                                       owner, bone)))
+    out = EXTRA_RE.sub('', text)
+    if not lines:
+        return out
+    m = re.search(r'^([ \t]*)CharacterType[ \t][^\n]*\n', out, re.M) or \
+        re.search(r'^([ \t]*)CharacterDisplayName[ \t][^\n]*\n', out, re.M)
+    if not m:
+        raise ValueError('this load show file has no character lines')
+    nl = '\r\n' if '\r\n' in out else '\n'
+    return out[:m.end()] + ''.join('%s%s %s' % (m.group(1), x, nl) for x in lines) + out[m.end():]
+
+
+def extras_by_archive(s):
+    """{archive base name: get_extras(...)} of every single player level whose load screen has more characters or
+    props."""
+    out = {}
+    for a in archives(s):
+        try:
+            _n, text = read(s, a)
+        except Exception:                                       # noqa: BLE001
+            continue
+        ex = get_extras(text or '')
+        if ex['chars'] or ex['props']:
+            out[a.split('/')[-1][:-4].lower()] = ex
+    return out
+
+
+def actor_files(s, code, clip):
+    """What the preview needs to draw an extra character: {code, model, skel, clip, clip_skel} (file names)."""
+    code = (code or '').lower()
+    skel = char_skel(s, code) if code else None
+    clip = base_clip(s, clip or '') if clip else ''
+    cs = anim_skel(s, clip) if clip else None
+    return {'code': code, 'model': code + '_lods.rsc' if code else '', 'skel': skel + '.skel' if skel else '',
+            'clip': clip + '.anim' if clip else '', 'clip_skel': cs + '.skel' if cs else ''}
+
+
+def prop_models(s):
+    """Models a load screen prop can be: every <stem>_lods.rsc in SWAT.DAT that is not a character's
+    [{model: '<stem>_lod_01', file, skel ('' : one bone, no skeleton file)}]."""
+    key = ('props', id(_discs(s)), id(_working(s)), tuple(sorted(_mod_swat_names(s))), _fresh(s))
+    if key in _cache:
+        return _cache[key]
+    names = {n.lower() for n in _swat_names(s)}
+    chars = {n[:-3] for n in names if n.endswith('.cr')}
+    out = []
+    for n in sorted(names):
+        if not n.endswith('_lods.rsc'):
+            continue
+        stem = n[:-9]
+        if stem in chars:
+            continue
+        out.append({'model': stem + '_lod_01', 'file': stem + '_lods.rsc',
+                    'skel': stem + '.skel' if stem + '.skel' in names else ''})
+    _cache[key] = out
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ the PS2's memory
+# (2026-12-19) The extras are loaded into the PS2 game's one 19,153 KB heap before the level and stay there until the
+# level is left (then the whole heap is emptied: nothing piles up). A level that runs the heap out never finishes
+# loading. PS2_PEAK: the most each chapter used while loading, measured in PCSX2 from the story book (the archive's
+# chapter: used KB at the peak); PS2_COST: what a thing takes beside its bundle, measured with lx_cost.
+PS2_HEAP = 19153
+PS2_KEEP = 250                                                   # left free, for what a level makes while it plays
+PS2_PEAK = {'traingoo': 16663, 'perfnew': 16438, 'hng': 16810, 'sher70': 17705, 'traincar': 14959, 'tomb': 16952,
+            'ghost': 13890, 'shernite': 17335, 'tomb2': 16647, 'bomb': 17168, 'tomb3': 16721, 'gunsmoke': 16488,
+            'cemetery': 14406, 'tomb4': 16789, 'ranch': 18318, 'barfight': 18745, 'bridge': 17946, 'coach': 14366,
+            'woods': 16889, 'core': 16486, 'corenew': 10677, 'msn': 14164, 'msncyn': 16563, 'fort': 16679, 'train':
+            15756, 'trainend': 12213, 'tomb5': 17229, 'roydusk6': 16944, 'royfina7': 17836, 'mans': 15237,
+            'mansintb': 17164}
+PS2_COST = {'char': 130, 'prop': 320}
+PS2_LOADED = {'rfl', 'ptl', 'bow', 'bsh', 'bay', 'knf', 'book'}  # in memory already: they took nothing
+
+
+def ps2_room(s, archive, extras):
+    """{need, spare (KB), over, level} of a level's extras on the PS2, or None when the level was not measured."""
+    base = archive.split('/')[-1][:-4].lower()
+    peak = PS2_PEAK.get(base)
+    if not peak:
+        return None
+
+    def size(name):
+        try:
+            return len(_swat(s, name)) / 1024.0
+        except Exception:                                       # noqa: BLE001
+            return 0.0
+    need, seen = 0.0, set()
+    for c in (extras or {}).get('chars') or []:
+        need += size(str(c.get('code') or '').lower() + '_lods.rsc') + PS2_COST['char']
+    for p in (extras or {}).get('props') or []:
+        stem = re.sub(r'_lod_\d\d$', '', str(p.get('model') or '').lower())
+        if stem not in PS2_LOADED and stem not in seen:             # (one model is loaded once)
+            seen.add(stem)
+            need += size(stem + '_lods.rsc') + PS2_COST['prop']
+    # a level whose own model bundle the mod made bigger has that much less
+    grown = 0.0
+    try:
+        stem = 'lvl_' + base + '.rsc'
+        from .studio import _level_file_any
+        now = _level_file_any(s, archive, stem)
+        was = s.vanilla.archive(archive).read(stem)
+        if now and was:
+            grown = max(0.0, (len(now) - len(was)) / 1024.0)
+    except Exception:                                           # noqa: BLE001
+        pass
+    spare = PS2_HEAP - peak - grown - PS2_KEEP
+    return {'need': int(round(need)), 'spare': int(round(spare)), 'over': need > spare, 'level': base}

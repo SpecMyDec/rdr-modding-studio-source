@@ -275,6 +275,8 @@ def rebuild(raw, new_verts=None, keep_normals=False):
             if n is not None and not keep_normals:
                 struct.pack_into("<3f", out, o, *n)
             struct.pack_into("<f", out, o + 12, area)
+            out[o + 12] = raw[o + 12]       # the area's low byte is the face's material: written over, a moved car
+                                            # crashed the game when it was touched (2026-12-27)
     tree = build_tree(verts, p["faces"], lo, hi)
     tb = _emit_tree(tree, p["noff"])
     out.extend(tb)

@@ -102,6 +102,13 @@ class DataEditor:
         DataEditor.working_iso = getattr(studio, "modded_path", None)   # whose PCSX2 counts (pcsx2_running)
         from .pendingrebuild import data_editor_home
         self.home = data_editor_home(studio.modded_path)
+        from . import zombieclips
+        zombieclips.use(self.home)
+        try:                                               # new animations' templates, for the cutscenes
+            from . import cutcast as _cutcast
+            _cutcast.TEMPLATES_HOME = self.home
+        except Exception:                                  # noqa: BLE001
+            pass
         self.mods = os.path.join(self.home, "mods")
         self.workbench = os.path.join(self.home, "workbench")
         self.bases = os.path.join(self.home, "bases")
@@ -362,7 +369,10 @@ class DataEditor:
         asked. One running another game (2026-11-29, the user's: Spy Hunter tests) does not count: its command line
         names another disc file, or (started from its game list) its window title names another game."""
         if os.name != 'nt':
-            return False
+            from . import system
+            base = os.path.basename(iso or DataEditor.working_iso or '').lower()
+            return bool(base) and any('pcsx2' in args[0].lower() and any(base in a.lower() for a in args[1:])
+                                      for args in system.command_lines())
         import time as _t
         seen_at, seen = DataEditor._pcsx2_seen
         if _t.time() - seen_at < 3.0:
@@ -391,7 +401,14 @@ class DataEditor:
                 continue
             cmd, _sep, title = row.partition('\t')
             cmd = cmd.replace('/', '\\')
-            if (iso and iso in cmd) or (base and base in cmd) or 'red dead' in title:
+            if (iso and iso in cmd) or (base and base in cmd):
+                ours = True
+                break
+            # started with another disc (a second copy of RDR, say): its title says Red Dead too, and the working disc
+            # is free -- _take_disc still opens the file itself, should the disc have been changed in PCSX2 since
+            if re.search(r'\.(iso|chd|cso|zso|bin|img|mdf|gz)\b', cmd):
+                continue
+            if 'red dead' in title:
                 ours = True
                 break
             # another disc on its command line, or its game list with no game: another game, not the working disc
@@ -718,8 +735,23 @@ class DataEditor:
         # a single player level with a load screen time (Level > Load screen): the code that reads it (codemods_loadhold)
         try:
             from . import loadhold as _lh
-            if _lh.holds(self.s) or _lh.changed_characters(self.s) or _lh.lines_by_archive(self.s):
+            if (_lh.holds(self.s) or _lh.changed_characters(self.s) or _lh.lines_by_archive(self.s)
+                    or _lh.extras_by_archive(self.s)):
                 want.add('loadhold')
+        except Exception:                                       # noqa: BLE001
+            pass
+        # real time cutscenes on the PS2: the level held while one plays, as a movie held it (codemods_rtshow)
+        try:
+            from . import realtime as _rt
+            if _rt.ps2_holds(self):
+                want.add('rtshow')
+        except Exception:                                       # noqa: BLE001
+            pass
+        # Showdown > Gamemodes with a Survival-based mode: the waves, the store, solo play... (codemods_survival)
+        try:
+            from . import survival as _sv
+            if _sv.ps2_wanted(self):
+                want.add('survival')
         except Exception:                                       # noqa: BLE001
             pass
         if raw:
@@ -732,6 +764,47 @@ class DataEditor:
         if 'unlocknew' not in off and self.unlock_added_names():
             want.add('unlocknew')
         return want
+
+    def survival_table(self):
+        """The PS2 Survival code's table of modes and rules (survival.ps2_config), b'' when there is none."""
+        from . import survival as _sv
+        try:
+            vanilla = self.s.vanilla
+            self.survival_error = ''
+
+            def read(arc, name):
+                # the stock disc's copy; a level only the mod has (a new map) from the mod's own view -- a missing one
+                # raised before and every mode's game-over music was left out (2026-12-21, a new map in the mode)
+                try:
+                    return vanilla.read(arc, name)
+                except Exception:                               # noqa: BLE001
+                    pass
+                try:
+                    from . import doorwork as _dw
+                    return _dw._read(self.s, arc, name)
+                except Exception:                               # noqa: BLE001
+                    return None
+            try:   # (the PS2 table's ability names: the ones in use first -- before both tables number them)
+                from . import abilities as _ab
+                _sv.set_ps2_specials(_sv.load(self), _ab.upgrades_used(self))
+            except Exception:                                   # noqa: BLE001
+                pass
+            try:
+                from . import abilities as _ab
+                abil = _ab.ps2_table(self)
+            except Exception:                                   # noqa: BLE001
+                abil = None
+            try:
+                from . import weaponx as _wx
+                wx = _wx.ps2_table(self, lambda a, n: read(a, n))
+            except Exception:                                   # noqa: BLE001
+                wx = None
+            return _sv.ps2_config(_sv.load(self), read, _sv.zombie_maps(self), abil, wx)
+        except Exception as ex:                                 # noqa: BLE001
+            # (2026-12-21: a map of the mode's the stock disc has not raised here, and the executable was marked as
+            # carrying Survival without its code -- said in the build's log now, and Survival left out)
+            self.survival_error = '%s: %s' % (type(ex).__name__, ex)
+            return b''
 
     def unlock_added_names(self):
         """The Showdown characters and stages the mod's unlockables.csv adds (Script Hooks: unlock added ones)."""
@@ -748,6 +821,16 @@ class DataEditor:
         -> True when it changed."""
         from . import codemods as C
         want = self.lineup_wanted()
+        try:                                                    # load screen extras a PS2 level has no memory for
+            from . import loadhold as _lh
+            for base, ex in _lh.extras_by_archive(self.s).items():
+                room = _lh.ps2_room(self.s, 'LVLS_SNG/%s.DAT' % base.upper(), ex)
+                if room and room['over']:
+                    log('  WARNING: %s: its load screen\'s extra characters and props take about %d KB and the level leaves '
+                        '%d KB on the PS2: it would never finish loading. Take some out (Level > Load screen)'
+                        % (base, room['need'], max(0, room['spare'])))
+        except Exception:                                       # noqa: BLE001
+            pass
         with open(self.s.modded_path, 'rb') as f:
             files, _rec = C.iso_files(f)
             off, size = files['slus_205.00']
@@ -769,7 +852,13 @@ class DataEditor:
             voff, vsize = vf['slus_205.00']
             f.seek(voff)
             vanilla = f.read(vsize)
-        mapping = dict(_hooks.controls(self), _unlocknew=self.unlock_added_names() if 'unlocknew' in want else [])
+        table = self.survival_table() if 'survival' in want else b''
+        if 'survival' in want and not table:
+            log('  Showdown Survival was NOT put on the PS2: its table of modes could not be made (%s)'
+                % (getattr(self, 'survival_error', '') or 'empty'))
+            desired = [k for k in desired if k != 'survival']
+        mapping = dict(_hooks.controls(self), _unlocknew=self.unlock_added_names() if 'unlocknew' in want else [],
+                       _survival=table)
         with C.controls(mapping):                               # the trainer's combos as the Script Hooks map them
             new_elf = C.patch_elf(vanilla, desired)[0] if desired else vanilla
         # the same mods by name is not enough: a newer Studio may carry a newer version of one (compare the code itself)
@@ -880,7 +969,19 @@ class DataEditor:
                             raise ValueError('%s did not land where planned' % pth)
                 finally:
                     chk.f.close()
-                os.replace(tmp, self.s.modded_path)
+                # (another program with the disc open -- PCSX2 running it -- refuses the swap: tried for a few seconds,
+                # then said plainly; 2026-12-24 the user got "[WinError 5] Access is denied ... .reorder")
+                import time as _time
+                for attempt in range(6):
+                    try:
+                        os.replace(tmp, self.s.modded_path)
+                        break
+                    except PermissionError:
+                        if attempt == 5:
+                            raise ValueError('the working disc is open in another program (PCSX2 playing it?): close '
+                                             'that program and build again. Your edits are on the disc; only putting '
+                                             'its files back in their shipped order (faster loading) was left out.')
+                        _time.sleep(1.0)
             except Exception:
                 try:
                     os.remove(tmp)
@@ -1427,6 +1528,31 @@ class DataEditor:
         log = self._log
         self.check_pcsx2()
         t0 = time.time()
+        try:                       # the saved Showdown game modes (Gamemodes' Save only saves them)
+            from . import survival as _sv
+            # as the PS2's, whatever Game is picked (2026-12-24: with Game: Xbox picked a PS2 build wrote the Xbox's mode
+            # files -- 90 slots of a kind, the crawler's four clips -- and the user's mansion loaded for ever on the PS2)
+            had = '_xbox_side' in vars(self.s)
+            keep = vars(self.s).get('_xbox_side')
+            self.s._xbox_side = lambda: False
+            try:
+                _sv.apply_for_build(self.s, self, log)
+            finally:
+                if had:
+                    self.s._xbox_side = keep
+                else:
+                    del self.s._xbox_side
+        except Exception as ex:                                 # noqa: BLE001
+            log('  (the Showdown game modes could not be applied: %s)' % ex)
+        try:                       # moving parts' riding collision back around its part (an older Studio moved it alone)
+            from . import movingpart as _mpart
+            _mpart.repair_bounds(self, log)
+            from . import modelmarks as _mmk
+            _mmk.mend_project(self, log)
+            _mpart.drop_sky_bounds(self, log)
+        except Exception as ex:                                 # noqa: BLE001
+            log('  (the moving parts check could not run: %s)' % ex)
+        self._stop_point('after the game modes')
         try:                       # Xbox files, however they got into the mods folder, made the PS2's first
             from .dataeditor_more import more as _more
             with self._sweep_lock:         # after any background sweep (the same files)
@@ -1437,6 +1563,12 @@ class DataEditor:
                     log('  ' + n)
         except Exception as ex:                                 # noqa: BLE001
             log('  (the Xbox file check could not run: %s)' % ex)
+        try:                       # placed enemies of an earlier Studio, whose rule never called them in
+            from . import enemyspawn as _es
+            for n in _es.mend_all(self.s):
+                log('  ' + n)
+        except Exception as ex:                                 # noqa: BLE001
+            log('  (the placed enemies could not be checked: %s)' % ex)
         try:                       # the select screen's voice lines follow its list (snd_98.csv codes = places)
             from .dataeditor_more import more as _more
             if _more(self)._voice_sync():
@@ -1573,7 +1705,12 @@ class DataEditor:
                 warn()
             except Exception as ex:                             # noqa: BLE001
                 log('  (a pre-build check could not run: %s)' % ex)
-        for k in sorted(k for k in loose if k not in holders and k not in master):
+        # files of the disc itself, not of an archive: the movies (Media > Videos/Pictures' Replace) -- written over the
+        # disc's file of the name; one taken out of the mod gets the game's own back (_put_disc_files)
+        disc_loose = self._disc_loose(loose, holders, master)
+        old_loose = dict(st.get('disc_files') or {})
+        in_disc = {p.rsplit('/', 1)[-1] for p in disc_loose}
+        for k in sorted(k for k in loose if k not in holders and k not in master and k not in in_disc):
             log('  %s: no archive of the game has a file of that name: left out' % k)
         # the archives to put back: injected before, no mods for them now
         back = [p for p in st['archives'] if p not in todo and p not in fresh]
@@ -1595,7 +1732,7 @@ class DataEditor:
         for p in conflicts:
             log('  %s: changed in the Studio after the Data Editor built it: left alone. Restore it here, or "Keep '
                 'the Studio\'s version" to build over the disc\'s copy.' % p)
-        if not todo and not fresh and not back:
+        if not todo and not fresh and not back and not disc_loose and not old_loose:
             log('Nothing to build: the mods folder has no game files.')
             return {'built': [], 'restored': []}
         files = self._disc_files()
@@ -1774,7 +1911,12 @@ class DataEditor:
                         if p in disc:  # added by an earlier build: replaced
                             extents = sorted(r['lba'] for r in disc.values())
                             how = iso.replace(disc[p], data, extents)
-                            st['archives'][p]['written'] = _md5(data)
+                            # (its record may be missing -- the disc kept from an older record: written now, not a
+                            # KeyError half way through the injection; 2026-12-23)
+                            rec = st['archives'].setdefault(p, {'new': True, 'lba': disc[p].get('lba') if isinstance(disc[p], dict) else None})
+                            rec['written'] = _md5(data)
+                            rec['time'] = time.strftime('%Y-%m-%d %H:%M')
+                            self.save_state(st)
                             log('  %s: %s bytes, %s' % (p, format(len(data), ','), how))
                         else:
                             d, _, name = p.rpartition('/')
@@ -1788,6 +1930,8 @@ class DataEditor:
                             st['archives'][p] = r
                             self.save_state(st)
                             log('  %s: %s bytes, added to the disc' % (p, format(len(data), ',')))
+                    if disc_loose or old_loose:
+                        self._put_disc_files(iso, st, disc_loose, log)
                     self._shrink_if_unused(iso, st, log)
                     self.save_state(st)
                     disc = iso.files()
@@ -2138,11 +2282,12 @@ class DataEditor:
         ('acc', '.acc', ['{c}.acc']),
     ]
     SHARED_KINDS = ('model', 'face', 'skel', 'lods')            # the source's own files, under its own names
+    SHOWDOWN_KINDS = {'cr', 'swt', 'photos', 'msd', 'ars', 'rep'}   # what Showdown plays a character by
 
     def _replace_manifest(self):
         return os.path.join(self.cache, 'replace_all_written.json')
 
-    def replace_all_characters(self, source, dry=False, kinds=None):
+    def replace_all_characters(self, source, dry=False, kinds=None, only=None):
         """Every humanoid character made a copy of `source` (Creatures > Replace All Characters).
 
         Each character's .cr points at the source's model and skeleton (FileNameRender / FileNameSkel, and its Face
@@ -2177,6 +2322,20 @@ class DataEditor:
         finally:
             stock.close()
         s_show = src[1:] if src.startswith('m') and ('mp_%s.tex' % src[1:]) in index else src
+        # a Showdown character changed into one with no Showdown files of its own (2026-12-23, the user: "not allow
+        # changes of necessary files for showdown unless the character that's being put in place, already has working
+        # showdown files" -- Daren, a story character, crashed a Bounty Hunter match): what Showdown plays it by stays
+        # the Showdown character's own -- its .cr (pointed at the new model), tuning, pictures, moves, arsenal and
+        # animation map; the look (model, face, skeleton, skins, hit spots) is the new one's
+        kept_showdown = []
+        if only:
+            src_show = (src.startswith('m') and ('mp_%s.tex' % src[1:]) in index) or \
+                (('m%s.swt' % src) in names and ('mp_%s.tex' % src) in index)
+            tgt_show = any(c.strip().lower().startswith('m') and ('mp_%s.tex' % c.strip().lower()[1:]) in index
+                           for c in only)
+            if tgt_show and not src_show:
+                kept_showdown = sorted(want & self.SHOWDOWN_KINDS)
+                want -= self.SHOWDOWN_KINDS
 
         def read_any(name):
             for a in (['SWAT.DAT'] if name in names else []) + index.get(name, []):
@@ -2197,6 +2356,13 @@ class DataEditor:
         if 'model' in want and 'model' not in have:
             raise ValueError('%s has no model bundle (%s_lods.rsc)' % (src, s_render))
         targets = [t for t in self.humanoid_characters() if t[0] != src]
+        if only:   # one character changed into the source (2026-12-23, the user: the Showdown editor "change an
+            # existing character to any other character"): its own record, so an earlier Replace All stays as it was
+            want_codes = {c.strip().lower() for c in only}
+            targets = [t for t in targets if t[0] in want_codes]
+            if not targets:
+                raise ValueError('%s is not a character this can change (a humanoid one, not %s itself)'
+                                 % (', '.join(sorted(want_codes)), src))
         if not targets:
             raise ValueError('No humanoid character to replace')
         stock = _Game(self.s.vanilla_path, writable=False)
@@ -2248,18 +2414,21 @@ class DataEditor:
                 if index.get(n) and ext not in have:
                     files['master/' + n] = empty.encode('latin-1')
         stock.close()
-        summary = {'source': src, 'characters': len(targets), 'files': len(files),
+        summary = {'source': src, 'characters': len(targets), 'files': len(files), 'kept_showdown': kept_showdown,
                    'codes': sorted(c for c, _r, _k in targets),
                    'kinds': ['cr'] * ('cr' in want) + [kk for kk, _l, _n in self.REPLACE_KINDS if kk in have]}
         if dry:
             return summary
         # what an earlier run wrote (and nobody changed since) comes out first
         removed = 0
+        manifest = (os.path.join(self.cache, 'replace_one_%s.json' % targets[0][0]) if only
+                    else self._replace_manifest())
         try:
-            old = json.load(open(self._replace_manifest(), encoding='utf-8'))
+            old = json.load(open(manifest, encoding='utf-8'))
         except (OSError, ValueError):
             old = {}
-        old.update(self._replace_legacy(targets, s_render, s_skel, read_any))
+        if not only:
+            old.update(self._replace_legacy(targets, s_render, s_skel, read_any))
         for key, sha in old.items():
             path = os.path.join(self.mods, *key.split('/'))
             try:
@@ -2268,6 +2437,20 @@ class DataEditor:
                     removed += 1
             except OSError:
                 pass
+        if only:   # an older copy of a file this writes to Master, in an archive's own folder (a Showdown editor edit of
+            # the character's old settings): it would win over the new one in that archive -- set aside (2026-12-23,
+            # the user's mydr made into dar crashed Showdown with its old .swt in swat.dat)
+            aside = os.path.join(self.cache, 'replace_one_old', targets[0][0])
+            for key in files:
+                if not key.startswith('master/'):
+                    continue
+                n = key[7:]
+                for fol in [d for d in os.listdir(self.mods) if d.lower().endswith('.dat')] if os.path.isdir(self.mods) else []:
+                    old_p = os.path.join(self.mods, fol, n)
+                    if os.path.isfile(old_p):
+                        os.makedirs(os.path.join(aside, fol), exist_ok=True)
+                        os.replace(old_p, os.path.join(aside, fol, n))
+                        summary.setdefault('set_aside', []).append('%s/%s' % (fol, n))
         written = {}
         for key, data in files.items():
             path = os.path.join(self.mods, *key.split('/'))
@@ -2275,7 +2458,7 @@ class DataEditor:
             with open(path, 'wb') as f:
                 f.write(data)
             written[key] = hashlib.sha1(data).hexdigest()
-        with open(self._replace_manifest(), 'w', encoding='utf-8') as f:
+        with open(manifest, 'w', encoding='utf-8') as f:
             json.dump(written, f)
         summary['removed'] = removed
         self.s.note('Replace All Characters: %d characters made copies of %s (%d files in the mods folder, %d from an '
@@ -2470,6 +2653,101 @@ class DataEditor:
         self.s.note('Data Editor: %d archive(s) put back' % len(order))
         log('Done: %d archive(s) put back on the working disc.' % len(order))
         return {'restored': order}
+
+    DISC_LOOSE = ('.pss',)
+
+    def _disc_loose(self, loose, holders, master):
+        """{disc path: mod file} of the mod's loose files that are files of the disc itself (pss/sher7001.pss)."""
+        want = {k: p for k, p in loose.items() if k.endswith(self.DISC_LOOSE) and k not in holders and k not in master}
+        if not want:
+            return {}
+        iso = PB.Iso(self.s.vanilla_path)
+        try:
+            names = {p.rsplit('/', 1)[-1]: p for p in iso.files()}
+        finally:
+            iso.close()
+        return {names[k]: p for k, p in want.items() if k in names}
+
+    def _put_disc_files(self, iso, st, want, log):
+        """The disc's own files from the mod (iso open for writing): written over the disc's, recorded in the state;
+        one the mod has no more: the unedited game's back."""
+        rec = st.setdefault('disc_files', {})
+        van = None
+        try:
+            for p in sorted(set(rec) - set(want)):
+                disc = iso.files()
+                if van is None:
+                    van = PB.Iso(self.s.vanilla_path)
+                vf = van.files().get(p)
+                if p in disc and vf:
+                    how = iso.replace(disc[p], van.read(vf), sorted(r['lba'] for r in disc.values()))
+                    log('  %s: the game\'s own again (%s)' % (p, how))
+                rec.pop(p, None)
+                self.save_state(st)
+            for p, path in sorted(want.items()):
+                data = open(path, 'rb').read()
+                m = _md5(data)
+                disc = iso.files()
+                if p not in disc:
+                    continue
+                if rec.get(p) == m and _md5(iso.read(disc[p])) == m:
+                    log('  %s: as last time, left as it is' % p)
+                    continue
+                how = iso.replace(disc[p], data, sorted(r['lba'] for r in disc.values()))
+                rec[p] = m
+                self.save_state(st)
+                log('  %s: %s bytes, %s' % (p, format(len(data), ','), how))
+        finally:
+            if van is not None:
+                van.close()
+        if not rec:
+            st.pop('disc_files', None)
+
+    def put_movie(self, name, data, log=None):
+        """A movie of the disc (SHER7001.PSS) replaced: kept in the mod (Movies/) for every build, and written on the
+        working disc at once."""
+        log = log or self._log
+        folder = os.path.join(self.mods, 'Movies')
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name.lower())
+        with open(path, 'wb') as f:
+            f.write(data)
+        st = self.state()
+        index, holders, fresh, loose, targeted, every, master = self.mod_files()
+        want = self._disc_loose(loose, holders, master)
+        with self.s.lock:
+            self._take_disc()
+            try:
+                iso = PB.Iso(self.s.modded_path, 'r+b')
+                try:
+                    self._put_disc_files(iso, st, want, log)      # every movie of the mod (the rest as they are)
+                    self.save_state(st)
+                finally:
+                    iso.close()
+            finally:
+                self._give_back()
+        return path
+
+    def put_movie_back(self, name, log=None):
+        """A replaced movie taken out of the mod (its Movies/ file already gone): the game's own on the working disc."""
+        log = log or self._log
+        st = self.state()
+        index, holders, fresh, loose, targeted, every, master = self.mod_files()
+        want = self._disc_loose(loose, holders, master)
+        if not any(p.endswith('/' + name.lower()) for p in st.get('disc_files') or {}):
+            return False
+        with self.s.lock:
+            self._take_disc()
+            try:
+                iso = PB.Iso(self.s.modded_path, 'r+b')
+                try:
+                    self._put_disc_files(iso, st, want, log)
+                    self.save_state(st)
+                finally:
+                    iso.close()
+            finally:
+                self._give_back()
+        return True
 
     def _shrink_if_unused(self, iso, st, log):
         """With nothing of the Data Editor's left on the disc, its appended data goes: the volume size back to what

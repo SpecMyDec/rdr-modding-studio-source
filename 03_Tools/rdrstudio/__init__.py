@@ -58,6 +58,9 @@ toolkit could already read and what it would let anyone change:
               mistake in new code cannot reach the ~115 routes that work
 """
 
+from . import casefs
+casefs.install()          # Linux: names are found whatever their capitals; nothing on Windows
+
 from .dave import Dave, Entry, SlotOverflow, SECTOR_ALIGNED_EXTS
 from .game import Game, open_loose
 from .iso9660 import Iso9660

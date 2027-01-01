@@ -11,6 +11,7 @@ Stores are collcreate's (FolderStore: the mods folder, journalled through Studio
 DiscStore: the working disc's .rsc and zone file, journalled).
 """
 import base64
+import hashlib
 import math
 import os
 import re
@@ -200,6 +201,21 @@ def add_to_level(studio, arc, tris, mats, textures, name="custom", collision=Tru
 
 # ------------------------------------------------------------------------------------------------ placing
 
+def place_matrix(tris, pos, turn_deg=0.0, scale=1.0, keep_place=False):
+    """The 4x4 (rows) place() applies to the corners, for moving a file's own animation with them."""
+    if keep_place:
+        return [[1.0, 0, 0, 0], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]
+    ps = [c.position for t in tris for c in t.corners]
+    lo = [min(p[k] for p in ps) for k in range(3)]
+    hi = [max(p[k] for p in ps) for k in range(3)]
+    base = ((lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2)
+    a = math.radians(turn_deg)
+    ca, sa = math.cos(a), math.sin(a)
+    r = [[ca * scale, 0.0, sa * scale], [0.0, scale, 0.0], [-sa * scale, 0.0, ca * scale]]
+    t = [pos[i] - sum(r[i][k] * base[k] for k in range(3)) for i in range(3)]
+    return [r[0] + [t[0]], r[1] + [t[1]], r[2] + [t[2]], [0.0, 0.0, 0.0, 1.0]]
+
+
 def place(tris, pos, turn_deg=0.0, scale=1.0, keep_place=False):
     """The triangles stood on pos (the middle of their bottom there), turned turn_deg round the up axis and scaled --
     or left where they are (keep_place: a level's own model, already in level space)."""
@@ -278,7 +294,35 @@ def _new_zone_file(store):
     return out
 
 
-def add(store, lvl, tris, mats, textures, name="custom", collision=True, motion=None):
+def _tex_key(fname, rgba):
+    """A picture put into a bundle, by its bytes (add's `shared`: the ones a run has put in, each stored once)."""
+    import hashlib
+    return fname, getattr(rgba, "shape", None), hashlib.sha1(bytes(rgba.tobytes() if hasattr(rgba, "tobytes") else rgba)).digest()
+
+
+def _there(shared, fname, chunks, trio):
+    """The TEX0 number of a picture that is in the bundle already just as trio(mip number, palette number) -> [(tag, bytes)] * 3
+    would store it, or None (2026-12-27: the machines and doors are put in again at a build after an edit, and each time every
+    picture of theirs once more: the Mansion's bundle grew 0.7 MB a build). chunks() -> the bundle's [(tag, bytes)]; read once a
+    run (shared): a run only adds at the end, so the numbers hold."""
+    key = ("there", fname)
+    if key not in shared:
+        have, rows = {}, chunks()
+        for i in range(len(rows) - 2):
+            if [t for t, _d in rows[i:i + 3]] == ["MIP0", "PAL0", "TEX0"]:
+                have.setdefault(hashlib.md5(bytes(rows[i][1]) + b"|" + bytes(rows[i + 1][1])).digest(), []).append(
+                    (i + 1, bytes(rows[i + 2][1])))
+        shared[key] = have
+    new = trio(1, 2)
+    if [t for t, _d in new] != ["MIP0", "PAL0", "TEX0"]:
+        return None
+    for mip, tex0 in shared[key].get(hashlib.md5(bytes(new[0][1]) + b"|" + bytes(new[1][1])).digest(), ()):
+        if bytes(trio(mip, mip + 1)[2][1]) == tex0:
+            return mip + 2
+    return None
+
+
+def add(store, lvl, tris, mats, textures, name="custom", collision=True, motion=None, shared=None):
     """The model into the level. motion: a moving part (movingpart.clean_motion) -- its animation and skeleton
     chunks right after its model on every bundle, a zone_<x>_anim_01 node (zone_platform_..., a .plat and its
     collision around the pivot, ActivePhysics, when solid). -> {name, chunks, zone_files, textures, triangles,
@@ -327,9 +371,20 @@ def add(store, lvl, tris, mats, textures, name="custom", collision=True, motion=
             chunks = [(c.tag, c.data) for c in R.read_chunks(data)]
             refs = {}
             for tname, rgba, orig in texs:
+                sk = shared is not None and _tex_key(fname, rgba)
+                if sk and sk in shared:
+                    refs[orig.lower()] = shared[sk]
+                    continue
+                was = sk and _there(shared, fname, lambda: chunks, lambda m, p, _n=tname, _r=rgba:
+                                    rscwrite.texture_chunks(_n, _r, pal_num=p, mip_num=m))
+                if was:
+                    refs[orig.lower()] = shared[sk] = was
+                    continue
                 n = len(chunks)
                 chunks += rscwrite.texture_chunks(tname, rgba, pal_num=n + 2, mip_num=n + 1)
                 refs[orig.lower()] = n + 3
+                if sk:
+                    shared[sk] = n + 3
             chunks.append(("MOD0", rscwrite.mod0(model, lambda t: refs.get((t or "").lower(), 0), level=True,
                                                  keep_uv2=False)))
             nums["xbox"] = len(chunks)
@@ -339,11 +394,22 @@ def add(store, lvl, tris, mats, textures, name="custom", collision=True, motion=
             refs = {}
             out = data
             for tname, rgba, orig in texs:
+                sk = shared is not None and _tex_key(fname, rgba)
+                if sk and sk in shared:
+                    refs[orig.lower()] = shared[sk]
+                    continue
+                was = sk and _there(shared, fname, lambda _o=out: [(c.tag, c.data) for c in R.read_chunks(_o)],
+                                    lambda m, p, _n=tname, _r=rgba: ps2rsc.texture_chunks(_n, _r, pal_num=p, mip_num=m, level=True))
+                if was:
+                    refs[orig.lower()] = shared[sk] = was
+                    continue
                 n = len(R.read_chunks(out))
                 mip, pal, tex0 = ps2rsc.texture_chunks(tname, rgba, pal_num=n + 2, mip_num=n + 1, level=True)
                 for tag, payload in (mip, pal, tex0):
                     out, _i = SR.append_chunk(out, tag, payload, "model import")
                 refs[orig.lower()] = n + 3
+                if sk:
+                    shared[sk] = n + 3
             mats_in, bones = ps2rsc.model_input(model, refs, level=True)
             out, idx = SR.append_chunk(out, "MOD0", ps2rsc.mod0(mats_in, bones, level=True), "model import")
             nums["ps2"] = idx + 1
@@ -370,7 +436,7 @@ def add(store, lvl, tris, mats, textures, name="custom", collision=True, motion=
     col = None
     extra_out = {}
     if moving:
-        extra_out["motion"] = MP.describe(clip[1])[1]
+        extra_out["motion"] = MP.summary(motion, clip[1])
         if collision:
             # its collision around the pivot, carried by the bone (the platform zone's .plat names it)
             pv = clip[0]
@@ -397,7 +463,8 @@ def add(store, lvl, tris, mats, textures, name="custom", collision=True, motion=
         # as the add-on builds level collision: corners welded, cut into pieces of at most 2,500 faces and 25 m on
         # their shortest side, named after the zone (bound_ground_02, bound_ground_02p2 ...) -- 2026-11-18
         try:
-            names = set_model_collision(store, zname, model_world_points(tris))
+            # (collision may be its own triangles, world points -- a Zombies door's box round a model of the user's own)
+            names = set_model_collision(store, zname, collision if isinstance(collision, list) else model_world_points(tris))
             col = names[0] + (" (+%d piece(s))" % (len(names) - 1) if len(names) > 1 else "")
         except (CC.CollError, ModelError) as ex:
             col = "none (%s)" % ex
@@ -417,7 +484,7 @@ def add(store, lvl, tris, mats, textures, name="custom", collision=True, motion=
 # a model this session keeps its bytes as the reference; each edit is the total applied to that reference (no drift),
 # and every result is remembered by its bytes, so after an undo the boxes read the total that is there again.
 
-IDENT = dict(tx=0.0, ty=0.0, tz=0.0, s=1.0, rot=0.0)
+IDENT = dict(tx=0.0, ty=0.0, tz=0.0, s=1.0, rot=0.0, rx=0.0, rz=0.0)      # (rx, rz: the lean, turn3.tilt)
 
 
 def shape_of_ops(ops):
@@ -432,10 +499,13 @@ def shape_of_ops(ops):
             t["s"] *= float(st.get("x", 1))
         elif k == "rotate_y":
             t["rot"] += float(st.get("deg", 0))
+        elif k == "tilt":                          # always before the spin (turn3)
+            t["rx"], t["rz"] = float(st.get("x", 0)), float(st.get("z", 0))
     return t
 
 
 def _ops_steps(ops):
+    from . import turn3
     out = []
     for st in ops or []:
         k = st.get("op")
@@ -446,6 +516,8 @@ def _ops_steps(ops):
             out.append(("s", sx, float(st.get("y", sx)), float(st.get("z", sx))))
         elif k == "rotate_y":
             out.append(("r", math.radians(float(st.get("deg", 0))), 0.0, 0.0))
+        elif k == "tilt":
+            out.append(("m", turn3.tilt(float(st.get("x", 0)), float(st.get("z", 0))), 0.0, 0.0))
         else:
             raise ModelError("unknown op %r" % k)
     return out
@@ -453,6 +525,7 @@ def _ops_steps(ops):
 
 def _transform_tris(tris, steps, about):
     import dataclasses
+    from . import turn3
     builder = _lib()[0]
     ax, ay, az = about
 
@@ -463,6 +536,8 @@ def _transform_tris(tris, steps, about):
                 x, y, z = x + a, y + b, z + c
             elif k == "s":
                 x, y, z = ax + (x - ax) * a, ay + (y - ay) * b, az + (z - az) * c
+            elif k == "m":
+                x, y, z = turn3.about(a, about)(x, y, z)
             else:
                 ca, sa = math.cos(a), math.sin(a)
                 x, z = ax + (x - ax) * ca + (z - az) * sa, az - (x - ax) * sa + (z - az) * ca
@@ -478,16 +553,22 @@ def _transform_tris(tris, steps, about):
             elif k == "r":
                 ca, sa = math.cos(a), math.sin(a)
                 x, z = x * ca + z * sa, -x * sa + z * ca
+            elif k == "m":
+                x, y, z = turn3.put(a, (x, y, z))
         return (x, y, z)
+    mirrored = math.prod(a * b * c for k, a, b, c in steps if k == "s") < 0
     out = []
     for t in tris:
         cs = tuple(dataclasses.replace(c, position=pt(c.position), normal=nrm(c.normal)) for c in t.corners)
+        if mirrored:                                        # (else its faces would look inwards)
+            cs = cs[::-1]
         out.append(builder.Triangle(material=t.material, corners=cs))
     return out
 
 
 def _transform_point(p, steps, about):
-    """One point through move / scale / turn-round-the-up-axis steps (as _transform_tris moves the corners)."""
+    """One point through move / scale / turn steps (as _transform_tris moves the corners)."""
+    from . import turn3
     ax, ay, az = about
     x, y, z = p
     for k, a, b, c in steps:
@@ -495,10 +576,69 @@ def _transform_point(p, steps, about):
             x, y, z = x + a, y + b, z + c
         elif k == "s":
             x, y, z = ax + (x - ax) * a, ay + (y - ay) * b, az + (z - az) * c
+        elif k == "m":
+            x, y, z = turn3.about(a, about)(x, y, z)
         else:
             ca, sa = math.cos(a), math.sin(a)
             x, z = ax + (x - ax) * ca + (z - az) * sa, az - (x - ax) * sa + (z - az) * ca
     return (x, y, z)
+
+
+def _steps_turn(steps):
+    """The steps' whole turn as a 3x3."""
+    from . import turn3
+    m = turn3.spin(0.0)
+    for k, a, _b, _c in steps:
+        if k in "rm":
+            m = turn3.mul(turn3.spin(a) if k == "r" else a, m)
+    return m
+
+
+def _step_from(was, steps, about):
+    """fn(x, y, z) of world points as they stand NOW -> where the edit puts them. was: the total already on the model
+    ({tx, ty, tz, s, rot, rx, rz} about `about`, a Shape-box edit's totals); None: the steps are a change from now."""
+    from . import turn3
+    if not was or all(abs(was[k] - IDENT[k]) < 1e-9 for k in IDENT):
+        return lambda x, y, z: _transform_point((x, y, z), steps, about)
+    ax, ay, az = about
+    k = 1.0 / (was["s"] or 1.0)
+    back = tuple(zip(*turn3.turn(was["rot"], was["rx"], was["rz"])))       # (a turn's inverse: its rows and columns swapped)
+
+    def fn(x, y, z):
+        x, y, z = turn3.put(back, (x - was["tx"] - ax, y - was["ty"] - ay, z - was["tz"] - az))
+        return _transform_point((ax + x * k, ay + y * k, az + z * k), steps, about)
+    return fn
+
+
+def _follow_pieces(store, lvl, zname, fn, cur, pending, done, notes):
+    """The model's own collision pieces (bound_x, bound_xp2 ...) moved with it by their own points, on every bundle:
+    whatever shape they have -- simple blocks round a train car -- they keep (2026-12-27: they were made again from
+    the drawn model by every drag, which turned a hand-made block into the model's hundreds of faces). -> False when
+    they have to be made again from the model after all."""
+    from . import collcreate as CC, boundmove
+    names = pieces_of(_bnds_names(store), zname)
+    if not names:
+        return False
+    out = {}
+    try:
+        for name in names:
+            bnode = next((n for n in lvl.nodes if n.kind == "bound" and n.name == name), None)
+            b = list(bnode.xyz()) if bnode is not None else [0.0, 0.0, 0.0]
+
+            def local(x, y, z, _b=b):
+                q = fn(x + _b[0], y + _b[1], z + _b[2])
+                return (q[0] - _b[0], q[1] - _b[1], q[2] - _b[2])
+            for plat, num in _bound_nums(store, name).items():
+                fname = _bundle(store, plat)
+                if fname:
+                    out[(fname, plat == "xbox", num)] = boundmove.moved(_chunk(cur(fname), num), local)
+    except (boundmove.NotEditable, CC.CollError, IndexError, KeyError) as ex:
+        notes.append("%s: its collision was made again from the model (%s)" % (zname, ex))
+        return False
+    for (fname, xbox, num), raw in out.items():
+        pending[fname] = _put(cur(fname), num, "BND0", raw, xbox)
+    done += [n for n in names if n not in done]
+    return True
 
 
 def _decode(data, num, xbox):
@@ -666,6 +806,41 @@ def shape_now(studio, arc, lvl, node):
     return dict(e["hist"][h]) if e and h in e["hist"] else dict(IDENT)
 
 
+def is_sky_zone(name):
+    """A model the game draws as the sky, kept round the camera (its zone named zone_skydome...)."""
+    return bool(re.match(r"(?i)zone_skydome", name or ""))
+
+
+class _BufferedStore:
+    """A collcreate store whose writes are kept until flush(): each file then written once (one journal entry each,
+    all in the store's own undo group). Reads see the kept writes."""
+
+    def __init__(self, store):
+        self._store = store
+        self._kept = {}
+
+    def read(self, name):
+        if name in self._kept:
+            return self._kept[name]
+        return self._store.read(name)
+
+    def write(self, name, data):
+        self._kept[name] = data
+
+    def flush(self):
+        for name in list(self._kept):
+            data = self._kept[name]
+            try:
+                same = self._store.read(name) == data
+            except (OSError, KeyError):
+                same = False
+            if not same:
+                self._store.write(name, data)
+
+    def __getattr__(self, attr):
+        return getattr(self._store, attr)
+
+
 def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collision=True):
     """Move / turn / scale models (and their collision) of a mods-folder level, on every bundle, one Ctrl+Z.
 
@@ -678,6 +853,9 @@ def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collisi
         raise ModelError("this level has no model bundle in the mods folder")
     grp = studio.journal.new_group()
     store.writer = lambda n, d, _g=grp: studio.write(arc, n, d, label, _g)
+    # every file written once, at the end: a model with many collision pieces (a skydome placed from the library has
+    # 120) wrote both whole bundles again for each piece -- 240 writes of 10-14 MB for one move (2026-12-24)
+    store = _BufferedStore(store)
     steps = _ops_steps(ops)
     shape = shape_of_ops(ops)
     ident = not steps or all(abs(shape[k] - IDENT[k]) < 1e-9 for k in IDENT)
@@ -685,14 +863,34 @@ def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collisi
     pending = {}                                    # bundle file -> its new bytes, written once each
     done, notes, keys = [], [], []
     rebuild = []                                    # (zone name, world triangles): collision made again below
+    skies = []                                      # skybox models: their collision taken out (a sky has none)
 
     def cur(fname):
         if fname not in pending:
             pending[fname] = store.read(fname)
         return pending[fname]
 
+    bnames = []
+
+    def _has_collision(zname, parts):
+        # only a model that has collision gets it made again: a walk-through one (a skybox: imported with none) was
+        # given solid pieces by its first move (2026-12-24)
+        if any(p[0] == "collision" for p in parts):
+            return True
+        if not bnames:
+            bnames.append(_bnds_names(store))
+        return bool(pieces_of(bnames[0], zname))
+
     from . import movingpart as MP
     for node in nodes:
+        # a moving part's riding collision on its own: it is kept around the part's pivot and goes with the part --
+        # moved by itself it left the platform with no collision (2026-12-23, the user: "My moving platforms I added
+        # to the custom map have no collision after moving them")
+        if node.kind == "bound" and node.name.startswith("bound_") and \
+                MP.is_moving_zone("zone_" + node.name[len("bound_"):]):
+            notes.append("%s is a moving part's collision: it goes with its part -- move the part (zone_%s) instead"
+                         % (node.name, node.name[len("bound_"):]))
+            continue
         parts = _parts(store, lvl, node)
         key = (arc.upper(), node.name)
         # a moving part: its clip (positions are the world's) and pivot go with it, its riding collision stays around
@@ -730,21 +928,31 @@ def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collisi
                             q = _transform_point([p[k] - zpos[k] for k in range(3)], steps, _al)
                             return tuple(q[k] + zpos[k] for k in range(3))
                         san, ske = clip if ident else MP.transformed_clip(
-                            clip[0], clip[1], _point, sum(a for k, a, _b, _c in steps if k == "r"))
+                            clip[0], clip[1], _point, _steps_turn(steps))
                         pending[fname] = _put(_put(cur(fname), num + 1, "SAN0", san, xbox), num + 2, "SKE0", ske,
                                               xbox)
-                    elif collision and not turned and not any(z == node.name for z, _w in rebuild):
-                        rebuild.append((node.name, model_world_points(moved, zpos)))
+                    elif collision and is_sky_zone(node.name):
+                        # the sky goes round the player in the game: collision made again where the model now stands
+                        # would be invisible walls there
+                        if node.name not in skies:
+                            skies.append(node.name)
+                    elif collision and not turned and not any(z == node.name for z, _w in rebuild) and \
+                            _has_collision(node.name, parts):
+                        fn = _step_from(e["hist"].get(h) if total else None, steps,
+                                        [about_local[k] + zpos[k] for k in range(3)])
+                        if not _follow_pieces(store, lvl, node.name, fn, cur, pending, done, notes):
+                            rebuild.append((node.name, model_world_points(moved, zpos)))
+                        else:
+                            rebuild.append((node.name, None))      # (done: not again for the other bundle)
                 elif node.kind == "zone" and mover:
                     # a moving part's riding collision: around its pivot -- turned and scaled there, not moved
                     out = ref
                     if not ident:
                         try:
-                            for k, a, b, c in steps:
-                                if k == "s":
-                                    out = boundmove.scale(out, a, b, c, about=(0.0, 0.0, 0.0))
-                                elif k == "r":
-                                    out = boundmove.rotate_y(out, a, about=(0.0, 0.0, 0.0))
+                            still = [st for st in steps if st[0] != "t"]
+                            if still:
+                                out = boundmove.moved(ref, lambda x, y, z: _transform_point((x, y, z), still,
+                                                                                            (0.0, 0.0, 0.0)))
                         except boundmove.NotEditable as ex:
                             notes.append("%s could not be turned with it: %s" % (name, ex))
                             continue
@@ -768,13 +976,8 @@ def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collisi
                     out = ref
                     if not ident:
                         try:
-                            for k, a, b, c in steps:
-                                if k == "t":
-                                    out = boundmove.translate(out, a, b, c)
-                                elif k == "s":
-                                    out = boundmove.scale(out, a, b, c, about=about)
-                                else:
-                                    out = boundmove.rotate_y(out, a, about=about)
+                            out = boundmove.moved(ref, lambda x, y, z, _a=tuple(about):
+                                                  _transform_point((x, y, z), steps, _a))
                         except boundmove.NotEditable as ex:
                             notes.append("%s could not be moved with it: %s" % (name, ex))
                             continue
@@ -792,6 +995,8 @@ def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collisi
     for f in changed:
         store.write(f, pending[f])
     for zname, wt in rebuild:
+        if wt is None:
+            continue
         # the model's collision made again from the model as it now stands (welded, cut into pieces): a shell stretched
         # in place by a scale loaded in the game and stopped nothing (2026-11-18)
         try:
@@ -800,6 +1005,17 @@ def reshape(studio, arc, lvl, nodes, ops, label, pivot=None, total=True, collisi
             changed.append("collision")
         except Exception as ex:                             # noqa: BLE001
             notes.append("%s: its collision was not made again (%s)" % (zname, ex))
+    for zname in skies:
+        try:
+            gone = pieces_of(_bnds_names(store), zname)
+            if gone:
+                CC.remove_many(store, gone)
+                changed.append("collision")
+                notes.append("%s is the sky (it follows the player): its collision was taken out (%d piece(s))"
+                             % (zname, len(gone)))
+        except Exception as ex:                             # noqa: BLE001
+            notes.append("%s: its collision was not taken out (%s)" % (zname, ex))
+    store.flush()
     for key, e, parts in keys:
         if total:
             e["hist"][_sha(_key_bytes(store, parts[0]))] = dict(shape)
@@ -988,3 +1204,85 @@ def set_model_collision(store, zone_name, tri_points, solid=True):
 
 def model_world_points(tris, offset=(0.0, 0.0, 0.0)):
     return [tuple(tuple(c.position[k] + offset[k] for k in range(3)) for c in t.corners) for t in tris]
+
+
+def set_skybox(studio, arc, lvl, zone, on, label="skybox"):
+    """A model made the level's sky -- it follows the player -- or back to a plain one (2026-12-23, the user: "an option
+    for making a skybox follow the player"): its zone renamed zone_skydome_<name> / back, in the level's zone files
+    (the game draws a zone named so as the sky, kept round the camera). One Ctrl+Z. -> {zone: its new name}."""
+    #
+    # Any model of any level (2026-12-24, the user: "Attach Skybox to Player" for a skydome placed from the library on
+    # a new level): a level of the mods folder (a new one -- on the working disc too after a PS2 build), else the
+    # working disc's own zone files, each one that names the zone. Its collision pieces (bound_<name>, bound_<name>pN:
+    # a model placed from another level brings its own) are taken out when it becomes the sky -- the sky goes round
+    # the player, collision left where it stood would be invisible walls. Every file one Ctrl+Z.
+    from . import collcreate as CC
+    from .studio import _data_editor_for
+    if not zone.lower().startswith("zone_"):
+        raise ModelError("%s is not a model (a zone)" % zone)
+    body = zone[len("zone_"):]
+    is_sky = body.lower().startswith("skydome")
+    if bool(on) == is_sky:
+        return dict(zone=zone, changed=False)
+    if on:
+        new = "zone_skydome_" + body
+    else:
+        new = "zone_" + (re.sub(r"(?i)^skydome_?", "", body) or "sky")
+    grp = studio.journal.new_group()
+    store = CC.folder_store(_data_editor_for(studio), arc)
+    folder_level = store is not None and studio._stockless_folder(arc)
+    if folder_level:
+        store.writer = lambda n, d, _g=grp: studio.write(arc, n, d, label, _g)
+        zones = [zf for zf, _p in _zone_files(store, lvl)]
+
+        def read(f):
+            return store.read(f)
+
+        def write(f, data):
+            store.write(f, data)
+    else:
+        # the working disc's level: the zone files its nodes come from
+        zones = list(dict.fromkeys(n.source for n in lvl.nodes
+                                   if n.kind == "zone" and n.name == zone and str(n.source).lower().endswith(".znes")))
+
+        def read(f):
+            data = studio._read_level_file(arc, f)
+            if data is None:
+                raise ModelError("%s could not be read" % f)
+            return data
+
+        def write(f, data):
+            studio.write(arc, f, data, label, grp)
+    texts = {}
+    for zf in zones:
+        text = read(zf).decode("latin-1")
+        if re.search(r"(?m)node\s+%s\s*\{" % re.escape(new), text):
+            raise ModelError("%s is already in the level" % new)
+        texts[zf] = text
+    done = 0
+    for zf, text in texts.items():
+        text2, n = re.subn(r"(?m)(node\s+)%s(\s*\{)" % re.escape(zone), lambda m: m.group(1) + new + m.group(2), text)
+        if n:
+            write(zf, text2.encode("latin-1"))
+            done += n
+    if not done:
+        raise ModelError("%s is in none of this level's zone files" % zone)
+    removed = 0
+    note = None
+    if on:
+        try:
+            if folder_level:
+                cstore = store
+            else:
+                lvl._load_rsc()
+                cstore = CC.DiscStore(studio, arc, lvl, label)
+                cstore.group = grp
+            names = _bnds_names(cstore)
+            # named after the model as it was, or already as the sky (one placed from another level's sky)
+            gone = list(dict.fromkeys(pieces_of(names, zone) + pieces_of(names, new)))
+            if gone:
+                removed = CC.remove_many(cstore, gone)
+        except Exception as ex:                             # noqa: BLE001
+            note = "its collision was not taken out (%s)" % ex
+    studio._drop_level(arc)
+    return dict(zone=new, changed=True, collision_removed=removed, note=note)

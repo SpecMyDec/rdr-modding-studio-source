@@ -22,10 +22,17 @@ import sys
 # their licences do not belong in it either.
 SHIPPED = ["pillow", "numpy", "pywebview", "pythonnet", "clr_loader",
            "cffi", "pycparser", "bottle", "proxy_tools", "typing_extensions",
-           "pywin32_ctypes"]
+           "pywin32_ctypes", "imageio_ffmpeg",
+           # the Linux AppImage's window
+           "pyqt6", "pyqt6-webengine", "pyqt6-sip", "pyqt6-qt6", "pyqt6-webengine-qt6", "qtpy", "packaging"]
+
+LINUX = os.name == "posix"
 
 
 def _site_packages(venv_dir):
+    if LINUX:
+        import sysconfig
+        return sysconfig.get_paths()["purelib"]
     p = os.path.join(venv_dir, "Lib", "site-packages")
     return p if os.path.isdir(p) else None
 
@@ -64,7 +71,7 @@ def collect(venv_dir, dest, extra=()):
     sp = _site_packages(venv_dir)
     dists = _dist_infos(sp) if sp else {}
 
-    for pkg in SHIPPED:
+    for pkg in SHIPPED if LINUX else [x for x in SHIPPED if "qt" not in x and x != "packaging"]:
         # dist-info folder names normalise _ to -; the SHIPPED list is written
         # the way people say the names, so normalise here rather than there.
         d = dists.get(pkg) or dists.get(pkg.replace("_", "-"))
@@ -110,6 +117,51 @@ def collect(venv_dir, dest, extra=()):
                      % (name, text.strip()))
         rows.append(("three.js", "header from %s" % name))
 
+    # ffmpeg (Media > Videos): a program of its own, run as one, under the GPL version 3 -- its text goes along, and where
+    # the source of this very version is.
+    bins = os.path.join(sp, "imageio_ffmpeg", "binaries") if sp else ""
+    exe = next((f for f in sorted(os.listdir(bins)) if f.startswith("ffmpeg-")), "") \
+        if bins and os.path.isdir(bins) else ""
+    if exe:
+        ver = (re.search(r"v([\d.]+?)(?:\.exe)?$", exe) or [None, ""])[1]
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "licences", "gpl-3.0.txt"), encoding="utf-8") as fh:
+            gpl = fh.read()
+        with open(os.path.join(out_dir, "ffmpeg-LICENSE.txt"), "w", encoding="utf-8") as fh:
+            fh.write("FFmpeg %s (%s), unchanged, %s\n"
+                     "Copyright (c) 2000-2026 the FFmpeg developers. Licensed under the GNU General Public License,\n"
+                     "version 3 (below). The Studio runs it as a separate program.\n\n"
+                     "Its source code: https://ffmpeg.org/releases/ffmpeg-%s.tar.xz\n"
+                     "How it was built, and the libraries in it: %s\n\n%s"
+                     % (ver, exe, "John Van Sickle's static build, https://johnvansickle.com/ffmpeg/" if LINUX else
+                        "the 'essentials' build of https://www.gyan.dev/ffmpeg/builds/", ver,
+                        "https://johnvansickle.com/ffmpeg/release-source/" if LINUX else
+                        "https://github.com/GyanD/codexffmpeg/releases", gpl))
+        rows.append(("ffmpeg", "GPL version 3, %s" % ver))
+
+    if LINUX:
+        # the window: PyQt6 is under the GPL version 3, Qt and Qt WebEngine (Chromium inside) under the LGPL version 3.
+        # The Studio's own code stays MIT; this download as a whole goes out under the GPL version 3.
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "licences", "gpl-3.0.txt"), encoding="utf-8") as fh:
+            gpl = fh.read()
+        have = {k: os.path.basename(v)[:-len(".dist-info")].split("-")[-1] for k, v in dists.items()}
+        with open(os.path.join(out_dir, "PyQt6-and-Qt-LICENSE.txt"), "w", encoding="utf-8") as fh:
+            fh.write("PyQt6 %s and PyQt6-WebEngine %s, Copyright (c) Riverbank Computing Limited, GNU General Public\n"
+                     "License version 3 (below). Source: https://pypi.org/project/PyQt6/#files and\n"
+                     "https://pypi.org/project/PyQt6-WebEngine/#files\n\n"
+                     "Qt %s and Qt WebEngine %s, Copyright (c) The Qt Company Ltd. and other contributors, GNU Lesser\n"
+                     "General Public License version 3 (the GPL below with the additions at\n"
+                     "https://www.gnu.org/licenses/lgpl-3.0.html). Qt WebEngine holds Chromium, whose parts have\n"
+                     "licences of their own (https://doc.qt.io/qt-6/qtwebengine-licensing.html).\n"
+                     "Source: https://download.qt.io/official_releases/qt/\n\n"
+                     "RDR Modding Studio's own code is under the MIT License; this AppImage, which holds PyQt6, goes\n"
+                     "out as a whole under the GNU General Public License version 3. Source:\n"
+                     "https://github.com/SpecMyDec/rdr-modding-studio-source\n\n%s"
+                     % (have.get("pyqt6", ""), have.get("pyqt6-webengine", ""), have.get("pyqt6-qt6", ""),
+                        have.get("pyqt6-webengine-qt6", ""), gpl))
+        rows.append(("PyQt6, Qt", "GPL version 3, LGPL version 3"))
+
     with open(os.path.join(out_dir, "INDEX.txt"), "w", encoding="utf-8") as fh:
         fh.write("Third-party components in this build\n")
         fh.write("=" * 36 + "\n\n")
@@ -118,8 +170,9 @@ def collect(venv_dir, dest, extra=()):
                  "bundled here.\n\n")
         for name, status in rows:
             fh.write("  %-20s %s\n" % (name, status))
-        fh.write("\nThe Microsoft Edge WebView2 Runtime is NOT redistributed. "
-                 "The app\nuses the copy already installed on your system.\n")
+        if not LINUX:
+            fh.write("\nThe Microsoft Edge WebView2 Runtime is NOT redistributed. "
+                     "The app\nuses the copy already installed on your system.\n")
     return rows
 
 

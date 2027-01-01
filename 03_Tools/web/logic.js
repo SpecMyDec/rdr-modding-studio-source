@@ -429,7 +429,17 @@ async function loadSubDoors(arc) {
     wpn.title = 'What the player arrives carrying: Name:ammo, comma between (Scorpion:150, Knife:20). Empty: keep what you carry.';
     wpn.style.cssText = 'font-size:12px;min-width:0';
     wpn.onchange = async () => { await setOpt({ weapons: wpn.value }); };
-    grid.append(el('span', 'muted', 'Character'), who, el('span', 'muted', 'Weapons'), wpn);
+    const say = (key, ph, title) => {
+      const n = document.createElement('input');
+      n.value = d[key] || ''; n.maxLength = 80; n.placeholder = ph; n.title = title;
+      n.style.cssText = 'font-size:12px;min-width:0';
+      n.onchange = async () => { if (await setOpt({ [key]: n.value })) d[key] = n.value.trim(); else n.value = d[key] || ''; };
+      return n;
+    };
+    grid.append(el('span', 'muted', 'Character'), who, el('span', 'muted', 'Weapons'), wpn,
+      el('span', 'muted', 'Prompt'), say('say', `Press X / E to go to ${nice(d.to)}`, 'What the game writes while the player stands at this door. Empty: the usual words.'),
+      el('span', 'muted', 'Prompt while shut'), say('say_shut', `Finish ${nice(d.from)} to go on to ${nice(d.to)}`,
+        'What it writes while the door is still shut: before this level\u2019s goal, or before its conditions are met (a door with conditions shows nothing till then unless you write something here).'));
     card.append(grid);
     // checkboxes
     const checks = el('div');
@@ -447,6 +457,9 @@ async function loadSubDoors(arc) {
       box('Keep same bank amount', d.keep_bank !== false,
         'The money the player has goes with them through this door, whatever character they become. Off: the character has its own money there.',
         (v) => setOpt({ keep_bank: v })),
+      box('Add ammo on top', !!d.stack_ammo,
+        'Off: the player comes out with exactly the cartridges set under Weapons. On: they are added to what the player already has, each time.',
+        (v) => setOpt({ stack_ammo: v })),
       box("Unlock after this level's goal", !!d.after_done,
         "The door (and its \u201cPress \u25a1 to go to\u2026\u201d prompt) shows only once this area's own ending has run. Off: open from the start.",
         (v) => setOpt({ after_done: v })));

@@ -285,7 +285,7 @@ FACES = {"barman": "own07", "carnaby": "own02", "earlweatherby": "own01", "fitch
 # list; a talking face's by who speaks, in which chapter): {show: stream of streams.dat}
 SOUNDS = {
     "lvl_bank_pupshow_01": "ghost_bank_close03_plii",
-    "lvl_tombsher_pupshow_01": "brim_open_01_plii",
+    "lvl_tombsher_pupshow_01": "brim_close01a_plii",   # the office's list (snd_3598) code 2, as brim_kng_pupshow_01 plays it
     "fac_brim01_barman_01": "hanzkenyon_brim1_01", "fac_brim01_bma_01": "chryllynn_brim1_01",
     "fac_brim01_bma_02": "chryllynn_brim1_02", "fac_brim01_bma_03": "chryllynn_brim1_03",
     "fac_brim01_carnaby_01": "cp_brim1_01b", "fac_brim01_earlweatherby_01": "earlweatherby_brim1_01",

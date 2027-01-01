@@ -935,7 +935,7 @@ export function createAnimPlayer(container, animBuf, skelText, opts = {}) {
     orders: EULER_ORDERS,
     get order() { return order; },
     // stage mode: the three.js objects the caller places itself
-    stage: stage ? { scene, camera, rigRoot, renderer } : null,
+    stage: stage ? { scene, camera, rigRoot, renderer, boneObjs, bones } : null,
     // the clip's lowest point over all its keys (the feet), in the skeleton's own space
     get floorY() { return box.min.y; },
     three: { scene, camera, controls, grid },

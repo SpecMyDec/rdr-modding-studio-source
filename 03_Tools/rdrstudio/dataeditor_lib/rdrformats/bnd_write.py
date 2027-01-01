@@ -78,11 +78,32 @@ def faces_from_polygons(vertices: list, polygons: list, material: int = 0, tol: 
     return good
 
 
+def solid_faces(vertices: list, faces: list) -> list:
+    """The faces that have a side to face: one with no area gets a normal of 0,0,0, and the game's sweep then takes a player
+    anywhere within the whole bound's radius as touching it -- he runs on the spot (2026-12-28, "I can't walk while near
+    brimstone": 4 such faces of one wall held him from 45 m away). None of the shipped bounds has one. A four-cornered
+    face whose first three corners lie on a line is turned round to start at three that do not."""
+    good = []
+    for cs, m in faces:
+        cs = list(cs)[:4]
+        for k in range(len(cs)):
+            q = cs[k:] + cs[:k]
+            p = [vertices[i] for i in q[:3]]
+            u, v = _sub(p[1], p[0]), _sub(p[2], p[0])
+            n = _cross(u, v)
+            long2 = max(sum(x * x for x in u), sum(x * x for x in v))
+            if sum(x * x for x in n) > max(1e-16, 1e-10 * long2 * long2):
+                good.append((q, m))
+                break
+    return good
+
+
 def write(vertices: list, faces: list, materials=(1,), leaf_faces: int = LEAF_FACES, min_split: float = MIN_SPLIT) -> bytes:
     """A BND0 from vertices [(x, y, z) game space, world] and faces [(corner indices: 3 or 4, flat and convex,
     the normal by the first three's right-hand rule; material index into materials)]. materials: PMT0 chunk
     numbers (1: default). leaf_faces / min_split: a node is split while it holds more faces and is wider (bigger
     leaves: a smaller bound -- LIGHT_LEAF -- the shipped ones hold up to 193 faces a leaf)."""
+    faces = solid_faces(vertices, faces)
     nv, nf, nm = len(vertices), len(faces), len(materials)
     if not nv or not nf:
         raise ValueError('a bound needs vertices and faces')

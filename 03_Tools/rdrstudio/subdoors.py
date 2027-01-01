@@ -112,6 +112,60 @@ def ensure_entry(s, archive, level, arrive):
     group = s.journal.new_group()
     DW._put(s, archive, subname, text.encode('latin-1'), '%s: %s listed as a sub area' % (archive.split('/')[-1], level), group)
     notes.append('%s listed in %s (arrives at %.2f %.2f %.2f)' % ((level, subname) + tuple(arrive)))
+    return notes + keepers(s, archive)
+
+
+def keepers(s, archive):
+    """The people the game's own doors change, written into the areas brought into `archive` -> notes. Every Tombstone
+    shop lists the gun shop's owner (own01) and its door draws somebody else on him (its .sub: SubstitutionType own01,
+    SubstitutionModel own06 at the tailor's). In a chain that cannot be used (left by another door, the changed model is
+    freed while drawn), so whoever stood behind any counter was the gun shop's owner (2026-12-19): there the area's own
+    roster gets the right person instead, files and all."""
+    from . import charbring as CB, doorwork as DW, links as L
+    notes = []
+    try:
+        _master, subs = levels(s, archive)
+    except Exception:                                           # noqa: BLE001
+        return notes
+    names = DW._names(s, archive)
+    swaps = {}
+    for level in subs:
+        home = DW.find_level(s, level)
+        if not home or home.upper() == archive.upper():
+            continue
+        if home not in swaps:
+            swaps[home] = {}
+            try:
+                g = s.vanilla.archive(home)
+                for e in g:
+                    if e.name.lower().endswith('.sub'):
+                        for d in L.parse(g.read(e.name)):
+                            t, m = (str(d.values.get(k) or '').strip().lower() for k in ('sub_type', 'sub_model'))
+                            if t and m and '<' not in t + m and t != m:
+                                swaps[home][str(d.values.get('level') or '').lower()] = (t, m)
+            except Exception:                                   # noqa: BLE001
+                pass
+        if level.lower() not in swaps[home]:
+            continue
+        old, new = swaps[home][level.lower()]
+        for low, real in sorted(names.items()):
+            if not re.fullmatch(re.escape(level.lower()) + r'_var_\d+\.enm', low):
+                continue
+            data = DW._read(s, archive, real) or b''
+            out = re.sub((r'(?mi)^([ \t]*Type[ \t]+)%s(?=\s)' % re.escape(old)).encode(), lambda m: m.group(1) + new.encode(), data)
+            if out == data:
+                continue
+            label = '%s: %s in %s' % (archive.split('/')[-1], new, level)
+            group = s.journal.new_group()
+            CB.bring(s, archive, new, label, group)
+            # only the look is his, as the game's door does it: he moves and speaks as the one he stands in for (the
+            # general store's own04 has a stand of his own without a .gait, and the level stopped loading, 2026-12-19)
+            for ext in ('.rep', '.msd', '.swt'):
+                moves = DW._read(s, archive, old + ext)
+                if moves is not None and DW._read(s, archive, new + ext) != moves:
+                    DW._put(s, archive, new + ext, moves, label, group)
+            DW._put(s, archive, real, out, label, group)
+            notes.append('%s: %s behind the counter, as its own door has it' % (real, new))
     return notes
 
 
@@ -223,13 +277,25 @@ def cond_choices(s, archive, level):
     return {'ok': True, 'level': level, 'who': out, 'flags': flags}
 
 
+def clean_say(text):
+    """A prompt's words: one line of what the game's font has, at most 80 letters (the recomp reads no more)."""
+    t = ' '.join(str(text or '').replace('_', ' ').split())
+    bad = sorted({c for c in t if not 32 <= ord(c) < 127})
+    if bad:
+        raise SubDoorError('The prompt can only use plain letters, figures and signs (not %s).' % ' '.join(bad))
+    if len(t) > 80:
+        raise SubDoorError('The prompt is %d letters long; 80 fit.' % len(t))
+    return t
+
+
 def set_options(s, archive, index, after_done=None, set_var=None, if_var=None, character=None, weapons=None,
-                keep_bank=None, conds=None, ck_restart=None, ck_retry=None):
+                keep_bank=None, conds=None, ck_restart=None, ck_retry=None, stack_ammo=None, say=None, say_shut=None):
     """A door's options: after_done (it opens once its area's own ending has run), set_var (the area it leads to runs
     that chapter, Brimstone's 1-7), if_var (the door is there only in that chapter of its own area), character (the
     player rebuilt as it on the way through; "" = as they are), weapons ("Scorpion:150, Knife:20"; "" = keep what they
     carry), keep_bank (the money goes with the player; off: the character's own), conds (the door is there only once each
-    has been so, clean_conds), ck_restart / ck_retry (a checkpoint: Restart Level / Retry after dying come back to where
+    has been so, clean_conds), stack_ammo (the door's cartridges on top of what the player has; off: exactly the door's),
+    say / say_shut (the prompt's words while the door is open / while it is not; "" = the usual ones), ck_restart / ck_retry (a checkpoint: Restart Level / Retry after dying come back to where
     it leads). -> {ok, doors}"""
     de = _home(s)
     d = all_doors(de.home)
@@ -256,6 +322,19 @@ def set_options(s, archive, index, after_done=None, set_var=None, if_var=None, c
             e.pop('keep_bank', None)
         else:
             e['keep_bank'] = False
+    if stack_ammo is not None:
+        if stack_ammo:
+            e['stack_ammo'] = True
+        else:
+            e.pop('stack_ammo', None)
+    for key, v in (('say', say), ('say_shut', say_shut)):
+        if v is None:
+            continue
+        v = clean_say(v)
+        if v:
+            e[key] = v
+        else:
+            e.pop(key, None)
     if conds is not None:
         c = clean_conds(conds)
         if c:
@@ -368,6 +447,11 @@ def lines(home):
                 line += ' at=%.3f,%.3f,%.3f' % tuple(float(v) for v in e['arrive_at'])
             if e.get('keep_bank') is False:
                 line += ' newbank'     # the character keeps its own money there (default: the money goes with the player)
+            if e.get('stack_ammo'):
+                line += ' stackammo'   # its cartridges are added to what the player has (default: exactly the door's)
+            for key, word in (('say', 'say'), ('say_shut', 'shut')):
+                if e.get(key):
+                    line += ' %s=%s' % (word, e[key].replace(' ', '_'))
             if e.get('conds'):
                 # the door is there only once each of these has been so (the recomp watches them, game/subarea_loadout.cpp
                 # DoorCondTick): a character in an AI state, a flag set -- both by the game's name hash

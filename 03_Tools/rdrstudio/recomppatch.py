@@ -59,6 +59,15 @@ def disc_entry(assets):
     return struct.unpack_from('<I', head, 0x128)[0] ^ _RETAIL_KEY
 
 
+def online_build(exe):
+    """'' for a RDR.exe without RDR Online, 'studio' for one that reads the Studio's mods too, 'plain' for the others."""
+    with open(exe, 'rb') as f:
+        b = f.read()
+    if b'RDR-ONLINE-BUILD' not in b:
+        return ''
+    return 'studio' if b'rdrstudio_hooks' in b and b'showdown_modes.txt' in b else 'plain'
+
+
 def status(exe, assets=''):
     """{'state': ok | needs | dev | no_bundle | region | no_disc | no_exe, 'message': ...} for the RDR.exe given."""
     if not exe or not os.path.isfile(exe):
@@ -66,6 +75,12 @@ def status(exe, assets=''):
     root = os.path.dirname(exe)
     if os.path.isfile(os.path.join(root, 'CMakeCache.txt')) or os.path.isfile(os.path.join(root, 'build.ninja')):
         return {'state': 'dev', 'message': 'A recomp build folder: its own RDR.exe is kept'}
+    online = online_build(exe)       # the Studio's own RDR.exe has no online play: never put over one that has
+    if online == 'studio':
+        return {'state': 'ok', 'message': 'RDR Online with the Studio\'s files: its own RDR.exe is kept'}
+    if online:
+        return {'state': 'online', 'message': 'This RDR.exe is RDR Online without the mods folder loader: it is left as '
+                'it is and does not show Studio mods. Pick a recomp without it, or an RDR Online made with the loader'}
     b = bundle_dir()
     if not b:
         return {'state': 'no_bundle', 'message': 'This copy of the Studio has no recomp files to put in'}

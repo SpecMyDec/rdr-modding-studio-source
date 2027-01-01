@@ -988,6 +988,7 @@ try {
     <span id="hdrDisc" class="pill" title="What is on the working disc right now">…</span>
     <span class="spacer"></span>
     <button id="btnPalette" class="ghost" title="Jump to anything (Ctrl+K)">Search <kbd>Ctrl+K</kbd></button>
+    <button id="btnSaveLevel" style="flex:none" title="Nothing to save: every move is written. Ctrl+S">Save Level</button>
     <button id="btnUndo" style="flex:none" title="Ctrl+Z" disabled>Undo</button>
     <button id="btnRedo" style="flex:none" title="Ctrl+Y" disabled>Redo</button>
     <!-- "What's changed?" was here and is gone. It scanned the whole 2.2 GB
@@ -1007,7 +1008,7 @@ try {
          do I hand it over. -->
     <button id="hdrNewMod" title="Start a new mod: the current one is kept as a mod pack in your exports folder (Import mod brings it back), then the Data Editor's .dat folders and Workbench are emptied and the working disc is reset to stock">New mod…</button>
     <button id="hdrExport" class="primary" title="Get your mod out: mod pack, mod file, patch, or playable ISO">Build &amp; share…</button>
-    <button id="hdrImportPack" title="Import a mod pack (.zip from Build &amp; share): its files go on your working disc, its Data Editor files back into the .dat folders and Workbench">Import mod…</button>
+    <button id="hdrImportPack" title="Add a mod someone sent you: a whole Mod (.rdrmod), a mod pack (.zip from Build &amp; share) or a saved version (.rdrmod.json). A whole Mod can be built into the game straight away">Import mod…</button>
     <!-- Build: the changes waiting to go on the disc (queued rebuilds, Data Editor
          mods not built yet). Greyed out when there are none. -->
     <button id="btnBuild" disabled title="Nothing to build: every change is on the working disc">Build</button>
@@ -1130,6 +1131,15 @@ try {
       <button data-tab="anim" data-ws="ANIMATION"
               title="Watch character animations play on their skeleton; export them to Blender">Animations</button>
     </span>
+    <!-- Showdown: its game modes (the Game Modes list, Survival's rounds / enemies / store) and its characters (the
+         character select). Asked 2026-12-18: its own tab next to Level and Animations. -->
+    <span class="ws" data-ws="SHOWDOWN">
+      <span class="wslabel">Showdown</span>
+      <button data-tab="gamemodes" data-ws="SHOWDOWN"
+              title="Showdown's game modes: the game's three, Survival, and modes of your own -- their rules, Survival's rounds, enemies, store and voice lines">Gamemodes</button>
+      <button data-tab="sdchars" data-ws="SHOWDOWN"
+              title="Showdown's characters: the character select (photos, pointers, lineups, backgrounds), adding a character to Showdown, new Showdown characters">Showdown Characters</button>
+    </span>
     <span class="ws" data-ws="LOGIC">
       <span class="wslabel">Logic</span>
       <button data-tab="cast" data-ws="LOGIC"
@@ -1147,6 +1157,12 @@ try {
               title="AI Action: the .actb action files the state machines run -- each a list of actions, each running its commands while a condition holds. Edit them, or add new ones.">AI Action</button>
       <button data-tab="behaviour" data-ws="LOGIC" class="ro"
               title="AI condition vocabulary. Browse only in this panel — whether the vocabulary can be changed in the executable has not been tested.">AI conditions</button>
+    </span>
+    <!-- Abilities (2026-12-23, asked: "its own tab next to Weapons & Creatures and Logic"): the special moves -->
+    <span class="ws" data-ws="ABILITIES">
+      <span class="wslabel">Abilities</span>
+      <button data-tab="abilities" data-ws="ABILITIES"
+              title="The special moves (spmoves): each ability's numbers per character, the timed upgrades, and abilities of your own">Abilities</button>
     </span>
     <span class="ws" data-ws="BALANCE">
       <span class="wslabel">Weapons &amp; Creatures</span>
@@ -1282,6 +1298,13 @@ try {
         <div class="pad" id="layers"
              style="flex:1 1 auto; min-height:130px; max-height:40%;
                     overflow:auto"></div>
+        <!-- 2026-12-24, the user: "a new select mode that has a checkbox next to all different types of objects that if
+             checked means it can be selected in the 3D viewer and if unchecked gets ignored by any mouse click select" -->
+        <h2>Click selects</h2>
+        <div class="pad" id="selFilter" style="padding-top:4px;font-size:12px;display:flex;flex-wrap:wrap;gap:2px 10px"></div>
+        <!-- 2026-12-24, the user: "Make a Zombies tab for all zombie related objects in the 3D Editor" -->
+        <h2 id="zmHead" style="display:none">Zombies</h2>
+        <div class="pad" id="zmTab" style="display:none;padding-top:5px"></div>
         <h2>Add to level</h2>
         <div class="pad" id="addPanel" style="padding-top:5px"></div>
         <h2>Collision editor</h2>
@@ -1354,6 +1377,7 @@ try {
             <div class="muted">Fly mode (View settings): WASD, no button held</div>
             <div><kbd>LMB</kbd> select · <kbd>Shift</kbd>/<kbd>Ctrl</kbd>+click add · <kbd>B</kbd> box select · <kbd>RMB</kbd> pan · wheel zoom</div>
             <div><kbd>G</kbd> move · <kbd>R</kbd> rotate · <kbd>Shift+S</kbd> scale · <kbd>T</kbd> edit points · <kbd>F</kbd> frame</div>
+            <div><kbd>Tab</kbd> a spline's points (<kbd>Del</kbd> removes one) · numpad <kbd>.</kbd> frame, or its row over the list</div>
             <div><kbd>Ctrl</kbd>+<kbd>D</kbd> duplicate · <kbd>Del</kbd> delete</div>
             <div><kbd>←→↑↓</kbd> nudge 0.1 m · <kbd>Shift</kbd> 1 m</div>
             <div><kbd>PgUp</kbd>/<kbd>PgDn</kbd> up / down</div>
@@ -1811,12 +1835,15 @@ try {
         <div id="cutStage" style="flex:1;min-height:0;position:relative;overflow:hidden;background:#0d1114"></div>
         <div class="bar" style="gap:8px">
           <button id="cutPlay" disabled>Play</button>
+          <label style="display:flex;gap:5px;align-items:center" title="The cutscene's sound: untick to watch it without"><input type="checkbox" id="cutSound" checked> Sound</label>
           <input type="range" id="cutScrub" min="0" max="0" value="0" style="flex:1" disabled>
           <span id="cutTime" class="muted" style="min-width:150px"></span>
           <label style="display:flex;gap:5px;align-items:center"><input type="checkbox" id="cutCam" checked> Scene camera</label>
+          <label style="display:flex;gap:5px;align-items:center" title="How fast your own camera flies here (W A S D, Q E): the same as View settings › Fly speed"><span class="muted">Fly</span><input type="range" id="cutFlySpeed" min="0.25" max="4" step="0.25" style="width:70px"><span id="cutFlySpeedSay" class="muted"></span></label>
           <label style="display:flex;gap:5px;align-items:center"><input type="checkbox" id="cutThings" checked> Weapons and things</label>
           <label style="display:flex;gap:5px;align-items:center" title="The level the cutscene was filmed in"><input type="checkbox" id="cutMap" checked> Map</label>
-          <button id="cutExport" disabled title="The whole cutscene as one .glb for Blender: the people on their bones with their faces, what they carry, the camera, and the level when Map is ticked">Export scene</button>
+          <label style="display:flex;gap:5px;align-items:center" title="Export scene writes the level the cutscene was filmed in too, whether or not Map shows it"><input type="checkbox" id="cutExportMap" checked> with the map</label>
+          <button id="cutExport" disabled title="The whole cutscene as one .glb for Blender: the people on their bones with their faces, what they carry, the camera, and the level when &quot;with the map&quot; is ticked">Export scene</button>
           <button id="cutImport" disabled title="That .glb back from Blender: the parts you changed go into the cutscene">Import scene</button>
         </div>
         <div class="pad muted" id="cutMsg">Pick a cutscene on the left.</div>
@@ -1846,6 +1873,7 @@ try {
       <div style="flex:1; display:flex; flex-direction:column; min-width:0">
         <div class="bar">
           <select id="lshLevel" style="width:260px"></select>
+          <button id="lshSceneSaveTop" style="display:none" title="The same as Save scene at the bottom of the Scene numbers: writes the ones changed">Save scene</button>
           <span id="lshNote" class="muted"></span>
         </div>
         <!-- two columns: the settings scroll by themselves, the preview stays where it is (2026-12-09, asked) -->
@@ -1923,6 +1951,32 @@ try {
               <label for="lshWEndLH">Left end</label><input id="lshWEndLHFind" placeholder="filter..."><select id="lshWEndLH"></select>
             </div>
             <button id="lshWAnimSave" style="margin-top:8px">Save weapon animations</button>
+            <h3 style="margin:18px 0 4px">More characters and props</h3>
+            <p class="muted" style="margin-top:0">Up to 4 more characters, each with its own looping animation, and up to
+              8 props (any model in SWAT.DAT), placed around the main character: x to the side, y up, z forward, in metres,
+              from where the main character stands. A prop can ride a bone (wrist_r is the right hand, head...) of the main character or of
+              one of these. In the preview, tick <b>free camera</b> and click one to move it with the gizmo (G move, R turn,
+              Esc lets go). Both consoles (the Xbox recomp reads them after Sync to Xbox); each one is loaded while the
+              level loads, so keep to a few.</p>
+            <div id="lshExtras" style="display:flex;flex-direction:column;gap:4px;max-width:900px"></div>
+            <div id="lshRoom" class="dim" style="font-size:12px;margin-top:4px"></div>
+            <div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap">
+              <button id="lshAddChar" title="Another character (up to 4), with its own looping animation">+ Add a character</button>
+              <button id="lshAddProp" title="A prop (up to 8): any model in SWAT.DAT">+ Add a prop</button>
+              <button id="lshExtrasSave">Save characters and props</button>
+            </div>
+            <datalist id="lshAnimNames"></datalist>
+            <datalist id="lshPropNames"></datalist>
+            <datalist id="lshBoneNames"><option value="wrist_r"><option value="wrist_l"><option value="head"><option value="neck_01"><option value="spine_02"><option value="spine_01"><option value="pelvis"><option value="elbow_r"><option value="elbow_l"><option value="shoulder_r"><option value="shoulder_l"><option value="hip_r"><option value="hip_l"><option value="knee_r"><option value="knee_l"><option value="ankle_r"><option value="ankle_l"><option value="root"></datalist>
+            <h3 style="margin:18px 0 4px">Sounds</h3>
+            <p class="muted" style="margin-top:0">What the load screen plays as its animations run: each sound at a frame
+              of its animation (the gun's spin and catch, a knife thrown...). The list is the game's sound list it comes
+              from (0 the game's own, 1-8 weapons, characters and more, 100 the level's own -- a number there plays this
+              level's sound of that number, so its name is the game's plan for it). ▶ plays it. Saving gives this level a
+              copy of the animation with these sounds (<i>clip</i>_snd, in its .dat folder): other levels that show the same
+              animation keep theirs. Both consoles.</p>
+            <div id="lshSounds" style="max-width:900px"></div>
+            <audio id="lshSoundPlay" style="display:none"></audio>
             <h3 style="margin:18px 0 4px">Scene</h3>
             <p class="muted" style="margin-top:0">Everything else the load screen draws: the five camera shots (field of view,
               distance, angle round and up, the character's turn, height and how long each holds -- the game loops
@@ -1943,14 +1997,21 @@ try {
               <label title="The sun moves as the level loads: this sets how far along the loading is (Auto: over ten seconds)">loaded <input id="lshPrevLoad" type="range" min="-1" max="100" value="-1" style="width:90px"></label>
               <span id="lshPrevLoadTxt" class="dim">auto</span>
               <label title="The game shows the name for its show time (CharacterDisplayNameShowTime) and then fades it: untick to see that"><input type="checkbox" id="lshPrevKeep" checked> keep the name on</label>
+              <label title="Fly round the scene like the 3D editor: left-drag turns round, right-drag looks round, middle-drag (or Shift+left) slides, the wheel zooms, W A S D fly the way you look, Q / E down and up, Shift 4x, while the pointer is on the preview. The game's five shots show as camera outlines (the current one gold): click one to pick that shot"><input type="checkbox" id="lshPrevFree"> free camera</label>
+              <span id="lshPrevFreeBox" style="display:none;gap:6px;align-items:center">
+                <button id="lshPrevFreeReset" title="The free camera back to its first view">⌂</button>
+                <button id="lshPrevFromShot" title="Put the free camera where the picked shot looks from, to fly on from there">From shot</button>
+                <button id="lshPrevSetShot" class="primary" title="Make the picked shot look from where the free camera is now (its FieldOfView, Distance, Incline, RotateY and OffsetY in the table below; Azimuth 0, the camera turned to face the character's spot). Save scene writes it">Set shot from view</button>
+                <label title="The free camera's field of view, in degrees (Set shot from view gives the shot this one)">FOV <input id="lshPrevFov" type="number" min="10" max="100" step="1" value="50" style="width:48px"></label>
+              </span>
               <label><input type="checkbox" id="lshPrevWide"> widescreen</label>
               <label title="The level's film colour filter (its .film's colours), as the game puts it over the load screen"><input type="checkbox" id="lshPrevFilm" checked> film colours</label>
               <span id="lshPrevShotTxt" class="dim"></span>
             </div>
             <div id="lshPrevNote" class="dim" style="font-size:11px;margin-top:3px"></div>
             <div class="dim" style="font-size:11px;margin-top:3px">Drawn from the level's own numbers the way the game draws them
-              (the sky, sun, clouds and horizon, the five camera shots, the film colours, the name and its lines). The holsters aren't drawn (the weapon is), and the colours and the name's placing are close to the game's, not exact. The colours
-              follow Game: PS2 / Xbox (the Xbox draws the load screen much brighter). Drag the name to move it (Save
+              (the sky, sun, clouds and horizon, the five camera shots, the film colours, the name and its lines). The holsters aren't drawn (the weapon is), and the colours and the name's placing are close to the game's, not exact. The numbers and
+              colours follow Game: PS2 / Xbox: most levels have their own sky, sun and name place on each console. Drag the name to move it (Save
               scene keeps where it is).</div>
             <div id="lshPrev3d" style="position:fixed;left:-10000px;top:0;width:640px;height:448px"></div>
           </div>
@@ -2128,6 +2189,58 @@ try {
     </section>
 
     <!-- ---------------------------------------------------- animation -->
+    <!-- ABILITIES (web/abilities.js, rdrstudio/abilities.py) -->
+    <section class="tab" id="tab-abilities">
+      <div style="display:flex;height:100%;min-height:0;flex:1;min-width:0;width:100%">
+        <div style="width:260px;display:flex;flex-direction:column;border-right:1px solid var(--line);min-height:0">
+          <div class="bar"><b>Abilities</b></div>
+          <div class="pad"><input id="abFind" placeholder="Find an ability…" style="width:100%"></div>
+          <div id="abList" style="flex:1;overflow:auto"></div>
+        </div>
+        <div id="abBody" style="flex:1;min-width:0;overflow:auto;padding:12px 16px"></div>
+      </div>
+    </section>
+    <!-- SHOWDOWN > Gamemodes (web/showdown.js, rdrstudio/survival.py) -->
+    <section class="tab" id="tab-gamemodes">
+      <!-- (flex 1 / min-width 0: on a 1080p screen its wide rows had pushed the page past the window, cut off; 2026-12-21) -->
+      <div style="display:flex;height:100%;min-height:0;flex:1;min-width:0;width:100%">
+        <div style="width:250px;display:flex;flex-direction:column;border-right:1px solid var(--line);min-height:0">
+          <div class="bar"><b>Game modes</b></div>
+          <div id="gmList" style="flex:1;overflow:auto"></div>
+          <div class="pad" style="display:flex;flex-direction:column;gap:6px">
+            <div style="display:flex;gap:6px">
+              <button id="gmAddSurv" style="flex:1" title="Add a Survival mode: rounds of enemies, a store in the breaks, perk machines">+ Survival</button>
+              <button id="gmAddZomb" style="flex:1" title="Add a Zombies mode: Survival with zombies, ready made">+ Zombies</button>
+            </div>
+            <button id="gmAdd" title="A new mode in the Game Modes list, on the rules of one of the four">Add a mode…</button>
+            <button id="gmReset" class="ghost" title="Back to the game's own three modes (Survival and Zombies only when you add them)">Reset to defaults…</button>
+          </div>
+        </div>
+        <div style="flex:1;display:flex;flex-direction:column;min-width:0;min-height:0">
+          <div class="bar">
+            <span id="gmTitle" class="muted">Pick a mode</span>
+            <span style="flex:1"></span>
+            <span id="gmState" class="muted" style="font-size:12px"></span>
+            <button id="gmSave" class="primary" title="Save every mode. Nothing goes into the game until you Build: the Build applies the saved modes first">Save</button>
+          </div>
+          <div id="gmBody" style="flex:1;overflow:auto;padding:10px 14px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SHOWDOWN > Showdown Characters: the character select editor (dataeditor.js showdownEditor, drawn in the page) -->
+    <section class="tab" id="tab-sdchars">
+      <div style="display:flex;flex-direction:column;height:100%;min-height:0">
+        <div class="bar" style="gap:8px">
+          <b>Showdown characters</b>
+          <span style="flex:1"></span>
+          <button id="sdcAdd" class="ghost" title="Make a character playable in Showdown: its roster entry, name, portraits and place on the select screen">Add to Showdown…</button>
+          <button id="sdcNew" class="ghost" title="A brand-new Showdown character: its model, character files and pictures, then its place on the select screen">New Showdown character…</button>
+        </div>
+        <div id="sdcHost" style="flex:1;min-height:0;overflow:auto;width:100%"></div>
+      </div>
+    </section>
+
     <section class="tab" id="tab-anim">
       <div class="panel" style="width:280px">
         <h2>Animations</h2>
@@ -2197,12 +2310,29 @@ try {
           <button id="animExportAllBtn" style="width:100%;margin-top:5px"
                   title="Every clip on the disc as .bvh, by archive and skeleton, with an index.csv">
             Export all animations…</button>
-          <button id="animImportBtn" style="width:100%;margin-top:5px">
-            Import .bvh…</button>
-          <input id="animImportFile" type="file" accept=".bvh"
+          <button id="animImportBtn" style="width:100%;margin-top:5px"
+                  title="A .bvh, or an .fbx of the game's skeleton (Blender reads it in the background), into the clip picked">
+            Import BVH / FBX…</button>
+          <input id="animImportFile" type="file" accept=".bvh,.fbx"
                  style="display:none">
+          <div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--line)">
+            <div class="muted" style="font-size:11px;line-height:1.5">A brand new animation: the clip picked gives its
+              skeleton, the file its motion and length.</div>
+            <input id="animNewName" placeholder="its name, e.g. srd_my_wave" style="width:100%;font-size:11px;margin-top:4px">
+            <button id="animNewBtn" style="width:100%;margin-top:4px"
+                    title="A .bvh or an .fbx on the picked clip's skeleton, added to this archive as a new clip">
+              New animation from BVH / FBX…</button>
+            <input id="animNewFile" type="file" accept=".bvh,.fbx" style="display:none">
+            <button id="animDeleteBtn" class="ghost" style="width:100%;margin-top:6px;display:none"
+                    title="Take this animation you added out of your mod (the game's own animations cannot be deleted)">
+              Delete this added animation…</button>
+            <button id="animLoopBtn" class="ghost" style="width:100%;margin-top:4px;display:none"
+                    title="Make this animation you added loop without a jump: its drift across the ground taken off and its last moment eased into its start">
+              Smooth its loop</button>
+          </div>
           <div class="muted" id="animIoNote"
-               style="font-size:11px;margin-top:6px">Import in Blender at scale 1.</div>
+               style="font-size:11px;margin-top:6px">Import in Blender at scale 1. Back from Blender: a .bvh, or an
+               .fbx (File &gt; Export &gt; FBX, Armature, Bake Animation).</div>
           <div id="animIoReport" style="display:none;font-size:11px;
                margin-top:6px;line-height:1.6;padding:6px 7px;
                border:1px solid var(--line);border-radius:3px"></div>
@@ -2253,7 +2383,12 @@ try {
         <div class="bar">
           <span id="movInfo" class="muted" style="font-size:11px"></span>
           <span style="flex:1"></span>
+          <select id="movConsole" style="font-size:11px;display:none" title="Which game's movie to watch and replace"></select>
           <a id="movSave" class="nm" style="font-size:11px;cursor:pointer;display:none">save .mpg</a>
+          <button id="movReplaceBtn" style="font-size:11px;padding:2px 8px;display:none"
+                  title="PS2: any video (it is made into the game's movie: 512x448, 30 a second) or a .pss; Xbox: a .bik">Replace this video…</button>
+          <button id="movRestoreBtn" style="font-size:11px;padding:2px 8px;display:none" title="The game's own movie back">The game's own</button>
+          <input id="movFile" type="file" accept="video/*,.pss,.bik,.mpg,.mp4,.avi,.mkv,.mov,.webm" style="display:none">
           <a id="stillSave" class="nm" style="font-size:11px;cursor:pointer;display:none">save .ipu</a>
           <button id="stillReplaceBtn"
                   style="font-size:11px;padding:2px 8px;display:none">Replace this screen…</button>
@@ -2301,6 +2436,8 @@ try {
             <input id="sndFind" placeholder="find a sound (name or description)…" style="width:100%;margin-bottom:4px"
                    title="Searches every bank's sound names and descriptions (e.g. scroll, ricochet, horse)">
             <input id="sndFilter" placeholder="filter banks…" style="width:100%">
+            <button id="sndNewBank" style="width:100%;margin-top:4px"
+                    title="A new sound bank: a copy of any bank (a character's, say) under a number no bank of either game has, made on the PS2 and the Xbox at once. Change its sounds here, then give it to a character (its .swt CreatureSoundSet) or to Survival enemies' voice lines; the bank it came from keeps its own.">New bank (a copy)…</button>
           </div>
           <div class="scroll" id="sndBanks" style="flex:1;min-height:120px"></div>
         </div>
@@ -2816,6 +2953,9 @@ try {
             <div class="panel" style="width:270px">
               <div class="pad" style="padding-bottom:4px">
                 <input id="deFolderFilter" placeholder="filter folders…" style="width:100%">
+                <input id="deFindFile" placeholder="find a file in the game's .dat files…" style="width:100%;margin-top:4px"
+                       title="Every file of the game's archives whose name has this in it (* and ? work too): click one to open its .dat, or copy it to your mods or the Workbench">
+                <div id="deFindResults" class="scroll" style="max-height:240px;display:none;margin-top:4px;border:1px solid var(--line);border-radius:4px"></div>
               </div>
               <div class="scroll" id="deFolders"></div>
               <div class="pad muted" id="deDisc" style="font:var(--t-meta)"></div>
@@ -3125,22 +3265,30 @@ try {
             <label style="display:flex;align-items:center;gap:6px;margin-bottom:8px"
                    title="What to export: a 3D model set for Blender and other tools, or the level's own files as a game reads them.">
               Format
-              <select id="lvlExportFormat" style="flex:1">
+              <select id="lvlExportFormat" style="flex:1;min-width:0">
+                <option value="blend">Blender project (.blend): the level and all Studio objects, in collections</option>
                 <option value="model">3D model set (.obj / .glb, textures)</option>
                 <option value="rsc">Level files for the PS2 (.rsc, .znes ...)</option>
                 <option value="xrsc">Level files for the Xbox (.xrsc, .xznes ...)</option>
               </select></label>
-            <label style="display:flex;align-items:center;gap:6px"
+            <div id="lvlExportBlend" style="font-size:12px;margin-bottom:8px">
+              <div class="muted">What the 3D editor has loaded, as it stands now: buildings, collision, characters, spawns, paths, volumes
+                and every Zombies piece, each kind in its own collection. Layers switched off here come hidden (their eye in Blender).</div>
+              <label style="display:flex;align-items:center;gap:6px;margin-top:8px"
+                     title="A project saved by a newer Blender may not open in an older one."> Made with
+                <select id="lvlExportBlender" style="flex:1"></select></label>
+            </div>
+            <label class="lvlExportModel" style="display:flex;align-items:center;gap:6px"
                    title="Every area, textures included, zipped.">
               <input type="checkbox" id="lvlExportCol" checked> Include collision</label>
-            <label style="display:flex;align-items:center;gap:6px;margin-top:4px"
+            <label class="lvlExportModel" style="display:flex;align-items:center;gap:6px;margin-top:4px"
                    title="The .glb separates art from collision.">
               <input type="checkbox" id="lvlExportGlb" checked> Also write glTF (.glb)</label>
             <!-- Interiors sit INSIDE the exterior's box on the disc, so by
                  default sibling areas are moved apart along X and every shift
                  is written into the .obj header. This asks for the disc's own
                  coordinates instead. -->
-            <label style="display:flex;align-items:center;gap:6px;margin-top:4px"
+            <label class="lvlExportModel" style="display:flex;align-items:center;gap:6px;margin-top:4px"
                    title="Real disc coordinates. Interiors overlap their exterior. Off: areas are laid out side by side, and the shifts are recorded in the .obj header.">
               <input type="checkbox" id="lvlExportNative"> True world positions</label>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
@@ -3218,7 +3366,7 @@ try {
     </div>
 
     <div id="asBody">
-      <h3 style="font-size:13px;margin:12px 0 4px">Original disc (never written)</h3>
+      <h3 style="font-size:13px;margin:12px 0 4px">PS2 original disc (never written)</h3>
       <div class="mono dim" id="asVanilla" style="word-break:break-all">&mdash;</div>
       <div class="bar" style="display:flex;gap:8px;margin:6px 0 0">
         <button id="asPickVanilla">Change&hellip;</button>
@@ -3226,6 +3374,14 @@ try {
           The pristine copy: restore source and the baseline every diff is
           measured against.</span>
       </div>
+
+      <h3 style="font-size:13px;margin:12px 0 4px">Xbox original disc (unedited game files)</h3>
+      <div class="mono dim" id="asRecompBackup" style="word-break:break-all">&mdash;</div>
+      <div class="bar" style="display:flex;gap:8px;margin:6px 0 0">
+        <button id="asPickRecompBackup">Choose folder&hellip;</button>
+        <button id="asClearRecompBackup" class="ghost">"unedited assets" beside the game files</button>
+      </div>
+      <div class="dim" style="font-size:11px;margin-top:4px">A copy of the Xbox game files as they came, never built into: Reset to stock (Xbox) puts the game files back from it, and the Studio reads the game's own files from it. It must be a separate copy, not the Xbox game files folder (below).</div>
 
       <h3 style="font-size:13px;margin:16px 0 4px">Working disc (your edits)</h3>
       <div class="mono dim" id="asWorking" style="word-break:break-all">&mdash;</div>
@@ -3323,5 +3479,8 @@ try {
 <script type="module" src="./cutscenes.js"></script>
 <script type="module" src="./xboxmode.js"></script>
 <script type="module" src="./hookmods.js"></script>
+<script type="module" src="./showdown.js"></script>
+<script type="module" src="./abilities.js"></script>
+<script type="module" src="./sndmore.js"></script>
 </body>
 </html>

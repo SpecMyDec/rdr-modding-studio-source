@@ -848,9 +848,13 @@ def _from_zup(m3):
     return _mat_mul(_mat_mul(_ZT, m3), _Z)
 
 
-def unturn_zup(m, cols, joints, a):
+def unturn_zup(m, cols, joints, a, force=None):
     """Rows written by Blender in Z-up turned back to the clip's Y-up, when that
-    is what they are. -> (turned, error_as_is, error_turned) in mean degrees."""
+    is what they are. -> (turned, error_as_is, error_turned) in mean degrees.
+    force: True / False -- the caller knows (a brand new clip has no motion of its own to compare with: animnew.py
+    decides from the file's skeleton offsets); None -- decided here, against the clip's own motion."""
+    if force is False:
+        return False, 0.0, 0.0
     orders = declared_orders(m)
     rad = math.pi / 180.0
     keys = min(len(m.rows), a.keys)
@@ -873,10 +877,10 @@ def unturn_zup(m, cols, joints, a):
             err0 += _rot_angle(f, g)
             err1 += _rot_angle(_from_zup(f), g)
             n += 1
-    if not n:
+    if not n and not force:
         return False, 0.0, 0.0
-    err0, err1 = math.degrees(err0 / n), math.degrees(err1 / n)
-    if not (err1 < err0 * 0.5 and err0 > 1.0):
+    err0, err1 = (math.degrees(err0 / n), math.degrees(err1 / n)) if n else (0.0, 0.0)
+    if not force and not (err1 < err0 * 0.5 and err0 > 1.0):
         return False, err0, err1
     for row in m.rows:
         if None not in cols[:3]:
@@ -1227,7 +1231,7 @@ def _flatten_constants(new_raw, orig_raw, orig_animated, varies,
 
 def bvh_to_anim(original, text, bones=None, euler=None, tolerance=TEXT_ULP,
                 rounding="nearest", allow_reshape=False, reshape_threshold=0,
-                noise_floor=1.0):
+                noise_floor=1.0, zup=None):
     """An edited BVH back into `.anim` bytes. -> (bytes, report dict).
 
     Takes all three `.anim` codecs -- cm2, cmp and the uncompressed one -- and
@@ -1325,9 +1329,10 @@ def bvh_to_anim(original, text, bones=None, euler=None, tolerance=TEXT_ULP,
         base = 3 + 3 * j
         return (p[base], p[base + 1], p[base + 2])
 
+    want_zup = zup                                         # the caller's word (None: decided against the clip)
     zup, zup_err0, zup_err1 = (False, 0.0, 0.0)
-    if m.frames == a.keys:
-        zup, zup_err0, zup_err1 = unturn_zup(m, cols, want_joints, a)
+    if m.frames == a.keys or want_zup:
+        zup, zup_err0, zup_err1 = unturn_zup(m, cols, want_joints, a, force=want_zup)
 
     converted_joints, orders_seen, snapped_joints = recompose_rows(
         m, cols, want_joints, reference=_reference)
@@ -1351,6 +1356,14 @@ def bvh_to_anim(original, text, bones=None, euler=None, tolerance=TEXT_ULP,
                "cuts a longer clip short" if m.frames < a.keys else "adds frames"))
 
     names_differ = []
+    skel_note = ""
+    if bones is not None and (len(bones) > want_joints or len(bones) != len(m.joints)):
+        # the cross-check is of NAMES only, and a skeleton of another size cannot be lined up name by name: the
+        # Animations tab passes the skeleton picked for the model (a 59-bone rig) beside a 53-joint clip -- that refused
+        # every import of such a clip (2026-12-18, the user's test). The BVH and the clip still have to agree (above).
+        skel_note = ("the skeleton picked (%d bones) is not the clip's (%d) -- its names were not compared"
+                     % (len(bones), want_joints))
+        bones = None
     if bones is not None:
         # Shorter is the pgj case and is legal (see _column_map). What must
         # still hold is that the rig and the BVH agree with EACH OTHER -- a
@@ -1406,6 +1419,7 @@ def bvh_to_anim(original, text, bones=None, euler=None, tolerance=TEXT_ULP,
             "slid back beside the clip's own. No pose was changed."
             % snapped_joints),
         joint_names_differ=names_differ[:16],
+        skeleton_note=skel_note,
         rounding=rounding, tolerance=tolerance, noise_floor=noise_floor,
         ignored_position_joints=sorted(set(ignored_positions))[:16],
         ignored_position_count=len(set(ignored_positions)),

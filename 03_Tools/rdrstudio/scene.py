@@ -753,6 +753,35 @@ def edit_enemy_field(data, node, key, value):
     return [(start + m.start(2), start + m.end(2), str(value))]
 
 
+def edit_verts(data, node, points):
+    """The spline's whole point list written again, its count with it. A point that did not change keeps its text."""
+    a, b = node.span
+    vm = _VERTS_RE.search(data, a, b)
+    if not vm:
+        raise KeyError("%s has no point list" % node.name)
+    pts = [[float(v) for v in p] for p in points]
+    if not pts or any(len(p) != 3 or not all(v == v and abs(v) < 1e6 for v in p) for p in pts):
+        raise ValueError("a point with no sensible place")
+    if len(pts) == len(node.verts):
+        return [e for i, p in enumerate(pts) if any(abs(q.value - v) > 1e-6 for q, v in zip(node.verts[i], p))
+                for e in edit_vertex(node, i, p)]
+    first, last = node.verts[0], node.verts[-1]
+    row0 = data.rfind(b"\n", 0, first[0].start) + 1
+    lead = data[row0:first[0].start].decode("latin-1") if data[row0:first[0].start].strip() == b"" else "\t\t"
+    nl = "\r\n" if b"\r\n" in data[a:b] else "\n"
+    sep = data[first[0].end:first[1].start].decode("latin-1") or "\t"
+    old, i, rows = node.verts, 0, []
+    for p in pts:
+        k = next((j for j in range(i, len(old)) if all(abs(q.value - v) <= 1e-6 for q, v in zip(old[j], p))), None)
+        if k is None:
+            rows.append(sep.join(fmt_num(v) for v in p))
+        else:
+            rows.append(data[old[k][0].start:old[k][2].end].decode("latin-1"))
+            i = k + 1
+    return [(vm.start(1), vm.end(1), str(len(pts))),
+            (first[0].start, last[2].end, (nl + lead).join(rows))]
+
+
 def edit_vertex(node, index, xyz, keep_width=False):
     edits: list[tuple[Any, Any, Any]] = []
     if index >= len(node.verts):
